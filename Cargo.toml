@@ -1,0 +1,25 @@
+[package]
+name = "portal"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+libc = "0.2.191"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-virtualization = "0.3.2"
+png = "0.18.1"
+portal-proto = { path = "proto" }
+serde_json = "1"
+
+[workspace]
+members = ["guest", "proto"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,502 @@
+//! Portal guest agent. Runs as /init from the initramfs.
+//!
+//! PID 1 sets the system up, forks the agent, then only reaps orphans; when
+//! the agent exits the VM powers off. The agent listens on vsock for
+//! sessions (see portal-proto) and holds one "ready" connection to the host.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use portal_proto as proto;
+
+const HOST_CID: u32 = 2;
+const FIFREEZE: libc::c_ulong = 0xC004_5877;
+const FITHAW: libc::c_ulong = 0xC004_5878;
+
+fn log(msg: &str) {
+    if let Ok(mut c) = File::options().write(true).open("/dev/console") {
+        let _ = writeln!(c, "[guest] {msg}");
+    }
+}
+
+fn mount(src: &std::ffi::CStr, dir: &std::ffi::CStr, fstype: &std::ffi::CStr) {
+    unsafe {
+        libc::mkdir(dir.as_ptr(), 0o755);
+        libc::mount(src.as_ptr(), dir.as_ptr(), fstype.as_ptr(), 0, std::ptr::null());
+    }
+}
+
+fn load_module(name: &str) {
+    let path = format!("/modules/{name}.ko");
+    match File::open(&path) {
+        Ok(f) => {
+            let rc = unsafe { libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), c"".as_ptr(), 0) };
+            if rc != 0 {
+                log(&format!("finit_module {name}: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Err(e) => log(&format!("{path}: {e}")),
+    }
+}
+
+/// /modules/order lists "<group> <module>" in load order. Groups other than
+/// `core` are loaded only when the VM was configured to need them.
+fn load_group(group: &str) {
+    let order = std::fs::read_to_string("/modules/order").unwrap_or_default();
+    for line in order.lines() {
+        if let Some((g, name)) = line.split_once(' ') {
+            if g == group {
+                load_module(name);
+            }
+        }
+    }
+}
+
+/// Every value of `key=` on the kernel command line.
+fn boot_options(key: &str) -> Vec<String> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    cmdline
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix(key)?.strip_prefix('=').map(String::from))
+        .collect()
+}
+
+/// Mount host folders shared into this VM. Each option is `tag:ro|rw:/path`.
+/// Runs after the root switch so paths land in the image; the driver must
+/// already be loaded, since the modules live in the initramfs.
+fn mount_shares() {
+    let shares = boot_options("portal.mount");
+    for share in shares {
+        let mut parts = share.splitn(3, ':');
+        let (Some(tag), Some(mode), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            log(&format!("bad portal.mount option: {share}"));
+            continue;
+        };
+        let _ = std::fs::create_dir_all(path);
+        let flags = if mode == "ro" { libc::MS_RDONLY } else { 0 };
+        let rc = unsafe {
+            libc::mount(cstr(tag).as_ptr(), cstr(path).as_ptr(), c"virtiofs".as_ptr(), flags, std::ptr::null())
+        };
+        if rc != 0 {
+            log(&format!("mount {path}: {}", std::io::Error::last_os_error()));
+        }
+    }
+}
+
+/// Value of `key=` on the kernel command line.
+fn boot_option(key: &str) -> Option<String> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    cmdline.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('=').map(String::from))
+}
+
+fn cstr(s: &str) -> std::ffi::CString {
+    std::ffi::CString::new(s).unwrap()
+}
+
+/// Mount the root disk and make it `/`, carrying the API mounts across.
+/// The agent keeps running from memory, so the image needs no Portal files.
+fn switch_root(dev: &str) -> Result<(), String> {
+    let dev = cstr(&format!("/dev/{dev}"));
+    let os_err = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    unsafe {
+        libc::mkdir(c"/newroot".as_ptr(), 0o755);
+        // The block device shows up shortly after its driver loads.
+        let mut mounted = false;
+        for _ in 0..4000 {
+            let flags = libc::MS_NOATIME;
+            if libc::mount(dev.as_ptr(), c"/newroot".as_ptr(), c"ext4".as_ptr(), flags, std::ptr::null()) == 0 {
+                mounted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+        if !mounted {
+            return Err(os_err("mount root disk"));
+        }
+        for dir in ["dev", "proc", "sys", "tmp", "run"] {
+            let (from, to) = (cstr(&format!("/{dir}")), cstr(&format!("/newroot/{dir}")));
+            libc::mkdir(to.as_ptr(), 0o755);
+            if libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) != 0 {
+                return Err(os_err(&format!("move /{dir}")));
+            }
+        }
+        if libc::chdir(c"/newroot".as_ptr()) != 0
+            || libc::mount(c".".as_ptr(), c"/".as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) != 0
+            || libc::chroot(c".".as_ptr()) != 0
+            || libc::chdir(c"/".as_ptr()) != 0
+        {
+            return Err(os_err("switch root"));
+        }
+        libc::mkdir(c"/root".as_ptr(), 0o700);
+    }
+    Ok(())
+}
+
+/// Bring the loopback interface up. Every sandbox gets this, network or not:
+/// programs expect 127.0.0.1 to work, and port forwards connect to it.
+fn loopback_up() {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return;
+        }
+        let mut req: libc::ifreq = std::mem::zeroed();
+        req.ifr_name[0] = b'l' as _;
+        req.ifr_name[1] = b'o' as _;
+        if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut req) == 0 {
+            req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+            if libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &req) != 0 {
+                log(&format!("loopback up: {}", std::io::Error::last_os_error()));
+            }
+        }
+        libc::close(fd);
+    }
+}
+
+/// DHCP on eth0 using the initramfs busybox. Runs before the root switch;
+/// the lease script leaves DNS servers in /run/resolv.conf.
+fn network_up() {
+    load_group("net");
+    let run = |args: &[&str]| {
+        let ok = Command::new("/bin/busybox").args(args).status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            log(&format!("network: {} failed", args.join(" ")));
+        }
+    };
+    run(&["ip", "link", "set", "eth0", "up"]);
+    run(&["udhcpc", "-i", "eth0", "-f", "-q", "-n", "-t", "20", "-T", "1", "-s", "/etc/udhcpc.script"]);
+}
+
+fn copy(mut from: impl Read, mut to: impl Write) {
+    let mut buf = vec![0u8; proto::CHUNK];
+    while let Ok(n) = from.read(&mut buf) {
+        if n == 0 || to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
+}
+
+/// CONNECT: join the session to a socket inside the guest as a raw tunnel.
+fn tunnel(conn: File, target: &str) -> Result<(), String> {
+    let far_w: File = if let Some(path) = target.strip_prefix("unix:") {
+        let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| format!("{target}: {e}"))?;
+        File::from(std::os::fd::OwnedFd::from(s))
+    } else if let Some(addr) = target.strip_prefix("tcp:") {
+        let s = std::net::TcpStream::connect(addr).map_err(|e| format!("{target}: {e}"))?;
+        File::from(std::os::fd::OwnedFd::from(s))
+    } else {
+        return Err(format!("unsupported target: {target}"));
+    };
+    let far_r = far_w.try_clone().map_err(|e| e.to_string())?;
+    let mut near_w = conn.try_clone().map_err(|e| e.to_string())?;
+    proto::write_frame(&mut near_w, proto::EXIT, &0i32.to_le_bytes()).map_err(|e| e.to_string())?;
+    let up = std::thread::spawn(move || {
+        copy(&conn, &far_w);
+        unsafe { libc::shutdown(far_w.as_raw_fd(), libc::SHUT_WR) };
+    });
+    copy(&far_r, &near_w);
+    unsafe { libc::shutdown(near_w.as_raw_fd(), libc::SHUT_RDWR) };
+    let _ = up.join();
+    Ok(())
+}
+
+/// Agent-level commands (see portal-proto CONTROL).
+fn control(command: &str) -> Result<(), String> {
+    let mut words = command.split_whitespace();
+    match words.next() {
+        Some(op @ ("freeze" | "thaw")) => {
+            let root = File::open("/").map_err(|e| e.to_string())?;
+            unsafe { libc::sync() };
+            let request = if op == "freeze" { FIFREEZE } else { FITHAW };
+            if unsafe { libc::ioctl(root.as_raw_fd(), request as _, 0) } != 0 {
+                let err = std::io::Error::last_os_error();
+                // A memory-backed root has nothing to freeze.
+                if !matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) {
+                    return Err(format!("{op}: {err}"));
+                }
+            }
+            Ok(())
+        }
+        Some("settime") => {
+            let mut next = || words.next().and_then(|w| w.parse::<i64>().ok());
+            let (Some(secs), Some(nanos)) = (next(), next()) else {
+                return Err("settime <secs> <nanos>".into());
+            };
+            let ts = libc::timespec { tv_sec: secs as _, tv_nsec: nanos as _ };
+            match unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } {
+                0 => Ok(()),
+                _ => Err(format!("settime: {}", std::io::Error::last_os_error())),
+            }
+        }
+        _ => Err(format!("unknown control command: {command}")),
+    }
+}
+
+fn vsock_addr(cid: u32, port: u32) -> libc::sockaddr_vm {
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as _;
+    addr.svm_cid = cid;
+    addr.svm_port = port;
+    addr
+}
+
+const ADDR_LEN: libc::socklen_t = std::mem::size_of::<libc::sockaddr_vm>() as _;
+
+/// Listening socket for sessions. Retries while the transport probes.
+fn listen_sessions() -> RawFd {
+    let addr = vsock_addr(libc::VMADDR_CID_ANY, proto::SESSION_PORT);
+    for _ in 0..4000 {
+        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if fd >= 0 {
+            let ok = unsafe {
+                libc::bind(fd, &addr as *const _ as *const libc::sockaddr, ADDR_LEN) == 0
+                    && libc::listen(fd, 128) == 0
+            };
+            if ok {
+                return fd;
+            }
+            unsafe { libc::close(fd) };
+        }
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+    log(&format!("vsock listen failed: {}", std::io::Error::last_os_error()));
+    std::process::exit(1);
+}
+
+fn connect_host() -> Option<File> {
+    let addr = vsock_addr(HOST_CID, proto::READY_PORT);
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    if unsafe { libc::connect(fd, &addr as *const _ as *const libc::sockaddr, ADDR_LEN) } == 0 {
+        return Some(unsafe { File::from_raw_fd(fd) });
+    }
+    unsafe { libc::close(fd) };
+    None
+}
+
+/// Hold the ready connection. EOF (e.g. after a snapshot restore) means
+/// reconnect; any byte from the host means shut down.
+fn ready_link() -> ! {
+    loop {
+        match connect_host() {
+            Some(mut host) => {
+                let mut b = [0u8; 1];
+                if matches!(host.read(&mut b), Ok(1)) {
+                    std::process::exit(0);
+                }
+            }
+            None => std::thread::sleep(std::time::Duration::from_micros(500)),
+        }
+    }
+}
+
+fn session(conn: File) {
+    let mut reader = match conn.try_clone() {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let writer = Arc::new(Mutex::new(conn));
+    let send = |w: &Arc<Mutex<File>>, kind: u8, data: &[u8]| {
+        proto::write_frame(&mut *w.lock().unwrap(), kind, data).is_ok()
+    };
+
+    let mut payload = Vec::new();
+    let req = match proto::read_frame(&mut reader, &mut payload) {
+        Ok(proto::EXEC) => proto::ExecRequest::decode(&payload),
+        Ok(proto::CONNECT) => {
+            let target = String::from_utf8_lossy(&payload).into_owned();
+            drop(writer);
+            let Ok(mut errors) = reader.try_clone() else { return };
+            if let Err(e) = tunnel(reader, &target) {
+                let _ = proto::write_frame(&mut errors, proto::ERROR, e.as_bytes());
+            }
+            return;
+        }
+        Ok(proto::CONTROL) => {
+            match control(&String::from_utf8_lossy(&payload)) {
+                Ok(()) => send(&writer, proto::EXIT, &0i32.to_le_bytes()),
+                Err(e) => send(&writer, proto::ERROR, e.as_bytes()),
+            };
+            return;
+        }
+        _ => None,
+    };
+    let Some(req) = req else {
+        send(&writer, proto::ERROR, b"expected a valid EXEC frame");
+        return;
+    };
+
+    let mut cmd = Command::new(&req.argv[0]);
+    cmd.args(&req.argv[1..])
+        .envs(req.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            send(&writer, proto::ERROR, format!("{}: {e}", req.argv[0]).as_bytes());
+            return;
+        }
+    };
+    let pid = child.id() as libc::pid_t;
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Each pump reports when its pipe reaches EOF.
+    let (pumped, pumps) = std::sync::mpsc::channel::<()>();
+    let pump = |mut src: Box<dyn Read + Send>, kind: u8| {
+        let (w, pumped) = (writer.clone(), pumped.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; proto::CHUNK];
+            while let Ok(n) = src.read(&mut buf) {
+                if n == 0 || proto::write_frame(&mut *w.lock().unwrap(), kind, &buf[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = pumped.send(());
+        });
+    };
+    pump(Box::new(child.stdout.take().unwrap()), proto::STDOUT);
+    pump(Box::new(child.stderr.take().unwrap()), proto::STDERR);
+
+    // Client -> child: stdin data and signals. A vanished client kills the child.
+    let mut stdin = child.stdin.take();
+    let input_done = done.clone();
+    std::thread::spawn(move || {
+        let mut payload = Vec::new();
+        loop {
+            match proto::read_frame(&mut reader, &mut payload) {
+                Ok(proto::STDIN) if payload.is_empty() => stdin = None,
+                Ok(proto::STDIN) => {
+                    if let Some(s) = stdin.as_mut() {
+                        if s.write_all(&payload).is_err() {
+                            stdin = None;
+                        }
+                    }
+                }
+                Ok(proto::SIGNAL) if payload.len() == 1 => {
+                    if !input_done.load(Ordering::SeqCst) {
+                        unsafe { libc::kill(pid, payload[0] as i32) };
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if !input_done.load(Ordering::SeqCst) {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    return;
+                }
+            }
+        }
+    });
+
+    let code = match child.wait() {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+        }
+        Err(_) => -1,
+    };
+    done.store(true, Ordering::SeqCst);
+    // Drain remaining output. A background process the command left behind
+    // can hold the pipes open indefinitely, so do not wait for it for long.
+    let grace = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    for _ in 0..2 {
+        let left = grace.saturating_duration_since(std::time::Instant::now());
+        if pumps.recv_timeout(left).is_err() {
+            break;
+        }
+    }
+    send(&writer, proto::EXIT, &code.to_le_bytes());
+    unsafe { libc::shutdown(writer.lock().unwrap().as_raw_fd(), libc::SHUT_RDWR) };
+}
+
+fn agent() -> ! {
+    let listener = listen_sessions();
+    std::thread::spawn(|| ready_link());
+    loop {
+        let fd = unsafe {
+            libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+        };
+        if fd >= 0 {
+            let conn = unsafe { File::from_raw_fd(fd) };
+            std::thread::spawn(move || session(conn));
+        }
+    }
+}
+
+fn main() {
+    if std::process::id() != 1 {
+        eprintln!("portal-guest must run as PID 1");
+        std::process::exit(1);
+    }
+    mount(c"devtmpfs", c"/dev", c"devtmpfs");
+    mount(c"proc", c"/proc", c"proc");
+    mount(c"sysfs", c"/sys", c"sysfs");
+    mount(c"tmpfs", c"/tmp", c"tmpfs");
+    mount(c"tmpfs", c"/run", c"tmpfs");
+    mount(c"devpts", c"/dev/pts", c"devpts");
+    mount(c"tmpfs", c"/dev/shm", c"tmpfs");
+    mount(c"cgroup2", c"/sys/fs/cgroup", c"cgroup2");
+    load_group("core");
+    loopback_up();
+    let net = boot_option("portal.net").is_some();
+    if net {
+        network_up();
+    }
+    if !boot_options("portal.mount").is_empty() {
+        load_group("share");
+    }
+    if let Some(dev) = boot_option("portal.root") {
+        load_group("disk");
+        if let Err(e) = switch_root(&dev) {
+            log(&e);
+            unsafe { libc::reboot(libc::RB_POWER_OFF) };
+        }
+    } else if boot_option("portal.disk").is_some() {
+        load_group("disk");
+    }
+    if net {
+        let _ = std::fs::copy("/run/resolv.conf", "/etc/resolv.conf");
+    }
+    mount_shares();
+    std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    std::env::set_var("HOME", "/root");
+    std::env::set_var("TERM", "dumb");
+    let _ = std::env::set_current_dir("/root");
+
+    // An image can bring a boot hook (start services, load modules). It runs
+    // to completion before the sandbox reports ready, so with a warm pool its
+    // cost is paid ahead of time.
+    if std::path::Path::new("/etc/portal/boot").exists() {
+        match Command::new("/etc/portal/boot").stdin(Stdio::null()).status() {
+            Ok(s) if s.success() => {}
+            other => log(&format!("/etc/portal/boot: {other:?}")),
+        }
+    }
+
+    let agent_pid = unsafe { libc::fork() };
+    if agent_pid == 0 {
+        agent();
+    }
+    // PID 1: reap everything; power off when the agent goes away.
+    loop {
+        let mut status = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+        if pid == agent_pid || pid < 0 {
+            unsafe {
+                libc::sync();
+                libc::reboot(libc::RB_POWER_OFF);
+            }
+        }
+    }
+}

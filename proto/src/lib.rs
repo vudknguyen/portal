@@ -1,0 +1,144 @@
+//! Wire protocol between a Portal client and the guest agent.
+//!
+//! A session is one stream (vsock inside the guest, a Unix socket on the
+//! host; the runner pipes bytes between them without parsing). Every message
+//! is a frame: `kind: u8`, `len: u32 LE`, `payload`.
+//!
+//! client -> guest: EXEC once, then STDIN (empty payload = EOF) and SIGNAL.
+//! guest -> client: STDOUT / STDERR chunks, then EXIT or ERROR.
+//!
+//! A session may instead open with CONTROL, a text command for the agent
+//! itself: `freeze`, `thaw` (root filesystem, around a disk snapshot) or
+//! `settime <secs> <nanos>`. The reply is EXIT 0 or ERROR.
+//!
+//! Or with CONNECT, whose payload names a socket inside the guest
+//! (`unix:/path` or `tcp:host:port`). After the EXIT 0 reply the stream is a
+//! raw byte tunnel to that socket, with no further framing.
+
+use std::io::{self, Read, Write};
+
+/// Guest connects here once it is up; the connection doubles as a liveness link.
+pub const READY_PORT: u32 = 1024;
+/// Guest listens here; the host opens one connection per session.
+pub const SESSION_PORT: u32 = 1025;
+
+pub const EXEC: u8 = 1;
+pub const STDIN: u8 = 2;
+pub const SIGNAL: u8 = 3;
+pub const CONTROL: u8 = 4;
+pub const CONNECT: u8 = 5;
+pub const STDOUT: u8 = 16;
+pub const STDERR: u8 = 17;
+pub const EXIT: u8 = 18;
+pub const ERROR: u8 = 19;
+
+pub const MAX_FRAME: usize = 1 << 20;
+/// Largest data chunk a sender puts in one STDIN/STDOUT/STDERR frame.
+pub const CHUNK: usize = 64 * 1024;
+
+/// Write one frame with a single write call.
+pub fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(5 + payload.len());
+    buf.push(kind);
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    w.write_all(&buf)
+}
+
+/// Read one frame into `payload` (reused across calls); returns its kind.
+pub fn read_frame(r: &mut impl Read, payload: &mut Vec<u8>) -> io::Result<u8> {
+    let mut head = [0u8; 5];
+    r.read_exact(&mut head)?;
+    let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if len > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+    }
+    payload.resize(len, 0);
+    r.read_exact(payload)?;
+    Ok(head[0])
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ExecRequest {
+    pub argv: Vec<String>,
+    /// Added on top of the guest's default environment.
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<String>,
+}
+
+fn put(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+struct Cursor<'a>(&'a [u8]);
+impl Cursor<'_> {
+    fn u32(&mut self) -> Option<u32> {
+        let (head, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(*head))
+    }
+    fn string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        if len > self.0.len() {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(len);
+        self.0 = rest;
+        String::from_utf8(head.to_vec()).ok()
+    }
+}
+
+impl ExecRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(self.argv.len() as u32).to_le_bytes());
+        self.argv.iter().for_each(|a| put(&mut b, a));
+        b.extend_from_slice(&(self.env.len() as u32).to_le_bytes());
+        for (k, v) in &self.env {
+            put(&mut b, k);
+            put(&mut b, v);
+        }
+        put(&mut b, self.cwd.as_deref().unwrap_or(""));
+        b
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut c = Cursor(bytes);
+        let argv = (0..c.u32()?).map(|_| c.string()).collect::<Option<Vec<_>>>()?;
+        let env = (0..c.u32()?)
+            .map(|_| Some((c.string()?, c.string()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let cwd = Some(c.string()?).filter(|s| !s.is_empty());
+        (!argv.is_empty()).then_some(Self { argv, env, cwd })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_request_round_trips() {
+        let req = ExecRequest {
+            argv: vec!["sh".into(), "-c".into(), "echo hi".into()],
+            env: vec![("A".into(), "1".into())],
+            cwd: Some("/tmp".into()),
+        };
+        assert_eq!(ExecRequest::decode(&req.encode()), Some(req));
+        assert_eq!(ExecRequest::decode(&[1, 0, 0]), None);
+        assert_eq!(ExecRequest::decode(&ExecRequest::default().encode()), None);
+    }
+
+    #[test]
+    fn frames_round_trip() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, STDOUT, b"hello").unwrap();
+        write_frame(&mut wire, STDIN, b"").unwrap();
+        let (mut r, mut p) = (&wire[..], Vec::new());
+        assert_eq!(read_frame(&mut r, &mut p).unwrap(), STDOUT);
+        assert_eq!(p, b"hello");
+        assert_eq!(read_frame(&mut r, &mut p).unwrap(), STDIN);
+        assert!(p.is_empty());
+    }
+}
