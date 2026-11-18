@@ -1,0 +1,15 @@
+engine                       orbstack (2 cpus, 4096 MB requested)
+cold start (s)               1.99
+fresh idle memory (MB)       484
+fresh idle CPU (% of one core) 1.0
+container run, median (ms)   168
+sha256 of 1 GB (s)           6.89
+container disk: write 512 MB (s) 1.59
+container disk: 3000 files (s) 0.32
+shared folder: write 512 MB (s) 0.87
+shared folder: write 3000 files (s) 0.46
+shared folder: read 3000 files (s) 0.29
+build, no cache (s)          8.61
+after-work idle memory (MB)  785
+after-work idle CPU (% of one core) 1.2
+stop (s)                     1.95

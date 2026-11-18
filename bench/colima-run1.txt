@@ -1,0 +1,15 @@
+engine                       colima (2 cpus, 4096 MB requested)
+cold start (s)               72.11
+fresh idle memory (MB)       3893
+fresh idle CPU (% of one core) 13.8
+container run, median (ms)   153
+sha256 of 1 GB (s)           7.92
+container disk: write 512 MB (s) 1.36
+container disk: 3000 files (s) 0.39
+shared folder: write 512 MB (s) 1.43
+shared folder: write 3000 files (s) 1.88
+shared folder: read 3000 files (s) 0.92
+build, no cache (s)          10.35
+after-work idle memory (MB)  4228
+after-work idle CPU (% of one core) 8.7
+stop (s)                     19.92

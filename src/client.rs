@@ -98,7 +98,10 @@ pub fn exec(
             if left.is_zero() {
                 return Err(format!("timed out after {:?}", timeout.unwrap()));
             }
-            stream.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+            // macOS refuses socket options once the other side has closed,
+            // even with the exit code still waiting to be read. Carry on: the
+            // read below returns what is left, then end of stream.
+            let _ = stream.set_read_timeout(Some(left));
         }
         match proto::read_frame(&mut stream, &mut payload) {
             Ok(kind @ (proto::STDOUT | proto::STDERR)) => on_output(kind, &payload),
@@ -139,16 +142,24 @@ pub fn read_file(id: &str, path: &str) -> Result<Vec<u8>, String> {
     run_captured(id, &["/bin/cat", "--", path], None)
 }
 
-/// Send an agent-level command (freeze, thaw, settime) to a sandbox.
+/// Send an agent-level command (freeze, thaw, settime) to a sandbox. The
+/// guest is not trusted to answer, so every step has a deadline.
 pub fn control(id: &str, command: &str) -> Result<(), String> {
+    control_reply(id, command).map(drop)
+}
+
+/// Like `control`, returning what the agent answered.
+pub fn control_reply(id: &str, command: &str) -> Result<Vec<u8>, String> {
     let mut stream = UnixStream::connect(paths::sandbox_socket(id))
         .map_err(|_| format!("no such sandbox: {id}"))?;
+    let limit = Some(Duration::from_secs(10));
+    let _ = (stream.set_read_timeout(limit), stream.set_write_timeout(limit));
     proto::write_frame(&mut stream, proto::CONTROL, command.as_bytes()).map_err(|e| e.to_string())?;
     let mut payload = Vec::new();
     match proto::read_frame(&mut stream, &mut payload) {
-        Ok(proto::EXIT) => Ok(()),
+        Ok(proto::EXIT) => Ok(payload.split_off(payload.len().min(4))),
         Ok(proto::ERROR) => Err(String::from_utf8_lossy(&payload).into_owned()),
-        _ => Err(format!("sandbox did not answer '{command}'")),
+        _ => Err(format!("sandbox did not answer '{}'", command.lines().next().unwrap_or(""))),
     }
 }
 
@@ -157,10 +168,15 @@ pub fn control(id: &str, command: &str) -> Result<(), String> {
 pub fn tunnel(id: &str, target: &str) -> Result<UnixStream, String> {
     let mut stream = UnixStream::connect(paths::sandbox_socket(id))
         .map_err(|_| format!("no such sandbox: {id}"))?;
+    let limit = Some(Duration::from_secs(10));
+    let _ = (stream.set_read_timeout(limit), stream.set_write_timeout(limit));
     proto::write_frame(&mut stream, proto::CONNECT, target.as_bytes()).map_err(|e| e.to_string())?;
     let mut payload = Vec::new();
     match proto::read_frame(&mut stream, &mut payload) {
-        Ok(proto::EXIT) => Ok(stream),
+        Ok(proto::EXIT) => {
+            let _ = (stream.set_read_timeout(None), stream.set_write_timeout(None));
+            Ok(stream)
+        }
         Ok(proto::ERROR) => Err(String::from_utf8_lossy(&payload).into_owned()),
         _ => Err(format!("sandbox did not open {target}")),
     }

@@ -1,0 +1,15 @@
+engine                       portal (2 cpus, 4096 MB requested)
+cold start (s)               0.77
+fresh idle memory (MB)       458
+fresh idle CPU (% of one core) 1.3
+container run, median (ms)   93
+sha256 of 1 GB (s)           7.80
+container disk: write 512 MB (s) 0.66
+container disk: 3000 files (s) 0.24
+shared folder: write 512 MB (s) 1.01
+shared folder: write 3000 files (s) 1.08
+shared folder: read 3000 files (s) 0.50
+build, no cache (s)          7.04
+after-work idle memory (MB)  1762
+after-work idle CPU (% of one core) 2.0
+stop (s)                     0.84

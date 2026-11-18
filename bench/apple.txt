@@ -1,0 +1,15 @@
+engine                       apple (2 cpus, 4096 MB requested)
+cold start (s)               0.87
+fresh idle memory (MB)       15
+fresh idle CPU (% of one core) 0.0
+container run, median (ms)   929
+sha256 of 1 GB (s)           8.87
+container disk: write 512 MB (s) 1.87
+container disk: 3000 files (s) 1.52
+shared folder: write 512 MB (s) 2.18
+shared folder: write 3000 files (s) 1.80
+shared folder: read 3000 files (s) 1.75
+build, no cache (s)          29.83
+after-work idle memory (MB)  1503
+after-work idle CPU (% of one core) 0.5
+stop (s)                     0.29

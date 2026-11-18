@@ -22,6 +22,15 @@ pub const READY_PORT: u32 = 1024;
 /// Guest listens here; the host opens one connection per session.
 pub const SESSION_PORT: u32 = 1025;
 
+/// Host listens here for `net=filtered` sandboxes: each connection is one
+/// HTTP proxy connection from inside the guest.
+pub const PROXY_PORT: u32 = 1026;
+/// Guest -> host: lines of "<megabytes>\n", how much memory the guest should
+/// have right now. The host sets the VM's memory balloon to match.
+pub const MEMORY_PORT: u32 = 1027;
+/// Where the guest agent offers that proxy to programs, on 127.0.0.1.
+pub const GUEST_PROXY_PORT: u16 = 3128;
+
 pub const EXEC: u8 = 1;
 pub const STDIN: u8 = 2;
 pub const SIGNAL: u8 = 3;

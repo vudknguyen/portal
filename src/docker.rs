@@ -1,6 +1,14 @@
-//! `portal docker`: one sandbox running Podman's Docker-compatible API,
-//! exposed on the host as `$PORTAL_HOME/docker.sock`. Docker, Docker Compose
-//! and anything else that speaks the Docker API work against it:
+//! `portal docker`: a Docker API for Docker, Docker Compose and anything else
+//! that speaks it.
+//!
+//! By default (`portal docker up`) Portal answers the API itself on
+//! `$PORTAL_HOME/docker.sock` and runs every container in its own VM; see
+//! dockerapi.rs. Nothing of yours is shared into a container unless a
+//! container asks for it with a bind mount.
+//!
+//! With `--shared`, all containers share one engine VM instead (dockerd, or
+//! Podman with `--engine podman`), exposed as `$PORTAL_HOME/shared.sock`. The
+//! rest of this comment describes that mode:
 //!
 //!   eval "$(portal docker up)"     # prints export DOCKER_HOST=unix://...
 //!   docker run --rm alpine echo hi
@@ -11,8 +19,8 @@
 //! instead and `--no-mount` shares nothing. Ports that containers publish
 //! appear on localhost.
 //!
-//! Needs the `containers` image (scripts/mk-containers-image.sh), whose boot
-//! hook starts the Podman service.
+//! Needs the engine's image (scripts/mk-containers-image.sh docker|podman),
+//! whose boot hook starts the service.
 
 use std::time::Duration;
 
@@ -21,14 +29,21 @@ use serde_json::json;
 
 use crate::{client, paths};
 
-const GUEST_SOCKET: &str = "/run/podman/podman.sock";
+/// Image and API socket inside the guest for each engine.
+fn engine(opts: &[String]) -> Result<(&'static str, &'static str), String> {
+    match opts.iter().position(|a| a == "--engine").and_then(|i| opts.get(i + 1)).map(String::as_str) {
+        None | Some("docker") => Ok(("docker", "/run/docker.sock")),
+        Some("podman") => Ok(("containers", "/run/podman/podman.sock")),
+        Some(other) => Err(format!("unknown engine {other} (docker or podman)")),
+    }
+}
 
 fn id_file() -> std::path::PathBuf {
     paths::home().join("docker.id")
 }
 
-fn socket() -> std::path::PathBuf {
-    paths::home().join("docker.sock")
+fn socket(shared: bool) -> std::path::PathBuf {
+    paths::home().join(if shared { "shared.sock" } else { "docker.sock" })
 }
 
 /// Id of the engine sandbox, if it is still running.
@@ -45,7 +60,13 @@ fn sh(id: &str, script: &str) -> Result<i32, String> {
 }
 
 fn up(opts: &[String]) -> Result<(), String> {
+    if !opts.iter().any(|a| a == "--shared") {
+        client::request(&json!({ "op": "docker_serve" }))?;
+        env(false);
+        return Ok(());
+    }
     if running().is_none() {
+        let (image, guest_socket) = engine(opts)?;
         let number = |flag: &str, default: u64| {
             opts.iter().position(|a| a == flag).and_then(|i| opts.get(i + 1)?.parse().ok()).unwrap_or(default)
         };
@@ -66,46 +87,54 @@ fn up(opts: &[String]) -> Result<(), String> {
             })
             .collect::<Result<_, String>>()?;
         let created = client::request(&json!({
-            "op": "create", "image": "containers", "net": "nat", "pool": false,
+            "op": "create", "image": image, "net": "nat", "pool": false, "elastic_memory": true,
             "cpus": number("--cpus", 4), "mem_mb": number("--mem", 2048), "mounts": mounts,
         }))
-        .map_err(|e| format!("{e}\nbuild the image first: scripts/mk-containers-image.sh"))?;
+        .map_err(|e| format!("{e}\nif the image is missing, build it: scripts/mk-containers-image.sh"))?;
         let id = created["id"].as_str().unwrap_or("").to_string();
         // The image's boot hook starts the service; wait for its socket.
-        let wait = format!("i=0; until [ -S {GUEST_SOCKET} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 1; sleep 0.1; done");
+        let wait = format!("i=0; until [ -S {guest_socket} ]; do i=$((i+1)); [ $i -gt 1000 ] && exit 1; sleep 0.01; done");
         if sh(&id, &wait) != Ok(0) {
             let _ = client::request(&json!({ "op": "destroy", "id": id }));
             return Err("the container engine did not start in the sandbox".into());
         }
         client::request(&json!({
-            "op": "forward", "id": id, "host": socket(), "guest": format!("unix:{GUEST_SOCKET}"),
+            "op": "forward", "id": id, "host": socket(true), "guest": format!("unix:{guest_socket}"),
         }))?;
-        client::request(&json!({ "op": "watch_ports", "id": id, "engine_socket": GUEST_SOCKET }))?;
+        client::request(&json!({ "op": "watch_ports", "id": id, "engine_socket": guest_socket }))?;
         std::fs::write(id_file(), &id).map_err(|e| e.to_string())?;
     }
-    env();
+    env(true);
     Ok(())
 }
 
-fn env() {
-    println!("export DOCKER_HOST=unix://{}", socket().display());
+fn env(shared: bool) {
+    println!("export DOCKER_HOST=unix://{}", socket(shared).display());
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("up") => up(&args[1..]),
         Some("env") => {
-            running().ok_or("the container engine is not running (portal docker up)")?;
-            env();
+            let shared = args.iter().any(|a| a == "--shared");
+            let up = if shared { running().is_some() } else { std::os::unix::net::UnixStream::connect(socket(false)).is_ok() };
+            if !up {
+                return Err("not running (portal docker up)".into());
+            }
+            env(shared);
             Ok(())
         }
         Some("down") => {
+            // Only talk to a daemon that is already there.
+            if std::os::unix::net::UnixStream::connect(paths::daemon_socket()).is_ok() {
+                client::request(&json!({ "op": "docker_stop" }))?;
+            }
             if let Some(id) = running() {
                 client::request(&json!({ "op": "destroy", "id": id }))?;
             }
             let _ = std::fs::remove_file(id_file());
             Ok(())
         }
-        _ => Err("usage: portal docker up [--cpus N] [--mem MB] [--mount DIR]... [--no-mount] | down | env".into()),
+        _ => Err("usage: portal docker up | down | env\n       portal docker up --shared [--engine docker|podman] [--cpus N] [--mem MB] [--mount DIR]... [--no-mount]".into()),
     }
 }

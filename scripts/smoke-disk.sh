@@ -46,6 +46,23 @@ check "nat sandbox has an address" 1 "$($P exec "$n" -- sh -c 'ip -4 addr show e
 check "nat sandbox resolves and fetches" 1 "$($P exec --timeout 30 "$n" -- sh -c 'wget -q -O - http://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz | wc -c | awk "{ print (\$1 > 100000) }"')"
 $P create --net bogus 2>/dev/null; check "unknown network mode is refused" 125 $?
 
+# Filtered network: no device, only allowlisted hosts through the proxy.
+index=dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz
+f=$($P create --image alpine --net filtered --allow dl-cdn.alpinelinux.org --allow localhost:19999)
+check "filtered sandbox has no network device" "lo" "$($P exec "$f" ls /sys/class/net | tr '\n' ' ' | sed 's/ $//')"
+check "filtered: allowed host over http" 1 "$($P exec --timeout 30 "$f" -- sh -c "wget -q -O - http://$index | wc -c" | awk '{ print ($1 > 100000) }')"
+connect() { $P exec --timeout 30 "$f" -- sh -c "printf 'CONNECT $1 HTTP/1.1\r\n\r\n' | nc -w 5 127.0.0.1 3128 | head -1 | cut -d' ' -f2"; }
+check "filtered: https tunnel to an allowed host" 200 "$(connect dl-cdn.alpinelinux.org:443)"
+check "filtered: https tunnel to another host is refused" 403 "$(connect example.com:443)"
+check "filtered: package manager works over https" 0 "$($P exec --timeout 60 "$f" -- sh -c 'apk update >/dev/null 2>&1; echo $?')"
+check "filtered: other host is refused (http)" 1 "$($P exec --timeout 30 "$f" -- sh -c 'wget -q -O - http://example.com/ 2>&1' | grep -c '403')"
+check "filtered: allowed port only" 1 "$($P exec --timeout 30 "$f" -- sh -c 'wget -q -O - http://dl-cdn.alpinelinux.org:8080/ 2>&1' | grep -c '403')"
+check "filtered: a name that resolves to this Mac is refused" 1 "$($P exec --timeout 30 -e no_proxy= -e NO_PROXY= "$f" -- sh -c 'wget -q -O - http://localhost:19999/ 2>&1' | grep -c '502')"
+check "filtered: direct connections go nowhere" 1 "$($P exec --timeout 30 -e http_proxy= "$f" -- sh -c 'wget -q -T 3 -O - http://1.1.1.1/ >/dev/null 2>&1; [ $? -ne 0 ] && echo 1')"
+$P create --net nat --allow example.com 2>/dev/null; check "allowlist without filtered mode is refused" 125 $?
+$P create --net filtered --allow 'a*b.com' 2>/dev/null; check "malformed allowlist entry is refused" 125 $?
+$P destroy "$f"
+
 for id in "$a" "$b" "$c" "$d" "$m" "$n"; do $P destroy "$id"; done
 check "disk clones are deleted with their sandboxes" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}/run" | grep -c -E "^($a|$b|$c|$d|$n)\.disk$")"
 $P rmi "$snap"

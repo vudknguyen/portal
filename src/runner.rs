@@ -1,7 +1,8 @@
 //! Per-VM runner process: owns one VM and nothing else.
 //!
 //!   portal runner kernel=P initramfs=P socket=P console=P
-//!                 [cpus=N] [mem=MB] [disk=P [root=1]] [net=none|nat]
+//!                 [cpus=N] [mem=MB] [disk=P [root=1]]
+//!                 [net=none|nat|filtered [allow=HOST,HOST...]]
 //!                 [share=ro|rw:GUEST_PATH:HOST_PATH]...
 //!
 //! Once the guest agent is up it listens on <socket>; each client connection
@@ -67,7 +68,7 @@ fn copy(mut from: impl Read, mut to: impl Write) {
     }
 }
 
-fn pipe(client: File, guest: File) {
+pub fn pipe(client: File, guest: File) {
     let (Ok(client2), Ok(guest2)) = (client.try_clone(), guest.try_clone()) else { return };
     let up = std::thread::spawn(move || {
         copy(&client2, &guest2);
@@ -211,6 +212,20 @@ pub fn run(args: &[String]) -> ! {
     if nat {
         cmdline.push_str("portal.net=dhcp ");
     }
+    let filtered = arg("net") == Some("filtered");
+    if filtered {
+        cmdline.push_str("portal.proxy=1 ");
+    }
+    let l2: Option<RawFd> = arg("l2").and_then(|fd| fd.parse().ok());
+    if l2.is_some() {
+        cmdline.push_str("portal.l2=1 ");
+    }
+    let mem_mb: u64 = arg("mem").and_then(|s| s.parse().ok()).unwrap_or(512);
+    let elastic = arg("elastic").is_some();
+    if elastic {
+        // Zero-on-allocate would make the guest touch every page it gives up.
+        cmdline.push_str(&format!("portal.memory={mem_mb} init_on_alloc=0 "));
+    }
     // share=ro|rw:GUEST_PATH:HOST_PATH, any number of times.
     let mut shares = Vec::new();
     for (n, share) in args.iter().filter_map(|a| a.strip_prefix("share=")).enumerate() {
@@ -227,14 +242,49 @@ pub fn run(args: &[String]) -> ! {
         kernel: need("kernel"),
         initramfs: need("initramfs"),
         cpus: arg("cpus").and_then(|s| s.parse().ok()).unwrap_or(2),
-        mem_mb: arg("mem").and_then(|s| s.parse().ok()).unwrap_or(512),
+        mem_mb,
         console: console.into_raw_fd(),
         cmdline: &cmdline,
         disk: arg("disk"),
+        data: arg("data"),
         nat,
+        l2,
         shares: &shares,
     };
-    let machine = vm::linux(&spec, tx).unwrap_or_else(|e| die(&e));
+    let (proxy_tx, proxy_rx) = channel::<RawFd>();
+    let (memory_tx, memory_rx) = channel::<RawFd>();
+    let machine = vm::linux(&spec, tx, filtered.then_some(proxy_tx), elastic.then_some(memory_tx))
+        .unwrap_or_else(|e| die(&e));
+    if let Some(balloon) = machine.balloon.clone().filter(|_| elastic) {
+        // The guest watches its own memory use and asks for a size; the host
+        // only applies it, clamped to what the sandbox was created with.
+        let balloon = Arc::new(MainOnly(balloon));
+        std::thread::spawn(move || {
+            for fd in memory_rx {
+                let balloon = balloon.clone();
+                std::thread::spawn(move || {
+                    let requests = std::io::BufReader::new(unsafe { File::from_raw_fd(fd) });
+                    for line in requests.lines() {
+                        let Some(want) = line.ok().and_then(|l| l.trim().parse::<u64>().ok()) else { break };
+                        let bytes = want.clamp(128, mem_mb) * 1024 * 1024;
+                        let balloon = balloon.clone();
+                        DispatchQueue::main().exec_async(move || unsafe {
+                            balloon.get().setTargetVirtualMachineMemorySize(bytes)
+                        });
+                    }
+                });
+            }
+        });
+    }
+    if filtered {
+        let policy = Arc::new(crate::egress::Policy::parse(arg("allow").unwrap_or("")));
+        std::thread::spawn(move || {
+            for fd in proxy_rx {
+                let policy = policy.clone();
+                std::thread::spawn(move || crate::egress::serve(unsafe { File::from_raw_fd(fd) }, &policy));
+            }
+        });
+    }
 
     let started = RcBlock::new(|err: *mut NSError| {
         if let Some(e) = describe(err) {

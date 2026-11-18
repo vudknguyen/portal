@@ -157,18 +157,75 @@ fn loopback_up() {
     }
 }
 
-/// DHCP on eth0 using the initramfs busybox. Runs before the root switch;
-/// the lease script leaves DNS servers in /run/resolv.conf.
-fn network_up() {
-    load_group("net");
-    let run = |args: &[&str]| {
-        let ok = Command::new("/bin/busybox").args(args).status().map(|s| s.success()).unwrap_or(false);
-        if !ok {
-            log(&format!("network: {} failed", args.join(" ")));
+/// Set an interface's IPv4 address and netmask and bring it up.
+fn interface_address(name: &str, ip: &str, mask: &str) -> Result<(), String> {
+    let parse = |s: &str| s.parse::<std::net::Ipv4Addr>().map_err(|_| format!("bad address: {s}"));
+    let (ip, mask) = (parse(ip)?, parse(mask)?);
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ {
+        return Err(format!("bad interface name: {name}"));
+    }
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
         }
+        let mut req: libc::ifreq = std::mem::zeroed();
+        for (i, b) in name.bytes().enumerate() {
+            req.ifr_name[i] = b as _;
+        }
+        let set = |req: &mut libc::ifreq, request: libc::c_ulong, addr: std::net::Ipv4Addr| {
+            let sin = &mut req.ifr_ifru.ifru_addr as *mut libc::sockaddr as *mut libc::sockaddr_in;
+            (*sin).sin_family = libc::AF_INET as _;
+            (*sin).sin_addr.s_addr = u32::from_ne_bytes(addr.octets());
+            libc::ioctl(fd, request as _, req as *mut libc::ifreq)
+        };
+        let mut ok = set(&mut req, libc::SIOCSIFADDR as _, ip) == 0 && set(&mut req, libc::SIOCSIFNETMASK as _, mask) == 0;
+        if ok {
+            ok = libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut req) == 0;
+            req.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+            ok = ok && libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &req) == 0;
+        }
+        let err = std::io::Error::last_os_error();
+        libc::close(fd);
+        if ok { Ok(()) } else { Err(format!("ifaddr {name}: {err}")) }
+    }
+}
+
+/// Start DHCP on eth0 using the initramfs busybox, without waiting for the
+/// lease: the DHCP exchange takes several hundred milliseconds, and the rest
+/// of boot can run meanwhile. The lease script prints the DNS servers.
+fn network_start() -> Option<std::process::Child> {
+    load_group("net");
+    let busybox = |args: &[&str]| {
+        let mut cmd = Command::new("/bin/busybox");
+        cmd.args(args).stdin(Stdio::null());
+        cmd
     };
-    run(&["ip", "link", "set", "eth0", "up"]);
-    run(&["udhcpc", "-i", "eth0", "-f", "-q", "-n", "-t", "20", "-T", "1", "-s", "/etc/udhcpc.script"]);
+    if !busybox(&["ip", "link", "set", "eth0", "up"]).status().map(|s| s.success()).unwrap_or(false) {
+        log("network: cannot bring eth0 up");
+    }
+    busybox(&["udhcpc", "-i", "eth0", "-f", "-q", "-n", "-t", "20", "-T", "1", "-s", "/etc/udhcpc.script"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| log(&format!("network: udhcpc: {e}")))
+        .ok()
+}
+
+/// Wait for the lease and record the DNS servers it came with.
+fn network_finish(dhcp: std::process::Child) {
+    match dhcp.wait_with_output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let servers: String = text.lines().filter(|l| l.starts_with("nameserver ")).map(|l| format!("{l}\n")).collect();
+            let _ = std::fs::create_dir_all("/etc");
+            let _ = std::fs::write("/etc/resolv.conf", servers);
+            // Kept for the `address` control command.
+            if let Some(address) = text.lines().find_map(|l| l.strip_prefix("address ")) {
+                let _ = std::fs::write("/run/portal-address", address);
+            }
+        }
+        other => log(&format!("network: no DHCP lease: {:?}", other.map(|o| o.status))),
+    }
 }
 
 fn copy(mut from: impl Read, mut to: impl Write) {
@@ -204,10 +261,31 @@ fn tunnel(conn: File, target: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Agent-level commands (see portal-proto CONTROL).
-fn control(command: &str) -> Result<(), String> {
+/// Agent-level commands (see portal-proto CONTROL). The agent does these
+/// itself, so they work in images that contain no shell or tools at all.
+fn control(command: &str) -> Result<Vec<u8>, String> {
+    // hosts\n<file content>: replace /etc/hosts.
+    if let Some(content) = command.strip_prefix("hosts\n") {
+        let _ = std::fs::create_dir_all("/etc");
+        return std::fs::write("/etc/hosts", content).map(|()| Vec::new()).map_err(|e| format!("hosts: {e}"));
+    }
     let mut words = command.split_whitespace();
     match words.next() {
+        Some("address") => Ok(std::fs::read("/run/portal-address").unwrap_or_default()),
+        // ifaddr <interface> <ipv4> <netmask>: give an interface a static address.
+        Some("ifaddr") => {
+            let (Some(name), Some(ip), Some(mask)) = (words.next(), words.next(), words.next()) else {
+                return Err("ifaddr <interface> <address> <netmask>".into());
+            };
+            interface_address(name, ip, mask).map(|()| Vec::new())
+        }
+        Some("hostname") => {
+            let name = words.next().unwrap_or("");
+            match unsafe { libc::sethostname(name.as_ptr() as *const _, name.len()) } {
+                0 => Ok(Vec::new()),
+                _ => Err(format!("hostname: {}", std::io::Error::last_os_error())),
+            }
+        }
         Some(op @ ("freeze" | "thaw")) => {
             let root = File::open("/").map_err(|e| e.to_string())?;
             unsafe { libc::sync() };
@@ -219,7 +297,7 @@ fn control(command: &str) -> Result<(), String> {
                     return Err(format!("{op}: {err}"));
                 }
             }
-            Ok(())
+            Ok(Vec::new())
         }
         Some("settime") => {
             let mut next = || words.next().and_then(|w| w.parse::<i64>().ok());
@@ -228,7 +306,7 @@ fn control(command: &str) -> Result<(), String> {
             };
             let ts = libc::timespec { tv_sec: secs as _, tv_nsec: nanos as _ };
             match unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } {
-                0 => Ok(()),
+                0 => Ok(Vec::new()),
                 _ => Err(format!("settime: {}", std::io::Error::last_os_error())),
             }
         }
@@ -267,8 +345,8 @@ fn listen_sessions() -> RawFd {
     std::process::exit(1);
 }
 
-fn connect_host() -> Option<File> {
-    let addr = vsock_addr(HOST_CID, proto::READY_PORT);
+fn connect_host(port: u32) -> Option<File> {
+    let addr = vsock_addr(HOST_CID, port);
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return None;
@@ -284,7 +362,7 @@ fn connect_host() -> Option<File> {
 /// reconnect; any byte from the host means shut down.
 fn ready_link() -> ! {
     loop {
-        match connect_host() {
+        match connect_host(proto::READY_PORT) {
             Some(mut host) => {
                 let mut b = [0u8; 1];
                 if matches!(host.read(&mut b), Ok(1)) {
@@ -293,6 +371,56 @@ fn ready_link() -> ! {
             }
             None => std::thread::sleep(std::time::Duration::from_micros(500)),
         }
+    }
+}
+
+/// One /proc/meminfo field, in megabytes.
+fn meminfo(field: &str) -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix(field)?.strip_prefix(':')?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        / 1024
+}
+
+/// Elastic memory: keep the VM from touching more memory than it needs.
+///
+/// macOS never takes back a page a VM has written to, so the only way to stay
+/// small is not to spread out in the first place. The guest gets what its
+/// programs hold plus headroom; the rest sits in the memory balloon, untouched
+/// and costing the Mac nothing. The size grows when programs hold more, and
+/// never shrinks, since shrinking would give nothing back.
+///
+/// File cache does not count as need. The disk is already cached by macOS,
+/// which can drop that cache when the Mac is short; a second copy in here
+/// could never be returned. Writes are flushed early so they flow straight
+/// through instead of piling up in the little cache there is.
+fn memory_manager(max_mb: u64) {
+    const HEADROOM_MB: u64 = 512;
+    let _ = std::fs::write("/proc/sys/vm/dirty_background_bytes", (16u64 << 20).to_string());
+    let _ = std::fs::write("/proc/sys/vm/dirty_bytes", (128u64 << 20).to_string());
+    let Some(mut host) = (0..200).find_map(|_| {
+        connect_host(proto::MEMORY_PORT).or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            None
+        })
+    }) else {
+        return;
+    };
+    let mut target = 0;
+    while target < max_mb {
+        let stat = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
+        // The balloon's own pages count as used memory, so take them out.
+        let balloon = stat.lines().find_map(|l| l.strip_prefix("nr_balloon_pages ")?.parse::<u64>().ok()).unwrap_or(0);
+        let used = meminfo("MemTotal").saturating_sub(meminfo("MemAvailable")).saturating_sub(balloon * 4096 / (1 << 20));
+        let want = (((used + used / 4 + HEADROOM_MB) / 64 + 1) * 64).min(max_mb);
+        if want > target {
+            if writeln!(host, "{want}").is_err() {
+                return;
+            }
+            target = want;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
@@ -320,7 +448,7 @@ fn session(conn: File) {
         }
         Ok(proto::CONTROL) => {
             match control(&String::from_utf8_lossy(&payload)) {
-                Ok(()) => send(&writer, proto::EXIT, &0i32.to_le_bytes()),
+                Ok(reply) => send(&writer, proto::EXIT, &[&0i32.to_le_bytes()[..], &reply].concat()),
                 Err(e) => send(&writer, proto::ERROR, e.as_bytes()),
             };
             return;
@@ -340,6 +468,18 @@ fn session(conn: File) {
         .stderr(Stdio::piped());
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
+    }
+    // The agent is exempt from out-of-memory kills; what it runs is not.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                libc::write(fd, c"0".as_ptr() as *const _, 1);
+                libc::close(fd);
+            }
+            Ok(())
+        });
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -420,8 +560,36 @@ fn session(conn: File) {
     unsafe { libc::shutdown(writer.lock().unwrap().as_raw_fd(), libc::SHUT_RDWR) };
 }
 
+/// Filtered networking: offer an HTTP proxy on loopback and hand every
+/// connection, as is, to the host. The allowlist is enforced there.
+fn proxy_relay() {
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", proto::GUEST_PROXY_PORT)) else {
+        return log("proxy: cannot listen on loopback");
+    };
+    for client in listener.incoming().flatten() {
+        std::thread::spawn(move || {
+            let Some(host) = connect_host(proto::PROXY_PORT) else { return };
+            let client = File::from(std::os::fd::OwnedFd::from(client));
+            let (Ok(client2), Ok(host2)) = (client.try_clone(), host.try_clone()) else { return };
+            let up = std::thread::spawn(move || {
+                copy(&client2, &host2);
+                unsafe { libc::shutdown(host2.as_raw_fd(), libc::SHUT_WR) };
+            });
+            copy(&host, &client);
+            unsafe { libc::shutdown(client.as_raw_fd(), libc::SHUT_RDWR) };
+            let _ = up.join();
+        });
+    }
+}
+
 fn agent() -> ! {
     let listener = listen_sessions();
+    if boot_option("portal.proxy").is_some() {
+        std::thread::spawn(proxy_relay);
+    }
+    if let Some(max_mb) = boot_option("portal.memory").and_then(|v| v.parse().ok()) {
+        std::thread::spawn(move || memory_manager(max_mb));
+    }
     std::thread::spawn(|| ready_link());
     loop {
         let fd = unsafe {
@@ -449,9 +617,9 @@ fn main() {
     mount(c"cgroup2", c"/sys/fs/cgroup", c"cgroup2");
     load_group("core");
     loopback_up();
-    let net = boot_option("portal.net").is_some();
-    if net {
-        network_up();
+    let dhcp = boot_option("portal.net").and_then(|_| network_start());
+    if dhcp.is_none() && boot_option("portal.l2").is_some() {
+        load_group("net");
     }
     if !boot_options("portal.mount").is_empty() {
         load_group("share");
@@ -465,10 +633,15 @@ fn main() {
     } else if boot_option("portal.disk").is_some() {
         load_group("disk");
     }
-    if net {
-        let _ = std::fs::copy("/run/resolv.conf", "/etc/resolv.conf");
-    }
     mount_shares();
+    if boot_option("portal.proxy").is_some() {
+        let proxy = format!("http://127.0.0.1:{}", proto::GUEST_PROXY_PORT);
+        for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            std::env::set_var(name, &proxy);
+        }
+        std::env::set_var("no_proxy", "localhost,127.0.0.1");
+        std::env::set_var("NO_PROXY", "localhost,127.0.0.1");
+    }
     std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     std::env::set_var("HOME", "/root");
     std::env::set_var("TERM", "dumb");
@@ -484,19 +657,68 @@ fn main() {
         }
     }
 
-    let agent_pid = unsafe { libc::fork() };
+    // The network is up before the sandbox reports ready, but a boot hook
+    // that needs it immediately must wait for the default route itself.
+    if let Some(dhcp) = dhcp {
+        network_finish(dhcp);
+    }
+
+    // When the guest runs out of memory the kernel kills processes to make
+    // room. It must never pick the agent: without it the host cannot reach
+    // this VM. Programs the agent starts are made killable again (see
+    // `session`); anything the boot hook started keeps its own setting.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+
+    let mut restarts = 0;
+    let mut agent_pid = unsafe { libc::fork() };
     if agent_pid == 0 {
         agent();
     }
-    // PID 1: reap everything; power off when the agent goes away.
+    // PID 1: reap everything. The agent exiting cleanly is the host asking
+    // for shutdown; the agent dying any other way is an accident, and the VM
+    // (and whatever runs in it) carries on with a new agent.
     loop {
         let mut status = 0;
         let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
-        if pid == agent_pid || pid < 0 {
+        if pid < 0 || (pid == agent_pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
             unsafe {
                 libc::sync();
                 libc::reboot(libc::RB_POWER_OFF);
             }
         }
+        if pid == agent_pid {
+            restarts += 1;
+            if restarts > 20 {
+                // Something is wrong with the agent itself, not an accident.
+                log("the agent keeps dying; shutting down");
+                unsafe { libc::reboot(libc::RB_POWER_OFF) };
+            }
+            log(&format!("the agent died (wait status {status:#x}); starting a new one"));
+            report_memory_kills();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            agent_pid = unsafe { libc::fork() };
+            if agent_pid == 0 {
+                agent();
+            }
+        }
+    }
+}
+
+/// Copy the kernel's out-of-memory kill reports to the console log, which is
+/// where someone will look after a VM misbehaves.
+fn report_memory_kills() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(mut kmsg) = File::options().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg") else { return };
+    let mut record = vec![0u8; 8192];
+    let mut kills = Vec::new();
+    // Each read returns one record; it fails when there are no more.
+    while let Ok(n) = kmsg.read(&mut record) {
+        let line = String::from_utf8_lossy(&record[..n]);
+        if line.contains("Out of memory") || line.contains("invoked oom-killer") {
+            kills.push(line.split_once(';').map_or(line.to_string(), |(_, text)| text.trim().to_string()));
+        }
+    }
+    for kill in kills.iter().rev().take(12).rev() {
+        log(&format!("kernel: {kill}"));
     }
 }

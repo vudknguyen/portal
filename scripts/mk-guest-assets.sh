@@ -2,7 +2,9 @@
 # Build the "minimal" guest image from Alpine packages:
 #   target/guest/Image          raw arm64 kernel (unpacked from EFI zboot)
 #   target/guest/initramfs.cpio /init = portal-guest, vsock modules, busybox
-# and install both as $PORTAL_HOME/images/minimal/{kernel,initramfs}.
+# and install them as $PORTAL_HOME/images/kernel-alpine/{kernel,initramfs}.
+# $PORTAL_HOME/images/minimal gets Portal's own kernel when assets/kernel/Image
+# exists (scripts/mk-kernel.sh), else the same Alpine kernel.
 set -e
 cd "$(dirname "$0")/.."
 apk="${1:-assets/apk/linux-virt-6.18.63-r0.apk}"
@@ -25,8 +27,9 @@ case "$1" in
     /bin/busybox ip addr flush dev "$interface"
     /bin/busybox ip addr add "$ip/${mask:-24}" dev "$interface"
     [ -n "$router" ] && /bin/busybox ip route add default via "${router%% *}"
-    : > /run/resolv.conf
-    for d in $dns; do echo "nameserver $d" >> /run/resolv.conf; done
+    # The agent reads the DNS servers from our output.
+    for d in $dns; do echo "nameserver $d"; done
+    echo "address $ip"
     ;;
 esac
 SCRIPT
@@ -59,6 +62,10 @@ add_module() { # add_module <group> <name>: dependencies first, each module once
   echo "$1 $2" >> "$stage/modules/order"
 }
 add_module core vmw_vsock_virtio_transport
+# Without the entropy driver the kernel takes ~2 s to seed its random pool,
+# and anything that asks for random bytes at start (Go programs) waits for it.
+add_module core virtio-rng
+add_module core virtio_balloon
 add_module disk virtio_blk
 add_module disk ext4
 add_module net virtio_net
@@ -70,8 +77,28 @@ cp target/aarch64-unknown-linux-musl/release/portal-guest "$stage/init"
 chmod 755 "$stage/init"
 
 (cd "$stage" && find . | cpio -o -H newc 2>/dev/null) > "$out/initramfs.cpio"
-img="${PORTAL_HOME:-$HOME/.portal}/images/minimal"
+images="${PORTAL_HOME:-$HOME/.portal}/images"
+
+# The Alpine kernel with its modules: what the container-engine images boot.
+img="$images/kernel-alpine"
 mkdir -p "$img"
 cp "$out/Image" "$img/kernel"
 cp "$out/initramfs.cpio" "$img/initramfs"
-ls -l "$img/kernel" "$img/initramfs" "$stage/init"
+echo '{"description":"The full Alpine kernel; images name it when they need its modules"}' > "$img/info.json"
+
+# The stock image: Portal's own kernel if it has been built
+# (scripts/mk-kernel.sh), with its drivers compiled in and so no modules in
+# the initramfs. Otherwise the Alpine kernel.
+img="$images/minimal"
+mkdir -p "$img"
+if [ -f assets/kernel/Image ]; then
+  mv "$stage/modules" "$out/modules.unused"
+  (cd "$stage" && find . | cpio -o -H newc 2>/dev/null) > "$out/initramfs-lean.cpio"
+  rm -rf "$stage/modules"; mv "$out/modules.unused" "$stage/modules"
+  cp assets/kernel/Image "$img/kernel"
+  cp "$out/initramfs-lean.cpio" "$img/initramfs"
+else
+  cp "$out/Image" "$img/kernel"
+  cp "$out/initramfs.cpio" "$img/initramfs"
+fi
+ls -l "$images/minimal/kernel" "$images/minimal/initramfs" "$images/kernel-alpine/kernel" "$stage/init"

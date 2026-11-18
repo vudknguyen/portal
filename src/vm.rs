@@ -11,12 +11,13 @@ use objc2_virtualization::{
     VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration, VZSharedDirectory,
     VZSingleDirectoryShare, VZVirtioFileSystemDeviceConfiguration, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment,
     VZDiskImageSynchronizationMode, VZEntropyDeviceConfiguration,
-    VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZNATNetworkDeviceAttachment,
+    VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZNATNetworkDeviceAttachment,
     VZNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZSerialPortAttachment,
     VZSerialPortConfiguration, VZSocketDeviceConfiguration, VZStorageDeviceAttachment,
     VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
     VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioNetworkDeviceConfiguration,
-    VZVirtioEntropyDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
+    VZVirtioEntropyDeviceConfiguration, VZMemoryBalloonDeviceConfiguration,
+    VZVirtioTraditionalMemoryBalloonDevice, VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
     VZVirtioSocketDeviceConfiguration, VZVirtioSocketListener, VZVirtioSocketListenerDelegate,
     VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineDelegate,
 };
@@ -33,7 +34,8 @@ impl<T> MainOnly<T> {
 }
 
 define_class!(
-    // Accepts the guest agent's "ready" connection and hands over its fd.
+    // Accepts guest-initiated vsock connections on one port (the agent's
+    // "ready" link, or outbound proxy connections) and hands over their fds.
     #[unsafe(super(NSObject))]
     #[name = "PortalReadyListener"]
     #[ivars = Sender<RawFd>]
@@ -68,12 +70,14 @@ define_class!(
     unsafe impl VZVirtualMachineDelegate for StopDelegate {
         #[unsafe(method(guestDidStopVirtualMachine:))]
         fn guest_stopped(&self, _vm: &VZVirtualMachine) {
+            eprintln!("[runner {}] the guest shut itself down", std::process::id());
             println!("err guest shut down; see its console log");
             std::process::exit(1);
         }
 
         #[unsafe(method(virtualMachine:didStopWithError:))]
         fn stopped_with_error(&self, _vm: &VZVirtualMachine, error: &NSError) {
+            eprintln!("[runner {}] VM stopped with an error: {}", std::process::id(), error.localizedDescription());
             println!("err VM stopped: {}", error.localizedDescription());
             std::process::exit(1);
         }
@@ -91,13 +95,24 @@ pub struct LinuxSpec<'a> {
     pub cmdline: &'a str,
     /// Writable raw disk image, seen by the guest as /dev/vda.
     pub disk: Option<&'a str>,
+    /// A second, persistent disk (the guest sees it as vdb). Unlike the root
+    /// disk, guest flushes are passed through to the SSD.
+    pub data: Option<&'a str>,
     /// Attach a NAT network device. Without it the guest has no network.
     pub nat: bool,
+    /// One end of a datagram socket carrying raw Ethernet frames: a network
+    /// device on a private segment that Portal switches itself.
+    pub l2: Option<RawFd>,
     /// Host folders to share: (tag, host path, read-only).
     pub shares: &'a [(String, String, bool)],
 }
 
 pub struct LinuxVm {
+    /// Shrinks and grows the memory the guest may use; what the guest gives
+    /// up goes back to macOS.
+    pub balloon: Option<Retained<VZVirtioTraditionalMemoryBalloonDevice>>,
+    _memory: Option<(Retained<VZVirtioSocketListener>, Retained<ReadyDelegate>)>,
+    _proxy: Option<(Retained<VZVirtioSocketListener>, Retained<ReadyDelegate>)>,
     pub vm: Retained<VZVirtualMachine>,
     pub socket: Retained<VZVirtioSocketDevice>,
     _listener: Retained<VZVirtioSocketListener>,
@@ -110,8 +125,15 @@ fn file_url(path: &str) -> Retained<NSURL> {
 }
 
 /// Build (but do not start) a VM. Must be called on the main thread. The
-/// guest agent's ready connection arrives on `ready`.
-pub fn linux(spec: &LinuxSpec, ready: Sender<RawFd>) -> Result<LinuxVm, String> {
+/// guest agent's ready connection arrives on `ready`; if `proxy` is given, the
+/// guest's outbound proxy connections arrive there; if `memory` is given, the
+/// guest's memory-size requests arrive there.
+pub fn linux(
+    spec: &LinuxSpec,
+    ready: Sender<RawFd>,
+    proxy: Option<Sender<RawFd>>,
+    memory: Option<Sender<RawFd>>,
+) -> Result<LinuxVm, String> {
     unsafe {
         let boot =
             VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(spec.kernel));
@@ -145,16 +167,24 @@ pub fn linux(spec: &LinuxSpec, ready: Sender<RawFd>) -> Result<LinuxVm, String> 
         config.setSerialPorts(&NSArray::from_retained_slice(&[serial]));
         config.setEntropyDevices(&NSArray::from_retained_slice(&[entropy]));
         config.setSocketDevices(&NSArray::from_retained_slice(&[vsock]));
-        if let Some(disk) = spec.disk {
-            // Sandbox disks are disposable: use the host page cache and do
-            // not pass guest flushes through to the SSD.
+        let balloon: Retained<VZMemoryBalloonDeviceConfiguration> =
+            Retained::into_super(VZVirtioTraditionalMemoryBalloonDeviceConfiguration::new());
+        config.setMemoryBalloonDevices(&NSArray::from_retained_slice(&[balloon]));
+        // Sandbox root disks are disposable: use the host page cache and do
+        // not pass guest flushes through to the SSD. Data disks are kept.
+        let mut disks = Vec::new();
+        for (disk, sync) in [
+            (spec.disk, VZDiskImageSynchronizationMode::None),
+            (spec.data, VZDiskImageSynchronizationMode::Fsync),
+        ] {
+            let Some(disk) = disk else { continue };
             let attachment =
                 VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
                     VZDiskImageStorageDeviceAttachment::alloc(),
                     &file_url(disk),
                     false,
                     VZDiskImageCachingMode::Cached,
-                    VZDiskImageSynchronizationMode::None,
+                    sync,
                 )
                 .map_err(|e| format!("{disk}: {}", e.localizedDescription()))?;
             let attachment: &VZStorageDeviceAttachment = &attachment;
@@ -164,7 +194,10 @@ pub fn linux(spec: &LinuxSpec, ready: Sender<RawFd>) -> Result<LinuxVm, String> 
                     attachment,
                 ),
             );
-            config.setStorageDevices(&NSArray::from_retained_slice(&[block]));
+            disks.push(block);
+        }
+        if !disks.is_empty() {
+            config.setStorageDevices(&NSArray::from_retained_slice(&disks));
         }
         let mut shares = Vec::new();
         for (tag, host_path, read_only) in spec.shares {
@@ -186,13 +219,30 @@ pub fn linux(spec: &LinuxSpec, ready: Sender<RawFd>) -> Result<LinuxVm, String> 
         if !shares.is_empty() {
             config.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
         }
+        // Order matters to the guest: NAT is eth0 when present, the private
+        // segment comes after it.
+        let mut nets = Vec::new();
         if spec.nat {
             let net = VZVirtioNetworkDeviceConfiguration::new();
             let nat = VZNATNetworkDeviceAttachment::new();
             let nat: &VZNetworkDeviceAttachment = &nat;
             net.setAttachment(Some(nat));
-            let net: Retained<VZNetworkDeviceConfiguration> = Retained::into_super(net);
-            config.setNetworkDevices(&NSArray::from_retained_slice(&[net]));
+            nets.push(Retained::into_super(net));
+        }
+        if let Some(fd) = spec.l2 {
+            let net = VZVirtioNetworkDeviceConfiguration::new();
+            let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), fd, true);
+            let segment = VZFileHandleNetworkDeviceAttachment::initWithFileHandle(
+                VZFileHandleNetworkDeviceAttachment::alloc(),
+                &handle,
+            );
+            let segment: &VZNetworkDeviceAttachment = &segment;
+            net.setAttachment(Some(segment));
+            nets.push(Retained::into_super(net));
+        }
+        if !nets.is_empty() {
+            let nets: Vec<Retained<VZNetworkDeviceConfiguration>> = nets;
+            config.setNetworkDevices(&NSArray::from_retained_slice(&nets));
         }
         config
             .validateWithError()
@@ -213,6 +263,30 @@ pub fn linux(spec: &LinuxSpec, ready: Sender<RawFd>) -> Result<LinuxVm, String> 
         let listener = VZVirtioSocketListener::new();
         listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         socket.setSocketListener_forPort(&listener, portal_proto::READY_PORT);
-        Ok(LinuxVm { vm, socket, _listener: listener, _delegate: delegate, _stop: stop })
+        let balloon = vm
+            .memoryBalloonDevices()
+            .firstObject()
+            .and_then(|d| d.downcast::<VZVirtioTraditionalMemoryBalloonDevice>().ok());
+        let memory = memory.map(|tx| {
+            let delegate: Retained<ReadyDelegate> = {
+                let this = ReadyDelegate::alloc().set_ivars(tx);
+                msg_send![super(this), init]
+            };
+            let listener = VZVirtioSocketListener::new();
+            listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            socket.setSocketListener_forPort(&listener, portal_proto::MEMORY_PORT);
+            (listener, delegate)
+        });
+        let proxy = proxy.map(|tx| {
+            let delegate: Retained<ReadyDelegate> = {
+                let this = ReadyDelegate::alloc().set_ivars(tx);
+                msg_send![super(this), init]
+            };
+            let listener = VZVirtioSocketListener::new();
+            listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            socket.setSocketListener_forPort(&listener, portal_proto::PROXY_PORT);
+            (listener, delegate)
+        });
+        Ok(LinuxVm { balloon, _memory: memory, _proxy: proxy, vm, socket, _listener: listener, _delegate: delegate, _stop: stop })
     }
 }

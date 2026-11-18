@@ -35,12 +35,23 @@ struct Spec {
     image: String,
     cpus: u64,
     mem_mb: u64,
-    /// "none" or "nat".
+    /// "none", "nat" or "filtered".
     net: String,
+    /// Hosts a filtered sandbox may reach (`host`, `*.domain`, `host:port`).
+    allow: Vec<String>,
     /// Attach this file as a raw, writable, non-root disk (image building).
     raw_disk: Option<String>,
     /// Host folders shared into the guest: (host path, guest path, read-only).
     mounts: Vec<(String, String, bool)>,
+    /// Private network segment to join (see switch.rs).
+    l2: Option<String>,
+    /// Boot from a clone of this root disk instead of the image's own.
+    root_disk: Option<String>,
+    /// A persistent second disk (vdb in the guest), created by the caller.
+    data_disk: Option<String>,
+    /// Hand memory the guest is not using back to macOS, and give it back to
+    /// the guest (up to `mem_mb`) when it needs more.
+    elastic: bool,
 }
 
 struct Sandbox {
@@ -84,6 +95,14 @@ impl Sandbox {
     }
 
     fn stop(mut self) {
+        crate::switch::unplug(&self.id);
+        // A VM that stopped by itself leaves its console log behind as
+        // evidence; one we stop does not.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            let log = paths::console_log(&self.id);
+            let _ = std::fs::rename(&log, log.with_extension("exited"));
+            eprintln!("[portald] sandbox {} had stopped on its own; console kept at {}", self.id, log.with_extension("exited").display());
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         cleanup_files(&self.id);
@@ -94,7 +113,7 @@ impl Sandbox {
 }
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     active: HashMap<String, Sandbox>,
     pool: HashMap<Spec, Vec<Sandbox>>,
     /// Pool boots in flight, so concurrent creates do not over-fill.
@@ -103,7 +122,7 @@ struct State {
     recent: Vec<Spec>,
 }
 
-type Shared = Arc<Mutex<State>>;
+pub(crate) type Shared = Arc<Mutex<State>>;
 
 fn pool_size() -> usize {
     std::env::var("PORTAL_POOL").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
@@ -166,12 +185,33 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
         return Err(format!("invalid image name: {image}"));
     }
     let net = req["net"].as_str().unwrap_or("none");
-    if !matches!(net, "none" | "nat") {
-        return Err(format!("unknown network mode '{net}' (none, nat)"));
+    if !matches!(net, "none" | "nat" | "filtered") {
+        return Err(format!("unknown network mode '{net}' (none, nat, filtered)"));
+    }
+    let mut allow: Vec<String> = Vec::new();
+    for entry in req["allow"].as_array().into_iter().flatten() {
+        let entry = entry.as_str().unwrap_or("");
+        let ok = !entry.is_empty()
+            && entry.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'*' | b':'))
+            && (!entry.contains('*') || (entry.starts_with("*.") && entry.matches('*').count() == 1));
+        if !ok {
+            return Err(format!("bad allowlist entry '{entry}' (use host, *.domain or host:port)"));
+        }
+        allow.push(entry.to_ascii_lowercase());
+    }
+    allow.sort();
+    allow.dedup();
+    if !allow.is_empty() && net != "filtered" {
+        return Err("an allowlist needs net=filtered".into());
     }
     let mut mounts = Vec::new();
     for m in req["mounts"].as_array().into_iter().flatten() {
         let (host, guest) = (m["host"].as_str().unwrap_or(""), m["guest"].as_str().unwrap_or(""));
+        // Clients resolve paths; the daemon's own working directory must
+        // never decide what a relative path means.
+        if !host.starts_with('/') {
+            return Err(format!("mount source '{host}' must be an absolute path"));
+        }
         let host = std::fs::canonicalize(host).map_err(|e| format!("mount {host}: {e}"))?;
         if !host.is_dir() {
             return Err(format!("mount {}: not a directory", host.display()));
@@ -183,11 +223,16 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
     }
     Ok(Spec {
         mounts,
+        allow,
         image: image.to_string(),
         cpus: req["cpus"].as_u64().unwrap_or(2).clamp(1, 64),
         mem_mb: req["mem_mb"].as_u64().unwrap_or(512).clamp(64, 1 << 20),
         net: net.to_string(),
         raw_disk: req["raw_disk"].as_str().map(String::from),
+        elastic: req["elastic_memory"].as_bool() == Some(true),
+        l2: req["l2"].as_str().map(String::from),
+        root_disk: req["root_disk"].as_str().map(String::from),
+        data_disk: req["data_disk"].as_str().map(String::from),
     })
 }
 
@@ -200,7 +245,13 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
     }
     // An image may bring its own kernel and initramfs; most are just a root
     // disk and boot with the stock ones, so they always get the current agent.
-    let stock = paths::image_dir("minimal");
+    // An image can also name another image whose kernel it needs ("kernel"
+    // in its info.json): the engine images use the full Alpine kernel.
+    let named: Option<String> = std::fs::read(dir.join("info.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|info| info["kernel"].as_str().filter(|k| paths::is_safe_name(k)).map(String::from));
+    let stock = paths::image_dir(named.as_deref().unwrap_or("minimal"));
     let pick = |file: &str| Some(dir.join(file)).filter(|p| p.exists()).unwrap_or(stock.join(file));
     let (kernel, initramfs) = (pick("kernel"), pick("initramfs"));
     if !kernel.exists() || !initramfs.exists() {
@@ -218,12 +269,24 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         .arg(format!("socket={}", paths::sandbox_socket(&id).display()))
         .arg(format!("console={}", paths::console_log(&id).display()));
 
+    if spec.net == "filtered" {
+        cmd.arg(format!("allow={}", spec.allow.join(",")));
+    }
+    if spec.elastic {
+        cmd.arg("elastic=1");
+    }
+    if let Some(data) = &spec.data_disk {
+        cmd.arg(format!("data={data}"));
+    }
     for (host, guest, read_only) in &spec.mounts {
         cmd.arg(format!("share={}:{guest}:{host}", if *read_only { "ro" } else { "rw" }));
     }
 
     let image_root = dir.join("rootfs.img");
-    let root_source = root_from.map(Path::to_path_buf).or(image_root.exists().then_some(image_root));
+    let root_source = root_from
+        .map(Path::to_path_buf)
+        .or(spec.root_disk.as_ref().map(PathBuf::from))
+        .or(image_root.exists().then_some(image_root));
     let mut disk = None;
     if let Some(raw) = &spec.raw_disk {
         cmd.arg(format!("disk={raw}"));
@@ -234,11 +297,33 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         disk = Some(clone);
     }
 
+    // A private segment: the runner inherits one end of a socket pair, the
+    // switch keeps the other.
+    let mut segment = None;
+    if let Some(name) = &spec.l2 {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let (vm_end, switch_end) = crate::switch::pair()?;
+        let fd = vm_end.as_raw_fd();
+        cmd.arg(format!("l2={fd}"));
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::fcntl(fd, libc::F_SETFD, 0);
+                Ok(())
+            })
+        };
+        segment = Some((name.clone(), vm_end, switch_end));
+    }
+
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn runner: {e}"))?;
+    if let Some((name, vm_end, switch_end)) = segment {
+        drop(vm_end); // the runner has its own copy now
+        crate::switch::plug(&name, &id, switch_end);
+    }
     let stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
@@ -247,6 +332,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
     let Some(boot_ms) = line.trim().strip_prefix("ready ").and_then(|ms| ms.parse().ok()) else {
         let _ = child.kill();
         let _ = child.wait();
+        crate::switch::unplug(&id);
         // Keep the console log: it usually says why the guest died.
         let _ = std::fs::remove_file(paths::sandbox_socket(&id));
         let _ = std::fs::remove_file(paths::sandbox_disk(&id));
@@ -336,18 +422,30 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
     Ok(reply)
 }
 
+/// Run `f` on one sandbox without holding the daemon lock: the sandbox is
+/// taken out of the table for the duration, so a guest that stalls (these
+/// operations wait on the guest) delays only requests for itself.
+fn with_sandbox<T>(
+    state: &Shared,
+    id: &str,
+    f: impl FnOnce(&mut Sandbox) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut sandbox = state.lock().unwrap().active.remove(id).ok_or(format!("no such sandbox: {id}"))?;
+    let result = f(&mut sandbox);
+    state.lock().unwrap().active.insert(id.to_string(), sandbox);
+    result
+}
+
 /// New sandbox whose disk starts as a copy of a running sandbox's disk.
 /// Processes and memory are not carried over; the fork boots fresh.
 fn fork(state: &Shared, req: &Value) -> Result<Value, String> {
     let t0 = Instant::now();
     let id = req["id"].as_str().ok_or("missing id")?;
     let staging = paths::run_dir().join(format!("fork-{}.disk", new_id()));
-    let spec = {
-        let mut s = state.lock().unwrap();
-        let source = s.active.get_mut(id).ok_or(format!("no such sandbox: {id}"))?;
+    let spec = with_sandbox(state, id, |source| {
         source.clone_disk(&staging)?;
-        source.spec.clone()
-    };
+        Ok(source.spec.clone())
+    })?;
     let booted = boot(&spec, Some(&staging));
     let _ = std::fs::remove_file(&staging);
     let sandbox = booted?;
@@ -370,25 +468,25 @@ fn snapshot(state: &Shared, req: &Value) -> Result<Value, String> {
     if dest.exists() {
         return Err(format!("image '{name}' already exists"));
     }
-    let mut s = state.lock().unwrap();
-    let source = s.active.get_mut(id).ok_or(format!("no such sandbox: {id}"))?;
-    if source.disk.is_none() {
-        return Err("sandbox has no disk (its image runs from memory)".into());
-    }
-    let from = paths::image_dir(&source.spec.image);
-    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    // Carry over a custom kernel or initramfs if the source image has one.
-    let mut result = Ok(());
-    for file in ["kernel", "initramfs"] {
-        if from.join(file).exists() && source.spec.image != "minimal" {
-            result = result.and_then(|()| clone_file(&from.join(file), &dest.join(file)));
+    with_sandbox(state, id, |source| {
+        if source.disk.is_none() {
+            return Err("sandbox has no disk (its image runs from memory)".into());
         }
-    }
-    let result = result.and_then(|()| source.clone_disk(&dest.join("rootfs.img")));
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&dest);
-    }
-    result.map(|()| json!({ "image": name }))
+        let from = paths::image_dir(&source.spec.image);
+        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        // Carry over a custom kernel or initramfs if the source image has one.
+        let mut result = Ok(());
+        for file in ["kernel", "initramfs", "info.json"] {
+            if from.join(file).exists() && source.spec.image != "minimal" {
+                result = result.and_then(|()| clone_file(&from.join(file), &dest.join(file)));
+            }
+        }
+        let result = result.and_then(|()| source.clone_disk(&dest.join("rootfs.img")));
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+        result.map(|()| json!({ "image": name }))
+    })
 }
 
 fn check_forward(host: &str, guest: &str) -> Result<(), String> {
@@ -418,11 +516,14 @@ fn forward(state: &Shared, req: &Value) -> Result<Value, String> {
 /// TCP ports that containers in a sandbox's Docker-compatible engine publish.
 fn published_ports(id: &str, engine_socket: &str) -> Result<Vec<u16>, String> {
     let mut stream = client::tunnel(id, &format!("unix:{engine_socket}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     stream
         .write_all(b"GET /v1.41/containers/json HTTP/1.0\r\nHost: portal\r\n\r\n")
         .map_err(|e| e.to_string())?;
+    // The guest answers this; bound how much and how long we listen.
     let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).map_err(|e| e.to_string())?;
+    (&stream).take(4 << 20).read_to_end(&mut reply).map_err(|e| e.to_string())?;
     let body = reply.windows(4).position(|w| w == b"\r\n\r\n").map(|i| &reply[i + 4..]).ok_or("bad reply")?;
     let containers: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let mut ports: Vec<u16> = containers
@@ -438,6 +539,29 @@ fn published_ports(id: &str, engine_socket: &str) -> Result<Vec<u16>, String> {
     Ok(ports)
 }
 
+/// A connection that produces bytes whenever a container starts or dies.
+fn container_events(id: &str, engine_socket: &str) -> Result<std::os::unix::net::UnixStream, String> {
+    let mut stream = client::tunnel(id, &format!("unix:{engine_socket}"))?;
+    // filters={"type":["container"],"event":["start","die"]}
+    let filters = "%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B%22start%22%2C%22die%22%5D%7D";
+    write!(stream, "GET /v1.41/events?filters={filters} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
+    // Read the response head; what follows is one line per event.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if (&stream).read(&mut byte).map_err(|e| e.to_string())? == 0 || head.len() > 8192 {
+            return Err("engine closed the event stream".into());
+        }
+        head.push(byte[0]);
+    }
+    if !head.starts_with(b"HTTP/1.0 200") && !head.starts_with(b"HTTP/1.1 200") {
+        return Err("engine refused the event stream".into());
+    }
+    let _ = stream.set_read_timeout(None);
+    Ok(stream)
+}
+
 /// Keep localhost in step with a container engine: every published container
 /// port becomes 127.0.0.1:PORT on the host, and goes away with its container.
 fn watch_ports(state: &Shared, req: &Value) -> Result<Value, String> {
@@ -450,11 +574,17 @@ fn watch_ports(state: &Shared, req: &Value) -> Result<Value, String> {
     std::thread::spawn(move || {
         let (mut live, mut refused): (Vec<u16>, Vec<u16>) = (Vec::new(), Vec::new());
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
             if !state.lock().unwrap().active.contains_key(&id) {
                 return;
             }
-            let Ok(wanted) = published_ports(&id, &engine) else { continue };
+            // Subscribe before listing, so a container that starts in between
+            // is not missed; then sleep until the engine reports a change.
+            // An idle engine is not polled, so it costs no CPU.
+            let events = container_events(&id, &engine);
+            let Ok(wanted) = published_ports(&id, &engine) else {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            };
             let mut s = state.lock().unwrap();
             let Some(sandbox) = s.active.get_mut(&id) else { return };
             let fresh: Vec<u16> =
@@ -479,6 +609,13 @@ fn watch_ports(state: &Shared, req: &Value) -> Result<Value, String> {
             }
             live.retain(|p| wanted.contains(p));
             refused.retain(|p| wanted.contains(p));
+            drop(s);
+            let waited = std::time::Instant::now();
+            let changed = events.is_ok_and(|stream| (&stream).read(&mut [0u8; 512]).is_ok_and(|n| n > 0));
+            if !changed && waited.elapsed() < std::time::Duration::from_millis(500) {
+                // No event stream (engine restarting, sandbox going away).
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
     });
     Ok(json!({}))
@@ -492,7 +629,18 @@ fn images() -> Value {
         .filter(|e| e.path().join("kernel").exists() || e.path().join("rootfs.img").exists())
         .map(|e| {
             let size = std::fs::metadata(e.path().join("rootfs.img")).ok().map(|m| m.len());
-            json!({ "name": e.file_name().to_string_lossy(), "disk_bytes": size })
+            // Optional info.json: what the image is and which hosts its
+            // package manager needs, so an agent can write a tight allowlist.
+            let info: Value = std::fs::read(e.path().join("info.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(json!({}));
+            json!({
+                "name": e.file_name().to_string_lossy(),
+                "disk_bytes": size,
+                "description": info["description"],
+                "package_hosts": info["package_hosts"],
+            })
         })
         .collect();
     names.sort_by_key(|v| v["name"].as_str().map(String::from));
@@ -524,7 +672,7 @@ fn destroy(state: &Shared, req: &Value) -> Result<Value, String> {
     let id = req["id"].as_str().ok_or("missing id")?;
     let sandbox = state.lock().unwrap().active.remove(id).ok_or(format!("no such sandbox: {id}"))?;
     sandbox.stop();
-    Ok(json!({}))
+    Ok(json!({ "destroyed": id }))
 }
 
 fn list(state: &Shared) -> Value {
@@ -540,6 +688,7 @@ fn list(state: &Shared) -> Value {
                 "cpus": sb.spec.cpus,
                 "mem_mb": sb.spec.mem_mb,
                 "net": sb.spec.net,
+                "allow": sb.spec.allow,
                 "boot_ms": sb.boot_ms,
                 "created": sb.created,
                 "state": if running { "running" } else { "exited" },
@@ -551,7 +700,7 @@ fn list(state: &Shared) -> Value {
     json!({ "sandboxes": rows, "warm": warm })
 }
 
-fn handle(state: &Shared, req: &Value) -> Result<Value, String> {
+pub(crate) fn handle(state: &Shared, req: &Value) -> Result<Value, String> {
     match req["op"].as_str() {
         Some("create") => create(state, req),
         Some("fork") => fork(state, req),
@@ -562,8 +711,11 @@ fn handle(state: &Shared, req: &Value) -> Result<Value, String> {
         Some("watch_ports") => watch_ports(state, req),
         Some("images") => Ok(images()),
         Some("remove_image") => remove_image(state, req),
+        Some("docker_serve") => crate::dockerapi::serve(state),
+        Some("docker_stop") => Ok(crate::dockerapi::stop()),
         Some("ping") => Ok(json!({ "pid": std::process::id() })),
         Some("shutdown") => {
+            crate::dockerapi::stop();
             let mut s = state.lock().unwrap();
             let pooled: Vec<Sandbox> = s.pool.drain().flat_map(|(_, v)| v).collect();
             let active: Vec<Sandbox> = s.active.drain().map(|(_, v)| v).collect();

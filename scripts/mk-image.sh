@@ -54,5 +54,8 @@ case "$rootfs" in
   *)          $P exec -i "$id" tar -x -C /mnt < "$rootfs" ;;
 esac
 $P exec "$id" -- sh -c 'sync && umount /mnt'
+if [ "$name" = alpine ]; then
+  echo '{"description":"Alpine Linux 3.23, busybox userland, apk package manager","package_hosts":["dl-cdn.alpinelinux.org"]}' > "$img/info.json"
+fi
 built=1
 echo "built image '$name': $(du -h "$img/rootfs.img" | cut -f1) used of ${size} MB"

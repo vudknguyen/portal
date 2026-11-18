@@ -1,6 +1,7 @@
 #!/bin/sh
-# End-to-end checks for the container layer, driven by the real Docker CLI
-# and Docker Compose. Needs the containers image
+# End-to-end checks for the shared-engine mode (portal docker up --shared:
+# all containers in one engine VM), driven by the real Docker CLI and Docker
+# Compose. Needs the containers image
 # (scripts/mk-containers-image.sh), docker, and internet access for pulls.
 # Only DOCKER_HOST for this script is changed; your Docker contexts are not.
 cd "$(dirname "$0")/.."
@@ -11,10 +12,10 @@ check() { # check <name> <expected> <actual>
 }
 work=$(mktemp -d)
 
-eval "$($P docker up)"
-check "docker up prints DOCKER_HOST" "unix://${PORTAL_HOME:-$HOME/.portal}/docker.sock" "$DOCKER_HOST"
+eval "$($P docker up --shared)"
+check "docker up prints DOCKER_HOST" "unix://${PORTAL_HOME:-$HOME/.portal}/shared.sock" "$DOCKER_HOST"
 check "second docker up reuses the engine" "$(cat "${PORTAL_HOME:-$HOME/.portal}/docker.id")" \
-  "$($P docker up >/dev/null; cat "${PORTAL_HOME:-$HOME/.portal}/docker.id")"
+  "$($P docker up --shared >/dev/null; cat "${PORTAL_HOME:-$HOME/.portal}/docker.id")"
 check "docker reaches a linux/arm64 engine" "linux/arm64" "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null)"
 check "docker run" "hi" "$(docker run --rm busybox echo hi 2>/dev/null)"
 check "exit code passes through" 3 "$(docker run --rm busybox sh -c 'exit 3' >/dev/null 2>&1; echo $?)"
@@ -56,8 +57,8 @@ rm "$bind/in.txt" "$bind/out.txt"; rmdir "$bind"
 docker rmi -f portal-smoke >/dev/null 2>&1
 
 $P docker down
-check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^docker.sock$')"
-$P docker env >/dev/null 2>&1; check "docker env fails when down" 125 $?
+check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^shared.sock$')"
+$P docker env --shared >/dev/null 2>&1; check "docker env fails when down" 125 $?
 
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"

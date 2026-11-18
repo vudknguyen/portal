@@ -1,0 +1,1656 @@
+//! The Docker API, answered by Portal itself, with every container in its
+//! own VM.
+//!
+//!   docker / compose ──> $PORTAL_HOME/docker.sock ──> this module
+//!        containers: one VM each, booted from the image's filesystem
+//!        images, builds, registries: passed through to one "image engine"
+//!                                    VM running dockerd, started on demand
+//!
+//! A container's VM is destroyed when its process exits, so its memory goes
+//! back to macOS at once. The image engine is stopped after it has been idle
+//! for a while (`PORTAL_ENGINE_IDLE` seconds, default 30); its images live on
+//! a persistent disk, `$PORTAL_HOME/engine/data.img`.
+//!
+//! An image becomes bootable by exporting its filesystem into an ext4 disk
+//! image, once per image, cached under `$PORTAL_HOME/oci/<image id>/`. Each
+//! container boots from a copy-on-write clone of that disk.
+//!
+//! Not done yet: terminals (`-t` has no pty), running as a non-root `User`,
+//! single-file bind mounts, network separation between Compose projects
+//! (every container can reach every other), restart policies, health checks.
+//! State is in memory: containers do not survive the daemon.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use portal_proto as proto;
+use serde_json::{json, Value};
+
+use crate::{client, daemon, paths};
+
+const API_VERSION: &str = "1.47";
+const ENGINE_SOCKET: &str = "/run/docker.sock";
+
+type Fail = (u16, String);
+type Reply = Result<(u16, Value), Fail>;
+
+/// A container's output, kept for `logs` and streamed to `attach`.
+#[derive(Default)]
+struct Log {
+    /// (stream kind, bytes) in arrival order, and whether the process ended.
+    chunks: Mutex<(Vec<(u8, Vec<u8>)>, bool, usize)>,
+    changed: Condvar,
+}
+
+impl Log {
+    fn push(&self, kind: u8, data: &[u8]) {
+        let mut g = self.chunks.lock().unwrap();
+        g.2 += data.len();
+        g.0.push((kind, data.to_vec()));
+        // Bound memory: forget the oldest output, keeping positions stable.
+        let mut i = 0;
+        while g.2 > 16 << 20 && i < g.0.len() {
+            g.2 -= g.0[i].1.len();
+            g.0[i].1 = Vec::new();
+            i += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    fn finish(&self) {
+        self.chunks.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+
+    /// Write output from position `from` on, as Docker's multiplexed stream
+    /// (or raw for terminals). With `follow`, keeps going until the process
+    /// ends or the reader goes away.
+    fn stream(&self, mut from: usize, follow: bool, raw: bool, kinds: (bool, bool), mut out: impl Write) {
+        loop {
+            let batch: Vec<(u8, Vec<u8>)> = {
+                let mut g = self.chunks.lock().unwrap();
+                while follow && g.0.len() <= from && !g.1 {
+                    g = self.changed.wait(g).unwrap();
+                }
+                if g.0.len() <= from {
+                    return;
+                }
+                g.0[from..].to_vec()
+            };
+            from += batch.len();
+            for (kind, data) in batch {
+                let stream = if kind == proto::STDERR { 2u8 } else { 1u8 };
+                if data.is_empty() || (stream == 1 && !kinds.0) || (stream == 2 && !kinds.1) {
+                    continue;
+                }
+                let mut frame = Vec::with_capacity(data.len() + 8);
+                if !raw {
+                    frame.extend_from_slice(&[stream, 0, 0, 0]);
+                    frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                }
+                frame.extend_from_slice(&data);
+                if out.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+            let _ = out.flush();
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.chunks.lock().unwrap().0.len()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Created,
+    Running,
+    Exited,
+}
+
+struct Container {
+    id: String,
+    name: String,
+    /// The create request, as sent.
+    body: Value,
+    image: String,
+    image_id: String,
+    image_config: Value,
+    created: SystemTime,
+    started: Option<SystemTime>,
+    finished: Option<SystemTime>,
+    status: Status,
+    exit_code: i64,
+    /// The VM this container runs in, while it runs.
+    sandbox: Option<String>,
+    /// The main process's session: signals and stdin are written here.
+    session: Option<UnixStream>,
+    log: Arc<Log>,
+    /// Address on its network's private segment, and that segment's id.
+    address: String,
+    segment: String,
+    /// (container port/proto, host port) published on localhost.
+    ports: Vec<(String, u16)>,
+}
+
+struct ExecState {
+    container: String,
+    body: Value,
+    running: bool,
+    exit_code: i64,
+}
+
+#[derive(Default)]
+struct Inner {
+    containers: HashMap<String, Container>,
+    networks: HashMap<String, Value>,
+    execs: HashMap<String, ExecState>,
+    events: Vec<mpsc::Sender<String>>,
+    /// Image reference -> (image id, image config), so running a known image
+    /// does not need the image engine. Cleared when images may have changed.
+    refs: HashMap<String, (String, Value)>,
+    /// Exit codes of containers that were removed, for a `wait` that asks
+    /// after the fact (`docker run --rm` does).
+    gone: HashMap<String, i64>,
+    /// How many address ranges have been handed to networks.
+    subnets: u8,
+    /// Bumped on teardown; a listener from an older generation stops.
+    generation: u64,
+}
+
+struct Engine {
+    id: Option<String>,
+    users: usize,
+    last_used: Instant,
+}
+
+struct Api {
+    daemon: daemon::Shared,
+    inner: Mutex<Inner>,
+    changed: Condvar,
+    engine: Mutex<Engine>,
+    /// One image conversion at a time.
+    converting: Mutex<()>,
+}
+
+static API: OnceLock<Arc<Api>> = OnceLock::new();
+
+fn socket_path() -> PathBuf {
+    paths::home().join("docker.sock")
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).expect("/dev/urandom");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// RFC 3339 in UTC, the way Docker prints times.
+fn rfc3339(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (secs, nanos) = (d.as_secs() as i64, d.subsec_nanos());
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{nanos:09}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn ago(t: SystemTime) -> String {
+    let s = t.elapsed().map_or(0, |d| d.as_secs());
+    match s {
+        0..=59 => format!("{s} seconds"),
+        60..=3599 => format!("{} minutes", s / 60),
+        3600..=86399 => format!("{} hours", s / 3600),
+        _ => format!("{} days", s / 86400),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let hex = |i: usize| bytes.get(i).and_then(|&b| (b as char).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (b'+', _, _) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------------------------------------------------------- image engine
+
+impl Api {
+    /// Make sure the image engine VM is up, and count one more user of it.
+    fn engine_acquire(&self) -> Result<String, String> {
+        let mut engine = self.engine.lock().unwrap();
+        if let Some(id) = &engine.id {
+            let alive = daemon::handle(&self.daemon, &json!({ "op": "list" }))
+                .ok()
+                .and_then(|l| l["sandboxes"].as_array().map(|a| a.iter().any(|s| s["id"] == id.as_str() && s["state"] == "running")))
+                .unwrap_or(false);
+            if !alive {
+                engine.id = None;
+            }
+        }
+        if engine.id.is_none() {
+            let dir = paths::home().join("engine");
+            let oci = paths::home().join("oci");
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::create_dir_all(&oci)).map_err(|e| e.to_string())?;
+            let data = dir.join("data.img");
+            if !data.exists() {
+                // Sparse: takes space only as images are stored.
+                File::create(&data).and_then(|f| f.set_len(64 << 30)).map_err(|e| format!("{}: {e}", data.display()))?;
+            }
+            let created = daemon::handle(
+                &self.daemon,
+                &json!({
+                    "op": "create", "image": "docker", "net": "nat", "pool": false, "elastic_memory": true,
+                    "cpus": 4, "mem_mb": 4096, "data_disk": data,
+                    "mounts": [{ "host": oci, "guest": "/oci" }],
+                }),
+            )
+            .map_err(|e| format!("cannot start the image engine: {e} (build its image: scripts/mk-containers-image.sh)"))?;
+            let id = created["id"].as_str().unwrap_or("").to_string();
+            let wait = format!("i=0; until [ -S {ENGINE_SOCKET} ]; do i=$((i+1)); [ $i -gt 2000 ] && exit 1; sleep 0.01; done");
+            if engine_sh(&id, &wait, 30).map(|(code, _)| code) != Ok(0) {
+                let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": id }));
+                return Err("the image engine did not start".into());
+            }
+            engine.id = Some(id);
+        }
+        engine.users += 1;
+        Ok(engine.id.clone().unwrap())
+    }
+
+    fn engine_release(&self) {
+        let mut engine = self.engine.lock().unwrap();
+        engine.users = engine.users.saturating_sub(1);
+        engine.last_used = Instant::now();
+    }
+
+    /// Stop the image engine cleanly, so its disk is consistent.
+    fn engine_stop(&self) {
+        let mut engine = self.engine.lock().unwrap();
+        if let Some(id) = engine.id.take() {
+            let stop = "kill $(pidof dockerd) 2>/dev/null; i=0; while pidof dockerd >/dev/null && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; sync; umount /var/lib/docker 2>/dev/null; sync";
+            let _ = engine_sh(&id, stop, 15);
+            let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": id }));
+        }
+    }
+
+    /// One request to the image engine's own Docker API.
+    fn engine_request(&self, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
+        let id = self.engine_acquire()?;
+        let result = (|| {
+            let mut stream = client::tunnel(&id, &format!("unix:{ENGINE_SOCKET}"))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+            write!(stream, "{method} /v{API_VERSION}{path} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
+            let mut reply = Vec::new();
+            (&stream).take(16 << 20).read_to_end(&mut reply).map_err(|e| e.to_string())?;
+            let split = reply.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad reply from the image engine")?;
+            let status = std::str::from_utf8(&reply[..split])
+                .ok()
+                .and_then(|h| h.split(' ').nth(1)?.parse().ok())
+                .ok_or("bad reply from the image engine")?;
+            Ok((status, reply[split + 4..].to_vec()))
+        })();
+        self.engine_release();
+        result
+    }
+
+    /// Image id and config for a reference, from the cache or the engine.
+    fn image(&self, reference: &str) -> Result<(String, Value), Fail> {
+        if let Some(hit) = self.inner.lock().unwrap().refs.get(reference) {
+            if oci_dir(&hit.0).join("rootfs.img").exists() {
+                return Ok(hit.clone());
+            }
+        }
+        let (status, body) = self
+            .engine_request("GET", &format!("/images/{reference}/json"))
+            .map_err(|e| (500, e))?;
+        if status != 200 {
+            return Err((404, format!("No such image: {reference}")));
+        }
+        let info: Value = serde_json::from_slice(&body).map_err(|e| (500, e.to_string()))?;
+        let id = info["Id"].as_str().unwrap_or("").to_string();
+        self.rootfs(&id).map_err(|e| (500, e))?;
+        let found = (id, info["Config"].clone());
+        self.inner.lock().unwrap().refs.insert(reference.to_string(), found.clone());
+        Ok(found)
+    }
+
+    /// The bootable disk for an image, converting it on first use.
+    fn rootfs(&self, image_id: &str) -> Result<PathBuf, String> {
+        let dir = oci_dir(image_id);
+        let disk = dir.join("rootfs.img");
+        let _one = self.converting.lock().unwrap();
+        if disk.exists() {
+            return Ok(disk);
+        }
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let id = self.engine_acquire()?;
+        // Export the image's filesystem and pack it into an ext4 image,
+        // written straight to the shared folder. Sparse: 16 GB is the limit a
+        // container can grow to, not what it takes.
+        let script = format!(
+            "set -e; export DOCKER_HOST=unix://{ENGINE_SOCKET}; d=/oci/{name}; t=/var/lib/docker/portal-tmp-{name}; \
+             rm -rf $t; mkdir -p $d $t; \
+             c=$(docker create {image_id} 2>/dev/null || docker create {image_id} /portal-no-command); \
+             docker export $c | tar -x -C $t; docker rm $c >/dev/null; \
+             mkdir -p $t/etc $t/proc $t/sys $t/dev $t/tmp $t/run; \
+             mke2fs -q -t ext4 -d $t -E lazy_itable_init=1,lazy_journal_init=1 $d/rootfs.tmp 16G; \
+             mv $d/rootfs.tmp $d/rootfs.img; rm -rf $t"
+        );
+        let result = engine_sh(&id, &script, 900);
+        self.engine_release();
+        match result {
+            Ok((0, _)) if disk.exists() => Ok(disk),
+            Ok((_, output)) => Err(format!("cannot prepare image: {}", output.trim())),
+            Err(e) => Err(format!("cannot prepare image: {e}")),
+        }
+    }
+}
+
+fn oci_dir(image_id: &str) -> PathBuf {
+    let hex: String = image_id.trim_start_matches("sha256:").chars().filter(char::is_ascii_hexdigit).take(24).collect();
+    paths::home().join("oci").join(if hex.is_empty() { "unknown".to_string() } else { hex })
+}
+
+/// Run a shell script in the image engine; returns its exit code and output.
+fn engine_sh(id: &str, script: &str, timeout_secs: u64) -> Result<(i32, String), String> {
+    let req = proto::ExecRequest { argv: vec!["/bin/sh".into(), "-c".into(), script.into()], ..Default::default() };
+    let mut output = Vec::new();
+    let code = client::exec(id, &req, None, Some(Duration::from_secs(timeout_secs)), |_, data| {
+        if output.len() < 64 * 1024 {
+            output.extend_from_slice(data);
+        }
+    })?;
+    Ok((code, String::from_utf8_lossy(&output).into_owned()))
+}
+
+// ---------------------------------------------------------------- containers
+
+impl Inner {
+    /// Find a container by id, id prefix or name.
+    fn resolve(&self, key: &str) -> Option<String> {
+        let key = key.trim_start_matches('/');
+        if self.containers.contains_key(key) {
+            return Some(key.to_string());
+        }
+        if let Some(c) = self.containers.values().find(|c| c.name == key) {
+            return Some(c.id.clone());
+        }
+        let mut hits = self.containers.keys().filter(|id| !key.is_empty() && id.starts_with(key));
+        match (hits.next(), hits.next()) {
+            (Some(id), None) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+}
+
+/// Tell `docker events` listeners (Compose is one) what happened.
+fn emit(events: &mut Vec<mpsc::Sender<String>>, action: &str, c: &Container) {
+    {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut attributes = c.body["Labels"].as_object().cloned().unwrap_or_default();
+        attributes.insert("name".into(), json!(c.name));
+        attributes.insert("image".into(), json!(c.image));
+        if action == "die" {
+            attributes.insert("exitCode".into(), json!(c.exit_code.to_string()));
+        }
+        let line = json!({
+            "Type": "container", "Action": action, "status": action, "id": c.id, "from": c.image,
+            "Actor": { "ID": c.id, "Attributes": attributes },
+            "scope": "local", "time": now.as_secs(), "timeNano": now.as_nanos() as u64,
+        })
+        .to_string()
+            + "\n";
+        events.retain(|tx| tx.send(line.clone()).is_ok());
+    }
+}
+
+fn not_found(key: &str) -> Fail {
+    (404, format!("No such container: {key}"))
+}
+
+/// Networks a container is attached to: name -> endpoint settings.
+fn networks_of(c: &Container) -> serde_json::Map<String, Value> {
+    let mut nets = c.body["NetworkingConfig"]["EndpointsConfig"].as_object().cloned().unwrap_or_default();
+    // "default" is another name for the bridge network.
+    if let Some(endpoint) = nets.remove("default") {
+        nets.insert("bridge".into(), endpoint);
+    }
+    if nets.is_empty() {
+        let mode = c.body["HostConfig"]["NetworkMode"].as_str().filter(|m| !m.is_empty()).unwrap_or("bridge");
+        let mode = if mode == "default" { "bridge" } else { mode };
+        nets.insert(mode.to_string(), json!({}));
+    }
+    nets
+}
+
+fn port_map(c: &Container) -> Value {
+    let mut ports = serde_json::Map::new();
+    for key in c.image_config["ExposedPorts"].as_object().into_iter().flatten().map(|(k, _)| k) {
+        ports.insert(key.clone(), Value::Null);
+    }
+    for (port, host) in &c.ports {
+        ports.insert(port.clone(), json!([{ "HostIp": "127.0.0.1", "HostPort": host.to_string() }]));
+    }
+    Value::Object(ports)
+}
+
+fn state_name(c: &Container) -> &'static str {
+    match c.status {
+        Status::Created => "created",
+        Status::Running => "running",
+        Status::Exited => "exited",
+    }
+}
+
+/// Entrypoint + command and environment, image defaults overridden by the request.
+fn process_of(c: &Container) -> (Vec<String>, Vec<(String, String)>, String) {
+    let list = |v: &Value| -> Option<Vec<String>> {
+        v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+    };
+    let (entrypoint, cmd) = match list(&c.body["Entrypoint"]) {
+        Some(entrypoint) => (entrypoint, list(&c.body["Cmd"]).unwrap_or_default()),
+        None => (
+            list(&c.image_config["Entrypoint"]).unwrap_or_default(),
+            list(&c.body["Cmd"]).or(list(&c.image_config["Cmd"])).unwrap_or_default(),
+        ),
+    };
+    let mut env: Vec<(String, String)> = vec![
+        ("PATH".into(), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
+        ("HOSTNAME".into(), hostname_of(c)),
+    ];
+    for entry in list(&c.image_config["Env"]).into_iter().chain(list(&c.body["Env"])).flatten() {
+        let (key, value) = entry.split_once('=').unwrap_or((&entry, ""));
+        env.retain(|(k, _)| k != key);
+        env.push((key.to_string(), value.to_string()));
+    }
+    let cwd = [&c.body["WorkingDir"], &c.image_config["WorkingDir"]]
+        .iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("/")
+        .to_string();
+    (entrypoint.into_iter().chain(cmd).collect(), env, cwd)
+}
+
+fn hostname_of(c: &Container) -> String {
+    c.body["Hostname"].as_str().filter(|h| !h.is_empty()).map_or(c.id[..12].to_string(), String::from)
+}
+
+fn inspect(c: &Container) -> Value {
+    let (argv, env, cwd) = process_of(c);
+    let networks: serde_json::Map<String, Value> = networks_of(c)
+        .into_iter()
+        .map(|(name, endpoint)| {
+            let settings = json!({
+                "IPAddress": c.address, "IPPrefixLen": 24, "Gateway": "", "NetworkID": name, "EndpointID": if c.status == Status::Running { &c.id[..] } else { "" },
+                "MacAddress": "", "Aliases": endpoint["Aliases"], "DNSNames": endpoint["Aliases"], "Links": null, "IPAMConfig": null,
+            });
+            (name, settings)
+        })
+        .collect();
+    let zero = "0001-01-01T00:00:00Z".to_string();
+    json!({
+        "Id": c.id,
+        "Created": rfc3339(c.created),
+        "Path": argv.first(),
+        "Args": argv.get(1..),
+        "State": {
+            "Status": state_name(c), "Running": c.status == Status::Running, "Paused": false, "Restarting": false,
+            "OOMKilled": false, "Dead": false, "Pid": if c.status == Status::Running { 1 } else { 0 },
+            "ExitCode": c.exit_code, "Error": "",
+            "StartedAt": c.started.map_or(zero.clone(), rfc3339), "FinishedAt": c.finished.map_or(zero, rfc3339),
+        },
+        "Image": c.image_id,
+        "Name": format!("/{}", c.name),
+        "RestartCount": 0,
+        "Driver": "portal-vm",
+        "Platform": "linux",
+        "MountLabel": "", "ProcessLabel": "", "AppArmorProfile": "", "ExecIDs": null,
+        "HostConfig": c.body["HostConfig"],
+        "Mounts": [],
+        "Config": {
+            "Hostname": hostname_of(c), "Domainname": "", "User": c.body["User"].as_str().unwrap_or(""),
+            "AttachStdin": c.body["AttachStdin"].as_bool().unwrap_or(false),
+            "AttachStdout": c.body["AttachStdout"].as_bool().unwrap_or(false),
+            "AttachStderr": c.body["AttachStderr"].as_bool().unwrap_or(false),
+            "Tty": c.body["Tty"].as_bool().unwrap_or(false),
+            "OpenStdin": c.body["OpenStdin"].as_bool().unwrap_or(false),
+            "StdinOnce": c.body["StdinOnce"].as_bool().unwrap_or(false),
+            "Env": env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            "Cmd": c.body["Cmd"], "Entrypoint": c.body["Entrypoint"], "Image": c.image,
+            "WorkingDir": cwd, "Labels": c.body["Labels"].as_object().cloned().unwrap_or_default(),
+            "ExposedPorts": c.image_config["ExposedPorts"], "Volumes": null, "OnBuild": null,
+        },
+        "NetworkSettings": {
+            "Bridge": "", "SandboxID": c.sandbox, "IPAddress": c.address, "IPPrefixLen": 24, "Gateway": "", "MacAddress": "",
+            "Ports": port_map(c), "Networks": networks,
+        },
+    })
+}
+
+fn summary(c: &Container) -> Value {
+    let (argv, _, _) = process_of(c);
+    let status = match c.status {
+        Status::Created => "Created".to_string(),
+        Status::Running => format!("Up {}", ago(c.started.unwrap_or(c.created))),
+        Status::Exited => format!("Exited ({}) {} ago", c.exit_code, ago(c.finished.unwrap_or(c.created))),
+    };
+    let ports: Vec<Value> = c
+        .ports
+        .iter()
+        .map(|(port, host)| {
+            let (number, kind) = port.split_once('/').unwrap_or((port, "tcp"));
+            json!({ "IP": "127.0.0.1", "PrivatePort": number.parse::<u16>().unwrap_or(0), "PublicPort": host, "Type": kind })
+        })
+        .collect();
+    let networks: serde_json::Map<String, Value> = networks_of(c)
+        .into_iter()
+        .map(|(name, _)| (name.clone(), json!({ "IPAddress": c.address, "NetworkID": name })))
+        .collect();
+    json!({
+        "Id": c.id, "Names": [format!("/{}", c.name)], "Image": c.image, "ImageID": c.image_id,
+        "Command": argv.join(" "), "Created": unix_secs(c.created), "State": state_name(c), "Status": status,
+        "Ports": ports, "Labels": c.body["Labels"].as_object().cloned().unwrap_or_default(),
+        "SizeRw": 0, "SizeRootFs": 0,
+        "HostConfig": { "NetworkMode": c.body["HostConfig"]["NetworkMode"].as_str().unwrap_or("bridge") },
+        "NetworkSettings": { "Networks": networks }, "Mounts": [],
+    })
+}
+
+/// Does a container (or other labelled object) pass Docker's `filters`?
+/// Each key lists accepted values; all keys must match.
+fn passes(filters: &Value, check: impl Fn(&str, &str) -> bool) -> bool {
+    filters.as_object().into_iter().flatten().all(|(key, wanted)| {
+        let values: Vec<String> = match wanted {
+            Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+            Value::Object(o) => o.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        values.is_empty() || values.iter().any(|v| check(key, v))
+    })
+}
+
+fn label_matches(labels: &Value, wanted: &str) -> bool {
+    match wanted.split_once('=') {
+        Some((key, value)) => labels[key].as_str() == Some(value),
+        None => labels.get(wanted).is_some(),
+    }
+}
+
+impl Api {
+    fn create(&self, query: &HashMap<String, String>, body: Value) -> Reply {
+        let image = body["Image"].as_str().unwrap_or("").to_string();
+        if image.is_empty() {
+            return Err((400, "no image specified".into()));
+        }
+        let (image_id, image_config) = self.image(&image)?;
+        let mut inner = self.inner.lock().unwrap();
+        let id = random_hex(32);
+        let name = match query.get("name").filter(|n| !n.is_empty()) {
+            Some(name) => {
+                if let Some(holder) = inner.containers.values().find(|c| &c.name == name) {
+                    let message = format!(
+                        "Conflict. The container name \"/{name}\" is already in use by container \"{}\". You have to remove (or rename) that container to be able to reuse that name.",
+                        holder.id
+                    );
+                    return Err((409, message));
+                }
+                name.clone()
+            }
+            None => format!("portal_{}", &id[..8]),
+        };
+        let container = Container {
+            id: id.clone(),
+            name,
+            body,
+            image,
+            image_id,
+            image_config,
+            created: SystemTime::now(),
+            started: None,
+            finished: None,
+            status: Status::Created,
+            exit_code: 0,
+            sandbox: None,
+            session: None,
+            log: Arc::default(),
+            address: String::new(),
+            segment: String::new(),
+            ports: Vec::new(),
+        };
+        emit(&mut inner.events, "create", &container);
+        inner.containers.insert(id.clone(), container);
+        Ok((201, json!({ "Id": id, "Warnings": [] })))
+    }
+
+    /// Folders to share into a container's VM, from binds and volumes.
+    fn mounts(&self, body: &Value) -> Result<Vec<Value>, Fail> {
+        let mut wanted: Vec<(String, String, bool)> = Vec::new();
+        for bind in body["HostConfig"]["Binds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let mut parts = bind.splitn(3, ':');
+            let (Some(source), Some(target)) = (parts.next(), parts.next()) else {
+                return Err((400, format!("invalid bind: {bind}")));
+            };
+            let read_only = parts.next().is_some_and(|options| options.split(',').any(|o| o == "ro"));
+            wanted.push((source.to_string(), target.to_string(), read_only));
+        }
+        for mount in body["HostConfig"]["Mounts"].as_array().into_iter().flatten() {
+            let (source, target) = (mount["Source"].as_str().unwrap_or(""), mount["Target"].as_str().unwrap_or(""));
+            match mount["Type"].as_str() {
+                Some("bind" | "volume") if !target.is_empty() => {
+                    wanted.push((source.to_string(), target.to_string(), mount["ReadOnly"].as_bool().unwrap_or(false)))
+                }
+                Some("tmpfs") => {}
+                other => return Err((400, format!("mount type {other:?} is not supported"))),
+            }
+        }
+        let mut mounts = Vec::new();
+        for (source, target, read_only) in wanted {
+            let host = if source.starts_with('/') {
+                PathBuf::from(&source)
+            } else {
+                // A named (or anonymous) volume: a folder Portal keeps.
+                let name = if source.is_empty() { random_hex(16) } else { source.clone() };
+                if !paths::is_safe_name(&name) {
+                    return Err((400, format!("invalid volume name: {name}")));
+                }
+                volume_dir(&name).join("_data")
+            };
+            if host.is_file() {
+                return Err((400, format!("{}: mounting a single file is not supported yet; mount its folder", host.display())));
+            }
+            std::fs::create_dir_all(&host).map_err(|e| (500, format!("{}: {e}", host.display())))?;
+            let host = std::fs::canonicalize(&host).map_err(|e| (500, format!("{}: {e}", host.display())))?;
+            mounts.push(json!({ "host": host, "guest": target, "ro": read_only }));
+        }
+        Ok(mounts)
+    }
+
+    fn start(self: &Arc<Self>, key: &str) -> Reply {
+        let (id, body, image_id, argv, env, cwd, hostname) = {
+            let inner = self.inner.lock().unwrap();
+            let id = inner.resolve(key).ok_or(not_found(key))?;
+            let c = &inner.containers[&id];
+            if c.status == Status::Running {
+                return Ok((304, Value::Null));
+            }
+            let (argv, env, cwd) = process_of(c);
+            (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c))
+        };
+        // Its place on a private segment: the first network it names.
+        let (segment, address) = {
+            let wanted = {
+                let inner = self.inner.lock().unwrap();
+                networks_of(&inner.containers[&id]).keys().next().cloned().unwrap_or_default()
+            };
+            match self.network(&wanted).filter(|_| wanted != "none" && wanted != "host") {
+                Some(network) => {
+                    let segment = network["Id"].as_str().unwrap_or("bridge").to_string();
+                    let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
+                    let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
+                    let mut inner = self.inner.lock().unwrap();
+                    let taken: Vec<&str> = inner.containers.values().filter(|c| c.segment == segment).map(|c| c.address.as_str()).collect();
+                    let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
+                        return Err((500, format!("network {wanted} has no free addresses")));
+                    };
+                    // Reserve it now, so a concurrent start picks another.
+                    let c = inner.containers.get_mut(&id).unwrap();
+                    (c.segment, c.address) = (segment.clone(), address.clone());
+                    (Some(segment), address)
+                }
+                None => (None, String::new()),
+            }
+        };
+        let release = |api: &Api| {
+            if let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id) {
+                (c.segment, c.address) = (String::new(), String::new());
+            }
+        };
+        if argv.is_empty() {
+            release(self);
+            return Err((400, "no command specified".into()));
+        }
+        let host_config = &body["HostConfig"];
+        let network = host_config["NetworkMode"].as_str() != Some("none");
+        let cpus = host_config["NanoCpus"].as_u64().filter(|&n| n > 0).map_or(2, |n| n.div_ceil(1_000_000_000));
+        let mem_mb = host_config["Memory"].as_u64().filter(|&m| m > 0).map_or(2048, |m| (m >> 20).max(128));
+        let created = daemon::handle(
+            &self.daemon,
+            &json!({
+                "op": "create", "image": "minimal", "pool": false, "elastic_memory": true,
+                "net": if network { "nat" } else { "none" }, "cpus": cpus, "mem_mb": mem_mb,
+                "root_disk": oci_dir(&image_id).join("rootfs.img"), "l2": segment,
+                "mounts": self.mounts(&body).inspect_err(|_| release(self))?,
+            }),
+        )
+        .inspect_err(|_| release(self))
+        .map_err(|e| (500, format!("cannot start the container's VM: {e}")))?;
+        let sandbox = created["id"].as_str().unwrap_or("").to_string();
+        let abandon = |why: String| -> Fail {
+            let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
+            release(self);
+            (500, why)
+        };
+        let _ = client::control(&sandbox, &format!("hostname {hostname}"));
+        if segment.is_some() {
+            // The segment's device comes after the NAT one, when there is one.
+            let device = if network { "eth1" } else { "eth0" };
+            client::control(&sandbox, &format!("ifaddr {device} {address} 255.255.255.0")).map_err(|e| abandon(e))?;
+        }
+
+        // Published ports appear on localhost.
+        let mut ports = Vec::new();
+        for (port, bindings) in host_config["PortBindings"].as_object().into_iter().flatten() {
+            let (number, kind) = port.split_once('/').unwrap_or((port, "tcp"));
+            if kind != "tcp" {
+                continue;
+            }
+            for binding in bindings.as_array().into_iter().flatten() {
+                let host_port = match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
+                    Some(p) => p,
+                    None => std::net::TcpListener::bind("127.0.0.1:0")
+                        .and_then(|l| l.local_addr())
+                        .map(|a| a.port())
+                        .map_err(|e| abandon(e.to_string()))?,
+                };
+                daemon::handle(
+                    &self.daemon,
+                    &json!({ "op": "forward", "id": sandbox, "host": format!("tcp:127.0.0.1:{host_port}"), "guest": format!("tcp:127.0.0.1:{number}") }),
+                )
+                .map_err(|e| abandon(format!("cannot publish port {host_port}: {e}")))?;
+                ports.push((port.clone(), host_port));
+            }
+        }
+
+        // The container's main process.
+        let request = proto::ExecRequest { argv, env, cwd: Some(cwd).filter(|c| c != "/") };
+        let mut session = UnixStream::connect(paths::sandbox_socket(&sandbox)).map_err(|e| abandon(e.to_string()))?;
+        let mut hello = Vec::new();
+        proto::write_frame(&mut hello, proto::EXEC, &request.encode()).unwrap();
+        if body["OpenStdin"].as_bool() != Some(true) {
+            proto::write_frame(&mut hello, proto::STDIN, &[]).unwrap();
+        }
+        session.write_all(&hello).map_err(|e| abandon(e.to_string()))?;
+        let reader = session.try_clone().map_err(|e| abandon(e.to_string()))?;
+
+        let log = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(c) = inner.containers.get_mut(&id) else {
+                return Err(abandon("the container was removed".into()));
+            };
+            c.status = Status::Running;
+            c.started = Some(SystemTime::now());
+            c.finished = None;
+            c.sandbox = Some(sandbox.clone());
+            c.session = Some(session);
+            c.ports = ports;
+            // The same log as before: a client may already be attached to it.
+            c.log.chunks.lock().unwrap().1 = false;
+            let log = c.log.clone();
+            let inner = &mut *inner;
+            emit(&mut inner.events, "start", &inner.containers[&id]);
+            log
+        };
+        self.changed.notify_all();
+        self.refresh_hosts();
+
+        let api = self.clone();
+        std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut payload = Vec::new();
+            let code = loop {
+                match proto::read_frame(&mut reader, &mut payload) {
+                    Ok(kind @ (proto::STDOUT | proto::STDERR)) => log.push(kind, &payload),
+                    Ok(proto::EXIT) if payload.len() >= 4 => break i64::from(i32::from_le_bytes(payload[..4].try_into().unwrap())),
+                    Ok(proto::ERROR) => {
+                        log.push(proto::STDERR, format!("portal: {}\n", String::from_utf8_lossy(&payload)).as_bytes());
+                        break 127;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break 137, // the VM went away: stopped or killed
+                }
+            };
+            api.finished(&id, code);
+        });
+        Ok((204, Value::Null))
+    }
+
+    /// The main process ended: record it, give the VM (and its memory) back.
+    fn finished(&self, id: &str, code: i64) {
+        let (sandbox, log, remove) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(c) = inner.containers.get_mut(id) else { return };
+            c.status = Status::Exited;
+            c.exit_code = code;
+            c.finished = Some(SystemTime::now());
+            c.session = None;
+            c.ports.clear();
+            c.address.clear();
+            c.segment.clear();
+            let found = (c.sandbox.take(), c.log.clone(), c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true));
+            let inner = &mut *inner;
+            emit(&mut inner.events, "die", &inner.containers[id]);
+            found
+        };
+        if let Some(sandbox) = sandbox {
+            let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
+        }
+        log.finish();
+        if remove {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(c) = inner.containers.remove(id) {
+                if inner.gone.len() > 4096 {
+                    inner.gone.clear();
+                }
+                inner.gone.insert(c.id.clone(), c.exit_code);
+                emit(&mut inner.events, "destroy", &c);
+            }
+        }
+        self.changed.notify_all();
+        self.refresh_hosts();
+    }
+
+    /// Give every running container an /etc/hosts naming all the others, so
+    /// services find each other by container name, service name or alias.
+    fn refresh_hosts(&self) {
+        // (VM, segment, address, names) of every running container on a segment.
+        let running: Vec<(String, String, String, Vec<String>)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .containers
+                .values()
+                .filter(|c| c.status == Status::Running && !c.address.is_empty())
+                .filter_map(|c| {
+                    let mut names = vec![c.name.clone(), hostname_of(c), c.id[..12].to_string()];
+                    names.extend(c.body["Labels"]["com.docker.compose.service"].as_str().map(String::from));
+                    for (_, endpoint) in networks_of(c) {
+                        names.extend(endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)));
+                    }
+                    names.sort();
+                    names.dedup();
+                    Some((c.sandbox.clone()?, c.segment.clone(), c.address.clone(), names))
+                })
+                .collect()
+        };
+        for (sandbox, segment, _, _) in &running {
+            let mut hosts = String::from("hosts\n127.0.0.1 localhost\n::1 localhost\n");
+            for (_, _, address, names) in running.iter().filter(|(_, s, _, _)| s == segment) {
+                hosts.push_str(&format!("{address} {}\n", names.join(" ")));
+            }
+            let _ = client::control(sandbox, &hosts);
+        }
+    }
+
+    /// Send a signal to the main process; KILL takes the whole VM down.
+    fn signal(&self, key: &str, signal: i32) -> Reply {
+        let (sandbox, session) = {
+            let inner = self.inner.lock().unwrap();
+            let id = inner.resolve(key).ok_or(not_found(key))?;
+            let c = &inner.containers[&id];
+            if c.status != Status::Running {
+                return Err((409, format!("Container {id} is not running")));
+            }
+            (c.sandbox.clone(), c.session.as_ref().and_then(|s| s.try_clone().ok()))
+        };
+        match (signal, sandbox, session) {
+            (libc::SIGKILL, Some(sandbox), _) => {
+                let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
+            }
+            (_, _, Some(mut session)) => {
+                let _ = proto::write_frame(&mut session, proto::SIGNAL, &[signal as u8]);
+            }
+            _ => {}
+        }
+        Ok((204, Value::Null))
+    }
+
+    /// Wait until a container is no longer running; false on timeout.
+    fn wait_exit(&self, id: &str, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            if inner.containers.get(id).is_none_or(|c| c.status != Status::Running) {
+                return true;
+            }
+            inner = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    self.changed.wait_timeout(inner, left).unwrap().0
+                }
+                None => self.changed.wait(inner).unwrap(),
+            };
+        }
+    }
+
+    fn stop(&self, key: &str, query: &HashMap<String, String>) -> Reply {
+        let id = self.inner.lock().unwrap().resolve(key).ok_or(not_found(key))?;
+        let grace = query.get("t").and_then(|t| t.parse::<u64>().ok()).unwrap_or(10);
+        match self.signal(&id, query.get("signal").map_or(libc::SIGTERM, |s| signal_number(s))) {
+            Err((409, _)) => return Ok((304, Value::Null)),
+            other => other?,
+        };
+        if !self.wait_exit(&id, Some(Duration::from_secs(grace))) {
+            self.signal(&id, libc::SIGKILL).ok();
+            self.wait_exit(&id, Some(Duration::from_secs(10)));
+        }
+        Ok((204, Value::Null))
+    }
+
+    fn remove(&self, key: &str, query: &HashMap<String, String>) -> Reply {
+        let id = self.inner.lock().unwrap().resolve(key).ok_or(not_found(key))?;
+        let force = query.get("force").is_some_and(|f| f == "1" || f == "true");
+        let running = self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| c.status == Status::Running);
+        if running {
+            if !force {
+                return Err((409, format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
+            }
+            self.signal(&id, libc::SIGKILL).ok();
+            self.wait_exit(&id, Some(Duration::from_secs(10)));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(c) = inner.containers.remove(&id) {
+            emit(&mut inner.events, "destroy", &c);
+        }
+        drop(inner);
+        self.changed.notify_all();
+        Ok((204, Value::Null))
+    }
+
+    /// Block until the container has exited (or, with condition=removed, is
+    /// gone). The response head goes out at once: the Docker CLI sends this
+    /// before `start` and waits for the head before going on.
+    fn wait(&self, id: &str, query: &HashMap<String, String>, mut out: &UnixStream) {
+        if !respond_stream(out, false, "application/json") {
+            return;
+        }
+        let until_removed = query.get("condition").is_some_and(|c| c == "removed");
+        let mut code = 0;
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            match inner.containers.get(id) {
+                None => {
+                    code = inner.gone.get(id).copied().unwrap_or(code);
+                    break;
+                }
+                Some(c) if c.status == Status::Exited => {
+                    code = c.exit_code;
+                    if !until_removed {
+                        break;
+                    }
+                }
+                Some(_) => {}
+            }
+            inner = self.changed.wait(inner).unwrap();
+        }
+        drop(inner);
+        let _ = out.write_all(json!({ "StatusCode": code }).to_string().as_bytes());
+    }
+
+    fn list(&self, query: &HashMap<String, String>) -> Reply {
+        let all = query.get("all").is_some_and(|a| a == "1" || a == "true");
+        let filters: Value = query.get("filters").and_then(|f| serde_json::from_str(f).ok()).unwrap_or(json!({}));
+        let inner = self.inner.lock().unwrap();
+        let mut rows: Vec<&Container> = inner
+            .containers
+            .values()
+            .filter(|c| all || c.status == Status::Running || filters.get("status").is_some())
+            .filter(|c| {
+                passes(&filters, |key, value| match key {
+                    "label" => label_matches(&c.body["Labels"], value),
+                    "name" => c.name.contains(value.trim_start_matches('/')),
+                    "id" => c.id.starts_with(value),
+                    "status" => state_name(c) == value,
+                    "network" => networks_of(c).contains_key(value),
+                    "ancestor" => c.image == value || c.image_id.contains(value),
+                    _ => true,
+                })
+            })
+            .collect();
+        rows.sort_by_key(|c| std::cmp::Reverse(c.created));
+        Ok((200, Value::Array(rows.into_iter().map(summary).collect())))
+    }
+}
+
+fn signal_number(name: &str) -> i32 {
+    match name.trim_start_matches("SIG") {
+        "HUP" => libc::SIGHUP,
+        "INT" => libc::SIGINT,
+        "QUIT" => libc::SIGQUIT,
+        "KILL" => libc::SIGKILL,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
+        "TERM" => libc::SIGTERM,
+        other => other.parse().unwrap_or(libc::SIGTERM),
+    }
+}
+
+// ---------------------------------------------------------------- volumes, networks
+
+fn volume_dir(name: &str) -> PathBuf {
+    paths::home().join("volumes").join(name)
+}
+
+fn volume(name: &str) -> Option<Value> {
+    let dir = volume_dir(name);
+    if !paths::is_safe_name(name) || !dir.is_dir() {
+        return None;
+    }
+    let meta: Value = std::fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
+    let created = dir.metadata().and_then(|m| m.created()).unwrap_or(UNIX_EPOCH);
+    Some(json!({
+        "Name": name, "Driver": "local", "Mountpoint": dir.join("_data"), "Scope": "local",
+        "Labels": meta["Labels"].as_object().cloned().unwrap_or_default(), "Options": null, "CreatedAt": rfc3339(created),
+    }))
+}
+
+fn builtin_network(name: &str) -> Value {
+    json!({
+        "Name": name, "Id": name, "Created": "2026-01-01T00:00:00Z", "Scope": "local",
+        "Driver": if name == "bridge" { "bridge" } else if name == "host" { "host" } else { "null" },
+        "EnableIPv6": false,
+        "IPAM": { "Driver": "default", "Config": if name == "bridge" { json!([{ "Subnet": "10.88.0.0/24" }]) } else { json!([]) } },
+        "Internal": false, "Attachable": false,
+        "Ingress": false, "Containers": {}, "Options": {}, "Labels": {},
+    })
+}
+
+impl Api {
+    fn networks(&self, filters: &Value) -> Vec<Value> {
+        let inner = self.inner.lock().unwrap();
+        let mut all: Vec<Value> = ["bridge", "host", "none"].iter().map(|n| builtin_network(n)).collect();
+        all.extend(inner.networks.values().cloned());
+        all.retain(|n| {
+            passes(filters, |key, value| match key {
+                "name" => n["Name"].as_str().is_some_and(|name| name.contains(value)),
+                "id" => n["Id"].as_str().is_some_and(|id| id.starts_with(value)),
+                "label" => label_matches(&n["Labels"], value),
+                _ => true,
+            })
+        });
+        all
+    }
+
+    fn network(&self, key: &str) -> Option<Value> {
+        self.networks(&json!({})).into_iter().find(|n| n["Name"] == key || n["Id"] == key || n["Id"].as_str().is_some_and(|id| key.len() >= 12 && id.starts_with(key)))
+    }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+struct Request {
+    method: String,
+    /// Path without the `/v1.xx` prefix or the query.
+    path: String,
+    query: HashMap<String, String>,
+    headers: Vec<(String, String)>,
+    /// The request head exactly as received.
+    head: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+fn read_request(reader: &mut BufReader<UnixStream>) -> Option<Request> {
+    let mut head = Vec::new();
+    loop {
+        let before = head.len();
+        if reader.read_until(b'\n', &mut head).ok()? == 0 || head.len() > 256 * 1024 {
+            return None;
+        }
+        if head.len() - before <= 2 && head.len() > 2 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, target) = (first.next()?.to_string(), first.next()?);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = match path.strip_prefix("/v") {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest.find('/').map_or("/", |i| &rest[i..]),
+        _ => path,
+    };
+    let query = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split_once('=').unwrap_or((p, "")))
+        .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+        .collect();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    Some(Request { method, path: percent_decode(path), query, headers, head })
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        501 => "Not Implemented",
+        _ => "Internal Server Error",
+    }
+}
+
+fn respond(mut out: &UnixStream, status: u16, content_type: &str, body: &[u8], head_only: bool) -> bool {
+    let mut reply = format!(
+        "HTTP/1.1 {status} {}\r\nApi-Version: {API_VERSION}\r\nServer: Docker/portal (linux)\r\nDocker-Experimental: false\r\nOstype: linux\r\nBuilder-Version: 2\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+        reason(status),
+        body.len()
+    )
+    .into_bytes();
+    if !head_only && !matches!(status, 204 | 304) {
+        reply.extend_from_slice(body);
+    }
+    out.write_all(&reply).is_ok()
+}
+
+/// Head of a response whose body is a stream that ends when we close.
+fn respond_stream(mut out: &UnixStream, upgrade: bool, content_type: &str) -> bool {
+    let head = if upgrade {
+        format!("HTTP/1.1 101 UPGRADED\r\nContent-Type: {content_type}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+    } else {
+        format!("HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n")
+    };
+    out.write_all(head.as_bytes()).is_ok()
+}
+
+/// What a handler did with the connection.
+enum Done {
+    /// Answered; the connection can carry another request.
+    Reply(u16, Value),
+    /// The connection was used up (stream, upgrade, pass-through).
+    Closed,
+}
+
+impl Api {
+    /// Hand the whole connection to the image engine.
+    fn pass_through(&self, req: &Request, reader: BufReader<UnixStream>) -> Done {
+        let fail = |stream: &UnixStream, e: String| {
+            let body = json!({ "message": e }).to_string();
+            respond(stream, 500, "application/json", body.as_bytes(), false);
+            Done::Closed
+        };
+        let id = match self.engine_acquire() {
+            Ok(id) => id,
+            Err(e) => return fail(reader.get_ref(), e),
+        };
+        // Anything that is not a plain read may add, change or remove images.
+        if req.method != "GET" && req.method != "HEAD" {
+            self.inner.lock().unwrap().refs.clear();
+        }
+        let done = match client::tunnel(&id, &format!("unix:{ENGINE_SOCKET}")) {
+            Ok(mut engine) => {
+                // One request per connection, so the next one is routed afresh.
+                let mut head = req.head.clone();
+                if req.header("Upgrade").is_none() {
+                    head.truncate(head.len() - 2);
+                    head.extend_from_slice(b"Connection: close\r\n\r\n");
+                }
+                let buffered = reader.buffer().to_vec();
+                if engine.write_all(&head).and_then(|()| engine.write_all(&buffered)).is_ok() {
+                    let client = reader.into_inner();
+                    crate::runner::pipe(File::from(OwnedFd::from(client)), File::from(OwnedFd::from(engine)));
+                }
+                Done::Closed
+            }
+            Err(e) => fail(reader.get_ref(), e),
+        };
+        self.engine_release();
+        done
+    }
+
+    /// Stream a container's output, and feed it the client's input.
+    fn attach(&self, id: &str, req: &Request, reader: BufReader<UnixStream>) -> Done {
+        let flag = |name: &str| req.query.get(name).is_some_and(|v| v == "1" || v == "true");
+        let (log, tty) = {
+            let inner = self.inner.lock().unwrap();
+            let c = &inner.containers[id];
+            (c.log.clone(), c.body["Tty"].as_bool() == Some(true))
+        };
+        let from = if flag("logs") { 0 } else { log.len() };
+        if !respond_stream(reader.get_ref(), req.header("Upgrade").is_some(), "application/vnd.docker.raw-stream") {
+            return Done::Closed;
+        }
+        let Ok(output) = reader.get_ref().try_clone() else { return Done::Closed };
+        if flag("stdin") {
+            let api = API.get().unwrap().clone();
+            let id = id.to_string();
+            std::thread::spawn(move || {
+                let mut reader = reader;
+                // Input may arrive before the container starts.
+                let session = loop {
+                    let inner = api.inner.lock().unwrap();
+                    match inner.containers.get(&id) {
+                        Some(c) if c.status == Status::Running => break c.session.as_ref().and_then(|s| s.try_clone().ok()),
+                        Some(c) if c.status == Status::Created => drop(api.changed.wait_timeout(inner, Duration::from_secs(1)).unwrap()),
+                        _ => break None,
+                    }
+                };
+                let Some(mut session) = session else { return };
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    let n = reader.read(&mut buf).unwrap_or(0);
+                    if proto::write_frame(&mut session, proto::STDIN, &buf[..n]).is_err() || n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+        if flag("stream") {
+            log.stream(from, true, tty, (flag("stdout"), flag("stderr")), &output);
+        }
+        let _ = output.shutdown(std::net::Shutdown::Both);
+        Done::Closed
+    }
+
+    /// Run a command in a running container's VM, streaming both ways.
+    fn exec_start(&self, exec_id: &str, body: &Value, req: &Request, reader: BufReader<UnixStream>) -> Done {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let exec = inner.execs.get(exec_id).map(|e| (e.container.clone(), e.body.clone()));
+            exec.and_then(|(container, config)| {
+                let c = inner.containers.get(&container)?;
+                let (_, env, cwd) = process_of(c);
+                let found = (c.sandbox.clone()?, env, cwd, config);
+                inner.execs.get_mut(exec_id)?.running = true;
+                Some(found)
+            })
+        };
+        let Some((sandbox, mut env, cwd, config)) = found else {
+            let body = json!({ "message": "exec: the container is not running" }).to_string();
+            respond(reader.get_ref(), 409, "application/json", body.as_bytes(), false);
+            return Done::Closed;
+        };
+        for entry in config["Env"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+            env.retain(|(k, _)| k != key);
+            env.push((key.to_string(), value.to_string()));
+        }
+        let request = proto::ExecRequest {
+            argv: config["Cmd"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
+            env,
+            cwd: Some(config["WorkingDir"].as_str().filter(|w| !w.is_empty()).map_or(cwd, String::from)),
+        };
+        let detach = body["Detach"].as_bool() == Some(true);
+        let tty = config["Tty"].as_bool() == Some(true);
+        let wants_input = config["AttachStdin"].as_bool() == Some(true) && !detach;
+        let client_out = reader.get_ref().try_clone().ok();
+        if detach {
+            respond(reader.get_ref(), 200, "application/json", b"", false);
+        } else if !respond_stream(reader.get_ref(), req.header("Upgrade").is_some(), "application/vnd.docker.raw-stream") {
+            return Done::Closed;
+        }
+        let stdin: Option<Box<dyn Read + Send>> = if wants_input { Some(Box::new(reader)) } else { None };
+        let code = client::exec(&sandbox, &request, stdin, None, |kind, data| {
+            if let (false, Some(mut out)) = (detach, client_out.as_ref()) {
+                let mut frame = Vec::with_capacity(data.len() + 8);
+                if !tty {
+                    frame.extend_from_slice(&[if kind == proto::STDERR { 2 } else { 1 }, 0, 0, 0]);
+                    frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                }
+                frame.extend_from_slice(data);
+                let _ = out.write_all(&frame);
+            }
+        });
+        if let (Err(e), false, Some(mut out)) = (&code, detach, client_out.as_ref()) {
+            let message = format!("portal: {e}\n");
+            let mut frame = vec![2, 0, 0, 0];
+            frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            let _ = out.write_all(&[&frame[..], message.as_bytes()].concat());
+        }
+        if let Some(exec) = self.inner.lock().unwrap().execs.get_mut(exec_id) {
+            exec.running = false;
+            exec.exit_code = code.map_or(126, i64::from);
+        }
+        if let Some(out) = client_out {
+            let _ = out.shutdown(std::net::Shutdown::Both);
+        }
+        Done::Closed
+    }
+
+    fn events(&self, reader: BufReader<UnixStream>) -> Done {
+        let (tx, rx) = mpsc::channel::<String>();
+        self.inner.lock().unwrap().events.push(tx);
+        let mut out = reader.get_ref();
+        if respond_stream(out, false, "application/json") {
+            for line in rx {
+                if out.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+        Done::Closed
+    }
+
+    fn route(self: &Arc<Self>, req: &Request, body: Value, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+        let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+        let method = req.method.as_str();
+        let filters = || -> Value { req.query.get("filters").and_then(|f| serde_json::from_str(f).ok()).unwrap_or(json!({})) };
+        let resolve = |key: &str| self.inner.lock().unwrap().resolve(key).ok_or(not_found(key));
+        let reply: Reply = match (method, &segments[..]) {
+            ("GET" | "HEAD", ["_ping"]) => {
+                respond(reader.get_ref(), 200, "text/plain; charset=utf-8", b"OK", method == "HEAD");
+                return (Done::Reply(0, Value::Null), Some(reader));
+            }
+            ("GET", ["version"]) => Ok((200, json!({
+                "Platform": { "Name": "Portal" }, "Version": "29.0.0", "ApiVersion": API_VERSION, "MinAPIVersion": "1.24",
+                "Os": "linux", "Arch": "arm64", "KernelVersion": "6.18", "GoVersion": "none", "GitCommit": "portal",
+                "Components": [{ "Name": "Engine", "Version": "29.0.0", "Details": { "ApiVersion": API_VERSION, "MinAPIVersion": "1.24", "Os": "linux", "Arch": "arm64" } }],
+            }))),
+            ("GET", ["info"]) => {
+                let inner = self.inner.lock().unwrap();
+                let running = inner.containers.values().filter(|c| c.status == Status::Running).count();
+                Ok((200, json!({
+                    "ID": "portal", "Name": "portal", "Containers": inner.containers.len(), "ContainersRunning": running,
+                    "ContainersPaused": 0, "ContainersStopped": inner.containers.len() - running, "Images": 0,
+                    "Driver": "portal-vm", "DriverStatus": [["Isolation", "one VM per container"]],
+                    "OperatingSystem": "Portal", "OSType": "linux", "Architecture": "aarch64", "KernelVersion": "6.18",
+                    "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": 0,
+                    "ServerVersion": "29.0.0", "CgroupDriver": "none", "CgroupVersion": "2", "DockerRootDir": paths::home(),
+                    "Plugins": { "Volume": ["local"], "Network": ["bridge", "host", "null"], "Log": ["json-file"] },
+                    "SecurityOptions": [], "Runtimes": {}, "DefaultRuntime": "portal-vm", "Swarm": { "LocalNodeState": "inactive" },
+                    "IndexServerAddress": "https://index.docker.io/v1/", "RegistryConfig": { "IndexConfigs": {} }, "Warnings": [],
+                })))
+            }
+            ("GET", ["events"]) => return (self.events(reader), None),
+
+            ("POST", ["containers", "create"]) => self.create(&req.query, body),
+            ("GET", ["containers", "json"]) => self.list(&req.query),
+            ("POST", ["containers", "prune"]) => Ok((200, json!({ "ContainersDeleted": [], "SpaceReclaimed": 0 }))),
+            ("GET", ["containers", key, "json"]) => resolve(key).map(|id| (200, inspect(&self.inner.lock().unwrap().containers[&id]))),
+            ("POST", ["containers", key, "start"]) => self.start(key),
+            ("POST", ["containers", key, "stop"]) => self.stop(key, &req.query),
+            ("POST", ["containers", key, "restart"]) => self.stop(key, &req.query).and_then(|_| self.start(key)),
+            ("POST", ["containers", key, "kill"]) => {
+                self.signal(key, req.query.get("signal").map_or(libc::SIGKILL, |s| signal_number(s)))
+            }
+            ("POST", ["containers", key, "wait"]) => match resolve(key) {
+                Ok(id) => {
+                    self.wait(&id, &req.query, reader.get_ref());
+                    return (Done::Closed, None);
+                }
+                Err(e) => Err(e),
+            },
+            ("POST", ["containers", _, "resize"]) | ("POST", ["exec", _, "resize"]) => Ok((200, Value::Null)),
+            ("DELETE", ["containers", key]) => self.remove(key, &req.query),
+            ("POST", ["containers", key, "attach"]) => match resolve(key) {
+                Ok(id) => return (self.attach(&id, req, reader), None),
+                Err(e) => Err(e),
+            },
+            ("GET", ["containers", key, "logs"]) => match resolve(key) {
+                Ok(id) => {
+                    let flag = |name: &str| req.query.get(name).is_some_and(|v| v == "1" || v == "true");
+                    let (log, tty) = {
+                        let inner = self.inner.lock().unwrap();
+                        (inner.containers[&id].log.clone(), inner.containers[&id].body["Tty"].as_bool() == Some(true))
+                    };
+                    if respond_stream(reader.get_ref(), false, "application/vnd.docker.multiplexed-stream") {
+                        log.stream(0, flag("follow"), tty, (flag("stdout"), flag("stderr")), reader.get_ref());
+                    }
+                    return (Done::Closed, None);
+                }
+                Err(e) => Err(e),
+            },
+            ("POST", ["containers", key, "exec"]) => resolve(key).map(|container| {
+                let id = random_hex(32);
+                self.inner.lock().unwrap().execs.insert(id.clone(), ExecState { container, body, running: false, exit_code: 0 });
+                (201, json!({ "Id": id }))
+            }),
+            ("POST", ["exec", id, "start"]) => return (self.exec_start(id, &body, req, reader), None),
+            ("GET", ["exec", id, "json"]) => match self.inner.lock().unwrap().execs.get(*id) {
+                Some(exec) => Ok((200, json!({
+                    "ID": id, "Running": exec.running, "ExitCode": exec.exit_code, "ContainerID": exec.container,
+                    "ProcessConfig": { "tty": exec.body["Tty"], "entrypoint": exec.body["Cmd"][0], "arguments": [] },
+                    "OpenStdin": exec.body["AttachStdin"], "OpenStdout": true, "OpenStderr": true, "Pid": 0,
+                }))),
+                None => Err((404, format!("No such exec instance: {id}"))),
+            },
+
+            ("GET", ["networks"]) => Ok((200, Value::Array(self.networks(&filters())))),
+            ("POST", ["networks", "create"]) => {
+                let name = body["Name"].as_str().unwrap_or("").to_string();
+                if self.network(&name).is_some() {
+                    Err((409, format!("network with name {name} already exists")))
+                } else {
+                    let id = random_hex(32);
+                    let mut network = builtin_network(&name);
+                    network["Id"] = json!(id);
+                    network["Driver"] = json!("bridge");
+                    network["Created"] = json!(rfc3339(SystemTime::now()));
+                    network["Labels"] = json!(body["Labels"].as_object().cloned().unwrap_or_default());
+                    network["Attachable"] = json!(body["Attachable"].as_bool().unwrap_or(false));
+                    network["Internal"] = json!(body["Internal"].as_bool().unwrap_or(false));
+                    let mut inner = self.inner.lock().unwrap();
+                    // Every network is its own segment with its own range.
+                    inner.subnets = inner.subnets.wrapping_add(1).max(1);
+                    network["IPAM"]["Config"] = json!([{ "Subnet": format!("10.89.{}.0/24", inner.subnets) }]);
+                    inner.networks.insert(id.clone(), network);
+                    drop(inner);
+                    Ok((201, json!({ "Id": id, "Warning": "" })))
+                }
+            }
+            ("POST", ["networks", "prune"]) => Ok((200, json!({ "NetworksDeleted": [] }))),
+            ("GET", ["networks", key]) => self.network(key).map(|n| (200, n)).ok_or((404, format!("network {key} not found"))),
+            ("DELETE", ["networks", key]) => match self.network(key) {
+                Some(n) => {
+                    self.inner.lock().unwrap().networks.remove(n["Id"].as_str().unwrap_or(""));
+                    Ok((204, Value::Null))
+                }
+                None => Err((404, format!("network {key} not found"))),
+            },
+            ("POST", ["networks", _, "connect" | "disconnect"]) => Ok((200, Value::Null)),
+
+            ("GET", ["volumes"]) => {
+                let wanted = filters();
+                let volumes: Vec<Value> = std::fs::read_dir(paths::home().join("volumes"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| volume(&e.file_name().to_string_lossy()))
+                    .filter(|v| {
+                        passes(&wanted, |key, value| match key {
+                            "name" => v["Name"].as_str().is_some_and(|n| n.contains(value)),
+                            "label" => label_matches(&v["Labels"], value),
+                            _ => true,
+                        })
+                    })
+                    .collect();
+                Ok((200, json!({ "Volumes": volumes, "Warnings": [] })))
+            }
+            ("POST", ["volumes", "create"]) => {
+                let name = body["Name"].as_str().filter(|n| !n.is_empty()).map_or(random_hex(32), String::from);
+                if !paths::is_safe_name(&name) {
+                    Err((400, format!("invalid volume name: {name}")))
+                } else {
+                    let dir = volume_dir(&name);
+                    let made = std::fs::create_dir_all(dir.join("_data")).and_then(|()| {
+                        if dir.join("meta.json").exists() {
+                            return Ok(());
+                        }
+                        std::fs::write(dir.join("meta.json"), json!({ "Labels": body["Labels"] }).to_string())
+                    });
+                    match made {
+                        Ok(()) => Ok((201, volume(&name).unwrap_or(Value::Null))),
+                        Err(e) => Err((500, e.to_string())),
+                    }
+                }
+            }
+            ("POST", ["volumes", "prune"]) => Ok((200, json!({ "VolumesDeleted": [], "SpaceReclaimed": 0 }))),
+            ("GET", ["volumes", name]) => volume(name).map(|v| (200, v)).ok_or((404, format!("get {name}: no such volume"))),
+            ("DELETE", ["volumes", name]) => match volume(name) {
+                Some(_) => std::fs::remove_dir_all(volume_dir(name)).map(|()| (204, Value::Null)).map_err(|e| (500, e.to_string())),
+                None => Err((404, format!("get {name}: no such volume"))),
+            },
+
+            ("GET" | "POST" | "DELETE" | "PUT", ["containers", ..]) | (_, ["exec", ..]) => {
+                Err((501, format!("{method} {} is not supported by Portal yet", req.path)))
+            }
+            // Images, builds, registries and the rest belong to the image engine.
+            _ => return (self.pass_through(req, reader), None),
+        };
+        match reply {
+            Ok((status, value)) => (Done::Reply(status, value), Some(reader)),
+            Err((status, message)) => (Done::Reply(status, json!({ "message": message })), Some(reader)),
+        }
+    }
+}
+
+fn connection(api: Arc<Api>, stream: UnixStream) {
+    let mut reader = BufReader::new(stream);
+    loop {
+        let Some(req) = read_request(&mut reader) else { return };
+        // Bodies of requests answered here are small JSON documents; anything
+        // passed through is streamed, body and all, without being read.
+        let local = !matches!(req.path.trim_matches('/').split('/').next(), Some("images" | "build" | "session" | "grpc" | "auth" | "distribution" | "commit" | "system" | "plugins" | "swarm" | "nodes" | "services" | "tasks" | "secrets" | "configs"));
+        let mut body = Value::Null;
+        if local {
+            let length = req.header("Content-Length").and_then(|l| l.parse::<usize>().ok()).unwrap_or(0);
+            if length > 16 << 20 {
+                return;
+            }
+            let mut raw = vec![0u8; length];
+            if reader.read_exact(&mut raw).is_err() {
+                return;
+            }
+            body = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        }
+        let trace = std::env::var_os("PORTAL_API_TRACE").is_some();
+        if trace {
+            eprintln!("[api] {} {} {:?}", req.method, req.path, req.query);
+        }
+        let routed = api.route(&req, body, reader);
+        if trace {
+            match &routed.0 {
+                Done::Reply(status, _) => eprintln!("[api]   -> {status} for {} {}", req.method, req.path),
+                Done::Closed => eprintln!("[api]   -> closed after {} {}", req.method, req.path),
+            }
+        }
+        match routed {
+            (Done::Reply(0, _), Some(back)) => reader = back,
+            (Done::Reply(status, value), Some(back)) => {
+                let text = if value.is_null() { String::new() } else { value.to_string() };
+                if !respond(back.get_ref(), status, "application/json", text.as_bytes(), req.method == "HEAD") {
+                    return;
+                }
+                reader = back;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Start answering the Docker API on `$PORTAL_HOME/docker.sock`.
+pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
+    let api = API
+        .get_or_init(|| {
+            let api = Arc::new(Api {
+                daemon: daemon.clone(),
+                inner: Mutex::default(),
+                changed: Condvar::new(),
+                engine: Mutex::new(Engine { id: None, users: 0, last_used: Instant::now() }),
+                converting: Mutex::new(()),
+            });
+            // Stop the image engine once nothing has used it for a while.
+            let idle = api.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let limit = std::env::var("PORTAL_ENGINE_IDLE").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+                let due = {
+                    let engine = idle.engine.lock().unwrap();
+                    engine.id.is_some() && engine.users == 0 && engine.last_used.elapsed() > Duration::from_secs(limit)
+                };
+                if due {
+                    idle.engine_stop();
+                }
+            });
+            api
+        })
+        .clone();
+    let path = socket_path();
+    if UnixStream::connect(&path).is_ok() {
+        return Ok(json!({ "socket": path }));
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let generation = api.inner.lock().unwrap().generation;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if api.inner.lock().unwrap().generation != generation {
+                return;
+            }
+            let api = api.clone();
+            std::thread::spawn(move || connection(api, stream));
+        }
+    });
+    Ok(json!({ "socket": path }))
+}
+
+/// Stop every container and the image engine, and stop listening.
+pub fn stop() -> Value {
+    let Some(api) = API.get() else { return json!({}) };
+    let running: Vec<String> = {
+        let mut inner = api.inner.lock().unwrap();
+        inner.generation += 1;
+        inner.containers.values().filter(|c| c.status == Status::Running).map(|c| c.id.clone()).collect()
+    };
+    for id in &running {
+        api.signal(id, libc::SIGKILL).ok();
+        api.wait_exit(id, Some(Duration::from_secs(5)));
+    }
+    api.inner.lock().unwrap().containers.clear();
+    api.engine_stop();
+    let path = socket_path();
+    // Wake the listener so it sees the new generation and exits.
+    let _ = UnixStream::connect(&path);
+    let _ = std::fs::remove_file(&path);
+    json!({ "stopped": running.len() })
+}

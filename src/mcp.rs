@@ -9,6 +9,26 @@ use serde_json::{json, Value};
 
 use crate::client;
 
+/// Sandboxes this server created (or forked from ones it created). An agent
+/// may only touch these: other sandboxes on the machine can hold things it
+/// was never granted, such as the container engine's share of the home folder.
+static OWNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn owned(args: &Value) -> Result<&str, String> {
+    let id = args["id"].as_str().ok_or("missing id")?;
+    match OWNED.lock().unwrap().iter().any(|o| o == id) {
+        true => Ok(id),
+        false => Err(format!("no such sandbox: {id}")),
+    }
+}
+
+fn adopt(reply: Value) -> Value {
+    if let Some(id) = reply["id"].as_str() {
+        OWNED.lock().unwrap().push(id.to_string());
+    }
+    reply
+}
+
 /// Cap on captured stdout and stderr (each) returned to the agent.
 const MAX_OUTPUT: usize = 256 * 1024;
 
@@ -36,7 +56,8 @@ fn tools() -> Value {
                             "required": ["host", "guest"]
                         }
                     },
-                    "net": { "type": "string", "enum": ["none", "nat"], "description": "Network access. Default none; ask for nat only when the task needs the internet." }
+                    "net": { "type": "string", "enum": ["none", "filtered", "nat"], "description": "Network access. Default none. Prefer filtered with an allow list of the hosts the task needs (HTTP and HTTPS through a proxy that package managers, git, curl and wget use automatically). Use nat only when filtered cannot work." },
+                    "allow": { "type": "array", "items": { "type": "string" }, "description": "With net=filtered: hosts the sandbox may reach, as host, *.domain or host:port. Ports 80 and 443 unless a port is given." }
                 }
             }
         },
@@ -102,12 +123,12 @@ fn tools() -> Value {
         },
         {
             "name": "sandbox_images",
-            "description": "List available images.",
+            "description": "List available images, with what each contains and the hosts its package manager needs (for a filtered network allow list).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "sandbox_list",
-            "description": "List running sandboxes.",
+            "description": "List the sandboxes this session created.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -126,23 +147,27 @@ fn tools() -> Value {
 /// (colon-separated), default the directory this server was started in.
 /// Without this, an agent could mount any host folder and the sandbox would
 /// protect nothing.
-fn check_mounts(mounts: &Value) -> Result<(), String> {
+///
+/// Each host path is replaced by the resolved absolute path that was checked,
+/// so the daemon mounts exactly what was approved here.
+fn check_mounts(mounts: &mut Value) -> Result<(), String> {
     let roots: Vec<std::path::PathBuf> = match std::env::var("PORTAL_MCP_MOUNT_ROOTS") {
         Ok(list) => list.split(':').filter(|r| !r.is_empty()).filter_map(|r| std::fs::canonicalize(r).ok()).collect(),
         Err(_) => std::env::current_dir().and_then(std::fs::canonicalize).into_iter().collect(),
     };
-    for m in mounts.as_array().into_iter().flatten() {
-        let host = m["host"].as_str().ok_or("mount needs host")?;
-        let real = std::fs::canonicalize(host).map_err(|e| format!("mount {host}: {e}"))?;
+    for m in mounts.as_array_mut().into_iter().flatten() {
+        let host = m["host"].as_str().ok_or("mount needs host")?.to_string();
+        let real = std::fs::canonicalize(&host).map_err(|e| format!("mount {host}: {e}"))?;
         if !roots.iter().any(|root| real.starts_with(root)) {
             return Err(format!("mount {host}: outside the folders this server may share"));
         }
+        m["host"] = json!(real);
     }
     Ok(())
 }
 
 fn sandbox_exec(args: &Value) -> Result<Value, String> {
-    let id = args["id"].as_str().ok_or("missing id")?;
+    let id = owned(args)?;
     let argv: Vec<String> = match (args["command"].as_str(), args["argv"].as_array()) {
         (Some(command), _) => vec!["/bin/sh".into(), "-c".into(), command.into()],
         (None, Some(argv)) => argv.iter().filter_map(|a| a.as_str().map(String::from)).collect(),
@@ -190,33 +215,46 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
                 req = json!({});
             }
             req["op"] = json!("create");
-            req.as_object_mut().map(|o| o.remove("raw_disk")); // host paths are not for agents
-            check_mounts(&req["mounts"])?;
-            client::request(&req).map(strip)
+            for key in ["raw_disk", "root_disk", "data_disk", "l2"] {
+                req.as_object_mut().map(|o| o.remove(key)); // host paths are not for agents
+            }
+            check_mounts(&mut req["mounts"])?;
+            client::request(&req).map(strip).map(adopt)
         }
         "sandbox_exec" => sandbox_exec(args),
         "sandbox_write_file" => {
-            let (id, path) = (args["id"].as_str().ok_or("missing id")?, args["path"].as_str().ok_or("missing path")?);
+            let (id, path) = (owned(args)?, args["path"].as_str().ok_or("missing path")?);
             let content = args["content"].as_str().ok_or("missing content")?.as_bytes().to_vec();
             let bytes = content.len();
             client::write_file(id, path, Box::new(std::io::Cursor::new(content)))?;
             Ok(json!({ "bytes_written": bytes }))
         }
         "sandbox_read_file" => {
-            let (id, path) = (args["id"].as_str().ok_or("missing id")?, args["path"].as_str().ok_or("missing path")?);
+            let (id, path) = (owned(args)?, args["path"].as_str().ok_or("missing path")?);
             let data = client::read_file(id, path)?;
             let truncated = data.len() > MAX_OUTPUT;
             let text = String::from_utf8_lossy(&data[..data.len().min(MAX_OUTPUT)]).into_owned();
             Ok(json!({ "content": text, "truncated": truncated }))
         }
-        "sandbox_fork" => client::request(&json!({ "op": "fork", "id": args["id"] })).map(strip),
+        "sandbox_fork" => client::request(&json!({ "op": "fork", "id": owned(args)? })).map(strip).map(adopt),
         "sandbox_snapshot" => {
-            client::request(&json!({ "op": "snapshot", "id": args["id"], "name": args["name"] })).map(strip)
+            client::request(&json!({ "op": "snapshot", "id": owned(args)?, "name": args["name"] })).map(strip)
         }
         "sandbox_images" => client::request(&json!({ "op": "images" })).map(strip),
-        "sandbox_list" => client::request(&json!({ "op": "list" })).map(strip),
+        "sandbox_list" => {
+            let mut reply = client::request(&json!({ "op": "list" })).map(strip)?;
+            let mine = OWNED.lock().unwrap().clone();
+            if let Some(rows) = reply["sandboxes"].as_array_mut() {
+                rows.retain(|r| mine.iter().any(|id| r["id"] == id.as_str()));
+            }
+            reply.as_object_mut().map(|o| o.remove("warm"));
+            Ok(reply)
+        }
         "sandbox_destroy" => {
-            client::request(&json!({ "op": "destroy", "id": args["id"] })).map(strip)
+            let id = owned(args)?.to_string();
+            let reply = client::request(&json!({ "op": "destroy", "id": id })).map(strip);
+            OWNED.lock().unwrap().retain(|o| o != &id);
+            reply
         }
         _ => Err(format!("unknown tool: {name}")),
     }

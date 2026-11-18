@@ -12,15 +12,19 @@ use serde_json::{json, Value};
 mod client;
 mod daemon;
 mod docker;
+mod dockerapi;
+mod egress;
 mod mcp;
 mod paths;
 mod runner;
 mod spike;
+mod switch;
 mod vm;
 
 const USAGE: &str = "\
 usage:
-  portal create [--image NAME] [--cpus N] [--mem MB] [--net none|nat]
+  portal create [--image NAME] [--cpus N] [--mem MB] [--net none|nat|filtered]
+                [--allow HOST]...   (filtered: host, *.domain or host:port)
                 [--mount HOST_DIR:GUEST_DIR[:ro]]...
                                                            start a sandbox, print its id
   portal exec [-i] [-e K=V] [-w DIR] [--timeout SECS] ID [--] CMD [ARG...]
@@ -68,10 +72,18 @@ fn parse(args: &[String]) -> (Options, &[String]) {
             "--cpus" => opts.create["cpus"] = json!(number(value())),
             "--mem" => opts.create["mem_mb"] = json!(number(value())),
             "--net" => opts.create["net"] = json!(value()),
+            "--allow" => {
+                let hosts: Vec<Value> = value().split(',').map(|h| json!(h)).collect();
+                match opts.create["allow"].as_array_mut() {
+                    Some(list) => list.extend(hosts),
+                    None => opts.create["allow"] = json!(hosts),
+                }
+            }
             "--mount" => {
                 let spec = value();
                 let (spec, ro) = spec.strip_suffix(":ro").map_or((spec.as_str(), false), |s| (s, true));
                 let (host, guest) = spec.rsplit_once(':').unwrap_or_else(|| fail("--mount expects HOST_DIR:GUEST_DIR[:ro]"));
+                let host = std::fs::canonicalize(host).unwrap_or_else(|e| fail(format!("mount {host}: {e}")));
                 let mount = json!({ "host": host, "guest": guest, "ro": ro });
                 match opts.create["mounts"].as_array_mut() {
                     Some(list) => list.push(mount),
