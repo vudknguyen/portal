@@ -67,7 +67,7 @@ for off in DEBUG_INFO DEBUG_INFO_BTF DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT KVM VIRT
 done
 scripts/config -e DEBUG_INFO_NONE
 make olddefconfig >> /build/config.log 2>&1
-for need in VIRTIO_BLK EXT4_FS VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS PACKET FUSE_FS VIRTIO_FS HW_RANDOM_VIRTIO VIRTIO_BALLOON; do
+for need in VIRTIO_BLK EXT4_FS VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS PACKET FUSE_FS VIRTIO_FS HW_RANDOM_VIRTIO VIRTIO_BALLOON UNIX98_PTYS; do
   grep -q "^CONFIG_$need=y" .config || { echo "CONFIG_$need is not built in"; exit 1; }
 done
 echo "modules left: $(grep -c "=m$" .config), built in: $(grep -c "=y$" .config)"

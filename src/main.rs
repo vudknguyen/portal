@@ -119,7 +119,7 @@ fn exec(id: &str, opts: Options, command: &[String]) -> Result<i32, String> {
     if command.is_empty() {
         fail(format!("missing command\n{USAGE}"));
     }
-    let req = ExecRequest { argv: command.to_vec(), env: opts.env, cwd: opts.cwd };
+    let req = ExecRequest { argv: command.to_vec(), env: opts.env, cwd: opts.cwd, ..Default::default() };
     let stdin = opts.stdin.then(|| Box::new(std::io::stdin()) as Box<dyn std::io::Read + Send>);
     let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
     client::exec(id, &req, stdin, opts.timeout, |kind, data| {

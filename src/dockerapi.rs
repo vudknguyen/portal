@@ -145,6 +145,8 @@ struct ExecState {
     body: Value,
     running: bool,
     exit_code: i64,
+    /// The running command's session, for window size changes.
+    session: Option<UnixStream>,
 }
 
 #[derive(Default)]
@@ -509,6 +511,19 @@ fn process_of(c: &Container) -> (Vec<String>, Vec<(String, String)>, String) {
     (entrypoint.into_iter().chain(cmd).collect(), env, cwd)
 }
 
+/// Docker's `[height, width]`, or the usual 24 by 80 when it gives none.
+fn console_size(v: &Value) -> (u16, u16) {
+    match (v[0].as_u64(), v[1].as_u64()) {
+        (Some(h), Some(w)) if h > 0 && w > 0 => (h as u16, w as u16),
+        _ => (24, 80),
+    }
+}
+
+/// Who a container's processes run as: its own setting, else the image's.
+fn user_of(c: &Container) -> Option<String> {
+    [&c.body["User"], &c.image_config["User"]].iter().find_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+}
+
 fn hostname_of(c: &Container) -> String {
     c.body["Hostname"].as_str().filter(|h| !h.is_empty()).map_or(c.id[..12].to_string(), String::from)
 }
@@ -546,7 +561,7 @@ fn inspect(c: &Container) -> Value {
         "HostConfig": c.body["HostConfig"],
         "Mounts": [],
         "Config": {
-            "Hostname": hostname_of(c), "Domainname": "", "User": c.body["User"].as_str().unwrap_or(""),
+            "Hostname": hostname_of(c), "Domainname": "", "User": user_of(c).unwrap_or_default(),
             "AttachStdin": c.body["AttachStdin"].as_bool().unwrap_or(false),
             "AttachStdout": c.body["AttachStdout"].as_bool().unwrap_or(false),
             "AttachStderr": c.body["AttachStderr"].as_bool().unwrap_or(false),
@@ -704,7 +719,7 @@ impl Api {
     }
 
     fn start(self: &Arc<Self>, key: &str) -> Reply {
-        let (id, body, image_id, argv, env, cwd, hostname) = {
+        let (id, body, image_id, argv, env, cwd, hostname, user) = {
             let inner = self.inner.lock().unwrap();
             let id = inner.resolve(key).ok_or(not_found(key))?;
             let c = &inner.containers[&id];
@@ -712,7 +727,7 @@ impl Api {
                 return Ok((304, Value::Null));
             }
             let (argv, env, cwd) = process_of(c);
-            (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c))
+            (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c))
         };
         // Its place on a private segment: the first network it names.
         let (segment, address) = {
@@ -800,7 +815,13 @@ impl Api {
         }
 
         // The container's main process.
-        let request = proto::ExecRequest { argv, env, cwd: Some(cwd).filter(|c| c != "/") };
+        let request = proto::ExecRequest {
+            argv,
+            env,
+            cwd: Some(cwd).filter(|c| c != "/"),
+            user,
+            tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
+        };
         let mut session = UnixStream::connect(paths::sandbox_socket(&sandbox)).map_err(|e| abandon(e.to_string()))?;
         let mut hello = Vec::new();
         proto::write_frame(&mut hello, proto::EXEC, &request.encode()).unwrap();
@@ -1300,12 +1321,12 @@ impl Api {
             exec.and_then(|(container, config)| {
                 let c = inner.containers.get(&container)?;
                 let (_, env, cwd) = process_of(c);
-                let found = (c.sandbox.clone()?, env, cwd, config);
+                let found = (c.sandbox.clone()?, env, cwd, config, user_of(c));
                 inner.execs.get_mut(exec_id)?.running = true;
                 Some(found)
             })
         };
-        let Some((sandbox, mut env, cwd, config)) = found else {
+        let Some((sandbox, mut env, cwd, config, user)) = found else {
             let body = json!({ "message": "exec: the container is not running" }).to_string();
             respond(reader.get_ref(), 409, "application/json", body.as_bytes(), false);
             return Done::Closed;
@@ -1315,31 +1336,41 @@ impl Api {
             env.retain(|(k, _)| k != key);
             env.push((key.to_string(), value.to_string()));
         }
+        let tty = config["Tty"].as_bool() == Some(true);
         let request = proto::ExecRequest {
             argv: config["Cmd"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
             env,
             cwd: Some(config["WorkingDir"].as_str().filter(|w| !w.is_empty()).map_or(cwd, String::from)),
+            user: config["User"].as_str().filter(|u| !u.is_empty()).map(String::from).or(user),
+            tty: tty.then(|| console_size(&config["ConsoleSize"])),
         };
         let detach = body["Detach"].as_bool() == Some(true);
-        let tty = config["Tty"].as_bool() == Some(true);
         let wants_input = config["AttachStdin"].as_bool() == Some(true) && !detach;
         let client_out = reader.get_ref().try_clone().ok();
+        // Open the session before answering: the client may send a window
+        // size the moment it has the answer.
+        let session = client::start(&sandbox, &request, wants_input);
+        if let (Ok(session), Some(exec)) = (&session, self.inner.lock().unwrap().execs.get_mut(exec_id)) {
+            exec.session = session.try_clone().ok();
+        }
         if detach {
             respond(reader.get_ref(), 200, "application/json", b"", false);
         } else if !respond_stream(reader.get_ref(), req.header("Upgrade").is_some(), "application/vnd.docker.raw-stream") {
             return Done::Closed;
         }
         let stdin: Option<Box<dyn Read + Send>> = if wants_input { Some(Box::new(reader)) } else { None };
-        let code = client::exec(&sandbox, &request, stdin, None, |kind, data| {
-            if let (false, Some(mut out)) = (detach, client_out.as_ref()) {
-                let mut frame = Vec::with_capacity(data.len() + 8);
-                if !tty {
-                    frame.extend_from_slice(&[if kind == proto::STDERR { 2 } else { 1 }, 0, 0, 0]);
-                    frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let code = session.and_then(|session| {
+            client::follow(session, stdin, None, |kind, data| {
+                if let (false, Some(mut out)) = (detach, client_out.as_ref()) {
+                    let mut frame = Vec::with_capacity(data.len() + 8);
+                    if !tty {
+                        frame.extend_from_slice(&[if kind == proto::STDERR { 2 } else { 1 }, 0, 0, 0]);
+                        frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                    }
+                    frame.extend_from_slice(data);
+                    let _ = out.write_all(&frame);
                 }
-                frame.extend_from_slice(data);
-                let _ = out.write_all(&frame);
-            }
+            })
         });
         if let (Err(e), false, Some(mut out)) = (&code, detach, client_out.as_ref()) {
             let message = format!("portal: {e}\n");
@@ -1349,6 +1380,7 @@ impl Api {
         }
         if let Some(exec) = self.inner.lock().unwrap().execs.get_mut(exec_id) {
             exec.running = false;
+            exec.session = None;
             exec.exit_code = code.map_or(126, i64::from);
         }
         if let Some(out) = client_out {
@@ -1420,7 +1452,18 @@ impl Api {
                 }
                 Err(e) => Err(e),
             },
-            ("POST", ["containers", _, "resize"]) | ("POST", ["exec", _, "resize"]) => Ok((200, Value::Null)),
+            ("POST", [kind @ ("containers" | "exec"), key, "resize"]) => {
+                let size = |name: &str| req.query.get(name).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+                let inner = self.inner.lock().unwrap();
+                let session = match *kind {
+                    "exec" => inner.execs.get(*key).and_then(|e| e.session.as_ref()),
+                    _ => inner.resolve(key).and_then(|id| inner.containers[&id].session.as_ref()),
+                };
+                if let (Some(mut session), true) = (session, size("h") > 0 && size("w") > 0) {
+                    let _ = proto::write_frame(&mut session, proto::RESIZE, &proto::resize_payload(size("h"), size("w")));
+                }
+                Ok((200, Value::Null))
+            }
             ("DELETE", ["containers", key]) => self.remove(key, &req.query),
             ("POST", ["containers", key, "attach"]) => match resolve(key) {
                 Ok(id) => return (self.attach(&id, req, reader), None),
@@ -1442,7 +1485,7 @@ impl Api {
             },
             ("POST", ["containers", key, "exec"]) => resolve(key).map(|container| {
                 let id = random_hex(32);
-                self.inner.lock().unwrap().execs.insert(id.clone(), ExecState { container, body, running: false, exit_code: 0 });
+                self.inner.lock().unwrap().execs.insert(id.clone(), ExecState { container, body, running: false, exit_code: 0, session: None });
                 (201, json!({ "Id": id }))
             }),
             ("POST", ["exec", id, "start"]) => return (self.exec_start(id, &body, req, reader), None),

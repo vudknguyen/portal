@@ -80,6 +80,10 @@ for tool, args in [
 ]:
     ok, out = mcp.call(tool, id=foreign, **args)
     check(f"{tool} on a foreign sandbox is refused", not ok and "no such sandbox" in out, out)
+ok, out = mcp.call("sandbox_snapshot", id=mine, name="docker")
+check("a reserved image name is refused", not ok and "reserved" in out, out)
+ok, out = mcp.call("sandbox_snapshot", id=mine, name="Docker")
+check("a reserved name in another case is refused", not ok, out)
 ok, listed = mcp.call("sandbox_list")
 ids = [s["id"] for s in listed["sandboxes"]] if ok else []
 check("list shows only this session's sandboxes", sorted(ids) == sorted([mine, extra]), listed)

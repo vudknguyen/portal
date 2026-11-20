@@ -182,7 +182,7 @@ fn sandbox_exec(args: &Value) -> Result<Value, String> {
         .flatten()
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
         .collect();
-    let req = ExecRequest { argv, env, cwd: args["cwd"].as_str().map(String::from) };
+    let req = ExecRequest { argv, env, cwd: args["cwd"].as_str().map(String::from), ..Default::default() };
     let stdin = args["stdin"]
         .as_str()
         .map(|s| Box::new(std::io::Cursor::new(s.as_bytes().to_vec())) as Box<dyn std::io::Read + Send>);
@@ -238,7 +238,17 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
         }
         "sandbox_fork" => client::request(&json!({ "op": "fork", "id": owned(args)? })).map(strip).map(adopt),
         "sandbox_snapshot" => {
-            client::request(&json!({ "op": "snapshot", "id": owned(args)?, "name": args["name"] })).map(strip)
+            // Names Portal itself boots from are not an agent's to claim, even
+            // while the real image is not installed yet.
+            // The Mac's disk ignores case, so "Docker" would land on "docker".
+            let name = args["name"].as_str().ok_or("name must be a string")?;
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+                return Err("image name must be lowercase letters, digits and dashes".into());
+            }
+            if ["minimal", "kernel-alpine", "alpine", "docker", "containers", "podman"].contains(&name) || name.starts_with("portal") {
+                return Err(format!("image name '{name}' is reserved"));
+            }
+            client::request(&json!({ "op": "snapshot", "id": owned(args)?, "name": name })).map(strip)
         }
         "sandbox_images" => client::request(&json!({ "op": "images" })).map(strip),
         "sandbox_list" => {

@@ -65,18 +65,35 @@ impl Policy {
 fn is_internal(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
                 || v4.is_broadcast() || v4.is_multicast()
-                || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64) // CGNAT 100.64/10
+                || o[0] == 0 // "this network"
+                || (o[0] == 100 && o[1] & 0xc0 == 64) // CGNAT 100.64/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // protocol assignments
+                || (o[0] == 198 && o[1] & 0xfe == 18) // benchmarking 198.18/15
+                || o[0] >= 240 // reserved
         }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_internal(IpAddr::V4(v4)),
-            None => {
-                v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
-                    || v6.segments()[0] & 0xfe00 == 0xfc00 // unique local
-                    || v6.segments()[0] & 0xffc0 == 0xfe80 // link local
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let v4 = |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8));
+            // Forms that carry an IPv4 address inside are judged by that
+            // address: mapped, compatible, NAT64 (well-known and local) and 6to4.
+            let embedded = if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) && (s[6], s[7]) != (0, 0) && (s[6], s[7]) != (0, 1) {
+                Some(v4(s[6], s[7]))
+            } else if s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 0 || s[2] == 1) {
+                Some(v4(s[6], s[7]))
+            } else if s[0] == 0x2002 {
+                Some(v4(s[1], s[2]))
+            } else {
+                None
+            };
+            match embedded {
+                Some(v4) => is_internal(v4),
+                // Otherwise only global unicast (2000::/3) is outside.
+                None => s[0] & 0xe000 != 0x2000,
             }
-        },
+        }
     }
 }
 
@@ -240,10 +257,11 @@ mod tests {
 
     #[test]
     fn internal_addresses() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.64.1", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1", "100.64.0.1"] {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.64.1", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1", "100.64.0.1",
+            "0.1.2.3", "::10.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::a00:1", "2002:c0a8:101::1", "fec0::1", "::", "fe80::1", "ff02::1", "240.0.0.1"] {
             assert!(is_internal(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "151.101.0.223", "2606:4700::1111"] {
+        for ip in ["1.1.1.1", "151.101.0.223", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1"] {
             assert!(!is_internal(ip.parse().unwrap()), "{ip}");
         }
     }

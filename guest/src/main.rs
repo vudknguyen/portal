@@ -5,7 +5,7 @@
 //! sessions (see portal-proto) and holds one "ready" connection to the host.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -424,6 +424,74 @@ fn memory_manager(max_mb: u64) {
     }
 }
 
+/// A user as Docker names one, resolved against this guest's own files.
+#[derive(Clone)]
+struct Identity {
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
+    home: String,
+}
+
+fn identity(spec: &str) -> Result<Identity, String> {
+    let (user, group) = match spec.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (spec, None),
+    };
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let entry = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| {
+        f.len() >= 6 && (f[0] == user || user.parse::<u32>().is_ok_and(|uid| f[2].parse() == Ok(uid)))
+    });
+    let (name, uid, mut gid, home) = match (&entry, user.parse::<u32>()) {
+        (Some(f), _) => {
+            let number = |s: &str| s.parse::<u32>().map_err(|_| format!("bad /etc/passwd entry for {user}"));
+            (f[0], number(f[2])?, number(f[3])?, f[5].to_string())
+        }
+        (None, Ok(uid)) => ("", uid, 0, "/".to_string()),
+        (None, Err(_)) => return Err(format!("unable to find user {user}: no matching entries in passwd file")),
+    };
+    let group_lines = || groups.lines().map(|l| l.split(':').collect::<Vec<_>>()).filter(|f| f.len() >= 4);
+    let mut extra = Vec::new();
+    match group {
+        Some(g) => {
+            gid = match (group_lines().find(|f| f[0] == g), g.parse::<u32>()) {
+                (_, Ok(gid)) => gid,
+                (Some(f), _) => f[2].parse().map_err(|_| format!("bad /etc/group entry for {g}"))?,
+                _ => return Err(format!("unable to find group {g}: no matching entries in group file")),
+            };
+        }
+        // No group named: the user's other groups come along, as at login.
+        None if !name.is_empty() => {
+            extra = group_lines().filter(|f| f[3].split(',').any(|m| m == name)).filter_map(|f| f[2].parse().ok()).collect();
+        }
+        None => {}
+    }
+    extra.retain(|&g| g != gid);
+    extra.insert(0, gid);
+    Ok(Identity { uid, gid, groups: extra, home })
+}
+
+fn set_window(fd: RawFd, rows: u16, cols: u16) {
+    let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &size) };
+}
+
+/// A new terminal: the side the agent keeps, and the side the command gets.
+fn open_terminal(rows: u16, cols: u16) -> io::Result<(File, File)> {
+    let (mut master, mut slave) = (0, 0);
+    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for fd in [master, slave] {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    if rows > 0 && cols > 0 {
+        set_window(master, rows, cols);
+    }
+    Ok(unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) })
+}
+
 fn session(conn: File) {
     let mut reader = match conn.try_clone() {
         Ok(r) => r,
@@ -460,23 +528,74 @@ fn session(conn: File) {
         return;
     };
 
+    // Who runs it, and on what.
+    let identity = match req.user.as_deref().map(identity) {
+        Some(Ok(identity)) => Some(identity),
+        Some(Err(e)) => {
+            send(&writer, proto::ERROR, e.as_bytes());
+            return;
+        }
+        None => None,
+    };
+    let terminal = match req.tty.map(|(rows, cols)| open_terminal(rows, cols)) {
+        Some(Ok(pair)) => Some(pair),
+        Some(Err(e)) => {
+            send(&writer, proto::ERROR, format!("cannot open a terminal: {e}").as_bytes());
+            return;
+        }
+        None => None,
+    };
+
     let mut cmd = Command::new(&req.argv[0]);
-    cmd.args(&req.argv[1..])
-        .envs(req.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&req.argv[1..]);
+    if let Some(who) = &identity {
+        if !req.env.iter().any(|(k, _)| k == "HOME") {
+            cmd.env("HOME", &who.home);
+        }
+    }
+    cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+    match &terminal {
+        Some((_, slave)) => {
+            if let Some(who) = &identity {
+                unsafe { libc::fchown(slave.as_raw_fd(), who.uid, u32::MAX) };
+            }
+            let end = || slave.try_clone().map(Stdio::from);
+            match (end(), end(), end()) {
+                (Ok(i), Ok(o), Ok(e)) => cmd.stdin(i).stdout(o).stderr(e),
+                _ => return,
+            };
+        }
+        None => {
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+    }
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
-    // The agent is exempt from out-of-memory kills; what it runs is not.
+    let on_terminal = terminal.is_some();
+    let who = identity.clone();
     unsafe {
         use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            // The agent is exempt from out-of-memory kills; what it runs is not.
             let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
             if fd >= 0 {
                 libc::write(fd, c"0".as_ptr() as *const _, 1);
                 libc::close(fd);
+            }
+            if on_terminal {
+                // Its own session, with the terminal in control: Ctrl-C and
+                // window changes then reach it the usual way.
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            }
+            if let Some(who) = &who {
+                if libc::setgroups(who.groups.len(), who.groups.as_ptr()) != 0
+                    || libc::setgid(who.gid) != 0
+                    || libc::setuid(who.uid) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -488,10 +607,12 @@ fn session(conn: File) {
             return;
         }
     };
+    drop(cmd); // closes this side's copies of the terminal
+    let master = terminal.map(|(master, _)| master);
     let pid = child.id() as libc::pid_t;
     let done = Arc::new(AtomicBool::new(false));
 
-    // Each pump reports when its pipe reaches EOF.
+    // Each pump reports when its source reaches the end.
     let (pumped, pumps) = std::sync::mpsc::channel::<()>();
     let pump = |mut src: Box<dyn Read + Send>, kind: u8| {
         let (w, pumped) = (writer.clone(), pumped.clone());
@@ -505,17 +626,31 @@ fn session(conn: File) {
             let _ = pumped.send(());
         });
     };
-    pump(Box::new(child.stdout.take().unwrap()), proto::STDOUT);
-    pump(Box::new(child.stderr.take().unwrap()), proto::STDERR);
+    let mut stdin: Option<File>;
+    let sources = match &master {
+        Some(master) => {
+            let (Ok(output), Ok(input)) = (master.try_clone(), master.try_clone()) else { return };
+            pump(Box::new(output), proto::STDOUT);
+            stdin = Some(input);
+            1
+        }
+        None => {
+            pump(Box::new(child.stdout.take().unwrap()), proto::STDOUT);
+            pump(Box::new(child.stderr.take().unwrap()), proto::STDERR);
+            stdin = child.stdin.take().map(|s| File::from(std::os::fd::OwnedFd::from(s)));
+            2
+        }
+    };
 
-    // Client -> child: stdin data and signals. A vanished client kills the child.
-    let mut stdin = child.stdin.take();
+    // Client -> child: input, signals and window sizes. A vanished client
+    // kills the child.
     let input_done = done.clone();
     std::thread::spawn(move || {
         let mut payload = Vec::new();
         loop {
             match proto::read_frame(&mut reader, &mut payload) {
-                Ok(proto::STDIN) if payload.is_empty() => stdin = None,
+                // A terminal has no end of input; it stays open for the command.
+                Ok(proto::STDIN) if payload.is_empty() && !on_terminal => stdin = None,
                 Ok(proto::STDIN) => {
                     if let Some(s) = stdin.as_mut() {
                         if s.write_all(&payload).is_err() {
@@ -526,6 +661,13 @@ fn session(conn: File) {
                 Ok(proto::SIGNAL) if payload.len() == 1 => {
                     if !input_done.load(Ordering::SeqCst) {
                         unsafe { libc::kill(pid, payload[0] as i32) };
+                    }
+                }
+                Ok(proto::RESIZE) if payload.len() == 4 => {
+                    if let (true, Some(s)) = (on_terminal, stdin.as_ref()) {
+                        let rows = u16::from_le_bytes([payload[0], payload[1]]);
+                        let cols = u16::from_le_bytes([payload[2], payload[3]]);
+                        set_window(s.as_raw_fd(), rows, cols);
                     }
                 }
                 Ok(_) => {}
@@ -550,7 +692,7 @@ fn session(conn: File) {
     // Drain remaining output. A background process the command left behind
     // can hold the pipes open indefinitely, so do not wait for it for long.
     let grace = std::time::Instant::now() + std::time::Duration::from_millis(100);
-    for _ in 0..2 {
+    for _ in 0..sources {
         let left = grace.saturating_duration_since(std::time::Instant::now());
         if pumps.recv_timeout(left).is_err() {
             break;

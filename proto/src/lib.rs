@@ -4,7 +4,8 @@
 //! host; the runner pipes bytes between them without parsing). Every message
 //! is a frame: `kind: u8`, `len: u32 LE`, `payload`.
 //!
-//! client -> guest: EXEC once, then STDIN (empty payload = EOF) and SIGNAL.
+//! client -> guest: EXEC once, then STDIN (empty payload = EOF), SIGNAL and,
+//! for a command on a terminal, RESIZE.
 //! guest -> client: STDOUT / STDERR chunks, then EXIT or ERROR.
 //!
 //! A session may instead open with CONTROL, a text command for the agent
@@ -36,6 +37,8 @@ pub const STDIN: u8 = 2;
 pub const SIGNAL: u8 = 3;
 pub const CONTROL: u8 = 4;
 pub const CONNECT: u8 = 5;
+/// New terminal size: rows then columns, each u16 LE.
+pub const RESIZE: u8 = 6;
 pub const STDOUT: u8 = 16;
 pub const STDERR: u8 = 17;
 pub const EXIT: u8 = 18;
@@ -73,6 +76,17 @@ pub struct ExecRequest {
     /// Added on top of the guest's default environment.
     pub env: Vec<(String, String)>,
     pub cwd: Option<String>,
+    /// Who to run as, the way Docker writes it: `name`, `uid`, `name:group`
+    /// or `uid:gid`, looked up in the guest's own /etc/passwd and /etc/group.
+    pub user: Option<String>,
+    /// Run on a terminal of this size (rows, columns) instead of pipes. All
+    /// output then arrives as STDOUT.
+    pub tty: Option<(u16, u16)>,
+}
+
+pub fn resize_payload(rows: u16, cols: u16) -> [u8; 4] {
+    let (r, c) = (rows.to_le_bytes(), cols.to_le_bytes());
+    [r[0], r[1], c[0], c[1]]
 }
 
 fn put(buf: &mut Vec<u8>, s: &str) {
@@ -109,6 +123,11 @@ impl ExecRequest {
             put(&mut b, v);
         }
         put(&mut b, self.cwd.as_deref().unwrap_or(""));
+        put(&mut b, self.user.as_deref().unwrap_or(""));
+        let (on, rows, cols) = self.tty.map_or((0, 0, 0), |(r, c)| (1u32, r, c));
+        for n in [on, rows.into(), cols.into()] {
+            b.extend_from_slice(&n.to_le_bytes());
+        }
         b
     }
 
@@ -119,7 +138,10 @@ impl ExecRequest {
             .map(|_| Some((c.string()?, c.string()?)))
             .collect::<Option<Vec<_>>>()?;
         let cwd = Some(c.string()?).filter(|s| !s.is_empty());
-        (!argv.is_empty()).then_some(Self { argv, env, cwd })
+        let user = Some(c.string()?).filter(|s| !s.is_empty());
+        let (on, rows, cols) = (c.u32()?, c.u32()? as u16, c.u32()? as u16);
+        let tty = (on != 0).then_some((rows, cols));
+        (!argv.is_empty()).then_some(Self { argv, env, cwd, user, tty })
     }
 }
 
@@ -133,6 +155,8 @@ mod tests {
             argv: vec!["sh".into(), "-c".into(), "echo hi".into()],
             env: vec![("A".into(), "1".into())],
             cwd: Some("/tmp".into()),
+            user: Some("1000:1000".into()),
+            tty: Some((24, 80)),
         };
         assert_eq!(ExecRequest::decode(&req.encode()), Some(req));
         assert_eq!(ExecRequest::decode(&[1, 0, 0]), None);

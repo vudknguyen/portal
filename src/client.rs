@@ -54,6 +54,23 @@ pub fn request(req: &Value) -> Result<Value, String> {
     }
 }
 
+/// Open a session and send the command. `open_stdin` false tells the guest
+/// straight away that no input follows.
+pub fn start(id: &str, req: &ExecRequest, open_stdin: bool) -> Result<UnixStream, String> {
+    if !paths::is_safe_name(id) {
+        return Err(format!("invalid sandbox id: {id}"));
+    }
+    let mut stream = UnixStream::connect(paths::sandbox_socket(id))
+        .map_err(|_| format!("no such sandbox: {id}"))?;
+    let mut hello = Vec::new();
+    proto::write_frame(&mut hello, proto::EXEC, &req.encode()).unwrap();
+    if !open_stdin {
+        proto::write_frame(&mut hello, proto::STDIN, &[]).unwrap();
+    }
+    stream.write_all(&hello).map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
 /// Run one command in a sandbox. Output chunks go to `on_output(kind, data)`
 /// with kind `proto::STDOUT` or `proto::STDERR`. Returns the exit code.
 /// Dropping the connection (timeout, error) makes the guest kill the command.
@@ -62,21 +79,21 @@ pub fn exec(
     req: &ExecRequest,
     stdin: Option<Box<dyn Read + Send>>,
     timeout: Option<Duration>,
+    on_output: impl FnMut(u8, &[u8]),
+) -> Result<i32, String> {
+    let stream = start(id, req, stdin.is_some())?;
+    follow(stream, stdin, timeout, on_output)
+}
+
+/// The rest of a session opened with `start`: feed input, deliver output,
+/// return the exit code.
+pub fn follow(
+    mut stream: UnixStream,
+    stdin: Option<Box<dyn Read + Send>>,
+    timeout: Option<Duration>,
     mut on_output: impl FnMut(u8, &[u8]),
 ) -> Result<i32, String> {
-    if !paths::is_safe_name(id) {
-        return Err(format!("invalid sandbox id: {id}"));
-    }
-    let mut stream = UnixStream::connect(paths::sandbox_socket(id))
-        .map_err(|_| format!("no such sandbox: {id}"))?;
     let deadline = timeout.map(|t| Instant::now() + t);
-
-    let mut hello = Vec::new();
-    proto::write_frame(&mut hello, proto::EXEC, &req.encode()).unwrap();
-    if stdin.is_none() {
-        proto::write_frame(&mut hello, proto::STDIN, &[]).unwrap();
-    }
-    stream.write_all(&hello).map_err(|e| e.to_string())?;
 
     if let Some(mut input) = stdin {
         let mut up = stream.try_clone().map_err(|e| e.to_string())?;
