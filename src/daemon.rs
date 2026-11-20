@@ -47,6 +47,9 @@ struct Spec {
     l2: Option<String>,
     /// Boot from a clone of this root disk instead of the image's own.
     root_disk: Option<String>,
+    /// Boot from this very disk, which the caller owns: no clone is made
+    /// and nothing is deleted when the VM goes away.
+    boot_disk: Option<String>,
     /// A persistent second disk (vdb in the guest), created by the caller.
     data_disk: Option<String>,
     /// Hand memory the guest is not using back to macOS, and give it back to
@@ -165,7 +168,7 @@ fn new_id() -> String {
 }
 
 /// Copy-on-write clone where the filesystem supports it (APFS), else a copy.
-fn clone_file(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn clone_file(src: &Path, dst: &Path) -> Result<(), String> {
     let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
     if unsafe { libc::clonefile(c(src).as_ptr(), c(dst).as_ptr(), 0) } == 0 {
         return Ok(());
@@ -232,6 +235,7 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
         elastic: req["elastic_memory"].as_bool() == Some(true),
         l2: req["l2"].as_str().map(String::from),
         root_disk: req["root_disk"].as_str().map(String::from),
+        boot_disk: req["boot_disk"].as_str().map(String::from),
         data_disk: req["data_disk"].as_str().map(String::from),
     })
 }
@@ -290,6 +294,8 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
     let mut disk = None;
     if let Some(raw) = &spec.raw_disk {
         cmd.arg(format!("disk={raw}"));
+    } else if let Some(own) = &spec.boot_disk {
+        cmd.arg(format!("disk={own}")).arg("root=1");
     } else if let Some(source) = root_source {
         let clone = paths::sandbox_disk(&id);
         clone_file(&source, &clone)?;
@@ -344,7 +350,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
 
 /// Top the pool for `spec` back up, off the request path.
 fn replenish(state: &Shared, spec: &Spec) {
-    if spec.raw_disk.is_some() {
+    if spec.raw_disk.is_some() || spec.boot_disk.is_some() {
         return;
     }
     let want = pool_size();

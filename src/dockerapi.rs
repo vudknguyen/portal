@@ -7,25 +7,28 @@
 //!                                    VM running dockerd, started on demand
 //!
 //! A container's VM is destroyed when its process exits, so its memory goes
-//! back to macOS at once. The image engine is stopped after it has been idle
+//! back to macOS at once. What must outlive the VM is on disk, under
+//! `$PORTAL_HOME/containers/<id>/`: `config.json` (what the container is and
+//! what state it is in), `log` (its output) and `rootfs.img` (its own root
+//! disk). A stopped container therefore starts again with its files, and
+//! containers, networks and logs survive a restart of the daemon; one that
+//! was running when the daemon went away comes back as exited. The image engine is stopped after it has been idle
 //! for a while (`PORTAL_ENGINE_IDLE` seconds, default 30); its images live on
 //! a persistent disk, `$PORTAL_HOME/engine/data.img`.
 //!
 //! An image becomes bootable by exporting its filesystem into an ext4 disk
 //! image, once per image, cached under `$PORTAL_HOME/oci/<image id>/`. Each
-//! container boots from a copy-on-write clone of that disk.
+//! container gets a copy-on-write clone of that disk on its first start.
 //!
-//! Not done yet: terminals (`-t` has no pty), running as a non-root `User`,
-//! single-file bind mounts, network separation between Compose projects
-//! (every container can reach every other), restart policies, health checks.
-//! State is in memory: containers do not survive the daemon.
+//! Not done yet: single-file bind mounts, more than one network per
+//! container, restart policies, health checks.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,16 +49,69 @@ struct Log {
     /// (stream kind, bytes) in arrival order, and whether the process ended.
     chunks: Mutex<(Vec<(u8, Vec<u8>)>, bool, usize)>,
     changed: Condvar,
+    /// The same output on disk, as frames of kind, length (u32 LE), bytes.
+    file: Mutex<Option<(PathBuf, File)>>,
 }
 
+/// How much of a container's output is kept, in memory and on disk.
+const LOG_KEPT: usize = 16 << 20;
+
 impl Log {
+    /// The log stored at `path`, with what an earlier run left there.
+    fn open(path: PathBuf) -> Arc<Log> {
+        let log = Log::default();
+        let old = std::fs::read(&path).unwrap_or_default();
+        let mut rest = &old[..];
+        while let Some((head, tail)) = rest.split_first_chunk::<5>() {
+            let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len > tail.len() {
+                break; // a frame cut short by a crash
+            }
+            log.push(head[0], &tail[..len]);
+            rest = &tail[len..];
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        *log.file.lock().unwrap() = file.map(|f| (path, f));
+        Arc::new(log)
+    }
+
+    /// Rewrite the file from what memory still holds, once it has grown
+    /// well past that.
+    fn compact(&self) {
+        let g = self.chunks.lock().unwrap();
+        let mut file = self.file.lock().unwrap();
+        let Some((path, f)) = file.as_mut() else { return };
+        if f.metadata().map_or(0, |m| m.len()) < 4 * LOG_KEPT as u64 {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(g.2 + 5 * g.0.len());
+        for (kind, data) in g.0.iter().filter(|(_, d)| !d.is_empty()) {
+            bytes.push(*kind);
+            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(data);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &*path)).is_ok() {
+            if let Ok(new) = std::fs::OpenOptions::new().append(true).open(&*path) {
+                *f = new;
+            }
+        }
+    }
+
     fn push(&self, kind: u8, data: &[u8]) {
         let mut g = self.chunks.lock().unwrap();
+        if let Some((_, file)) = self.file.lock().unwrap().as_mut() {
+            let mut frame = Vec::with_capacity(data.len() + 5);
+            frame.push(kind);
+            frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            frame.extend_from_slice(data);
+            let _ = file.write_all(&frame);
+        }
         g.2 += data.len();
         g.0.push((kind, data.to_vec()));
         // Bound memory: forget the oldest output, keeping positions stable.
         let mut i = 0;
-        while g.2 > 16 << 20 && i < g.0.len() {
+        while g.2 > LOG_KEPT && i < g.0.len() {
             g.2 -= g.0[i].1.len();
             g.0[i].1 = Vec::new();
             i += 1;
@@ -140,6 +196,85 @@ struct Container {
     ports: Vec<(String, u16)>,
 }
 
+fn container_dir(id: &str) -> PathBuf {
+    paths::home().join("containers").join(id)
+}
+
+fn write_json(path: &Path, value: &Value) {
+    let tmp = path.with_extension("tmp");
+    if let Err(e) = std::fs::write(&tmp, value.to_string()).and_then(|()| std::fs::rename(&tmp, path)) {
+        eprintln!("[docker] cannot save {}: {e}", path.display());
+    }
+}
+
+impl Container {
+    /// Record what must survive the daemon.
+    fn save(&self) {
+        let millis = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let state = json!({
+            "Id": self.id, "Name": self.name, "Body": self.body, "Image": self.image, "ImageId": self.image_id,
+            "ImageConfig": self.image_config, "Created": millis(self.created), "Started": self.started.map(millis),
+            "Finished": self.finished.map(millis), "ExitCode": self.exit_code,
+            "Status": match self.status { Status::Created => "created", Status::Running => "running", Status::Exited => "exited" },
+        });
+        write_json(&container_dir(&self.id).join("config.json"), &state);
+    }
+
+    /// A container as an earlier daemon left it. One it left running is no
+    /// longer: its VM went with that daemon.
+    fn load(dir: &Path) -> Option<Container> {
+        let state: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+        let id = state["Id"].as_str().filter(|id| dir.file_name().is_some_and(|n| n.to_string_lossy() == *id))?.to_string();
+        let time = |v: &Value| v.as_u64().map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+        let mut c = Container {
+            name: state["Name"].as_str()?.to_string(),
+            body: state["Body"].clone(),
+            image: state["Image"].as_str()?.to_string(),
+            image_id: state["ImageId"].as_str()?.to_string(),
+            image_config: state["ImageConfig"].clone(),
+            created: time(&state["Created"])?,
+            started: time(&state["Started"]),
+            finished: time(&state["Finished"]),
+            status: if state["Status"] == "created" { Status::Created } else { Status::Exited },
+            exit_code: state["ExitCode"].as_i64().unwrap_or(0),
+            sandbox: None,
+            session: None,
+            log: Log::open(dir.join("log")),
+            address: String::new(),
+            segment: String::new(),
+            ports: Vec::new(),
+            id,
+        };
+        if c.status == Status::Exited {
+            c.log.finish();
+        }
+        if state["Status"] == "running" {
+            c.exit_code = 255;
+            c.finished = Some(SystemTime::now());
+            c.save();
+        }
+        Some(c)
+    }
+}
+
+impl Inner {
+    fn save_networks(&self) {
+        write_json(&paths::home().join("networks.json"), &json!({ "Networks": self.networks }));
+    }
+
+    fn load(&mut self) {
+        for entry in std::fs::read_dir(paths::home().join("containers")).into_iter().flatten().flatten() {
+            if let Some(c) = Container::load(&entry.path()) {
+                self.containers.insert(c.id.clone(), c);
+            }
+        }
+        let saved: Value = std::fs::read(paths::home().join("networks.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        for (id, network) in saved["Networks"].as_object().into_iter().flatten() {
+            self.networks.insert(id.clone(), network.clone());
+        }
+    }
+}
+
 struct ExecState {
     container: String,
     body: Value,
@@ -161,8 +296,6 @@ struct Inner {
     /// Exit codes of containers that were removed, for a `wait` that asks
     /// after the fact (`docker run --rm` does).
     gone: HashMap<String, i64>,
-    /// How many address ranges have been handed to networks.
-    subnets: u8,
     /// Bumped on teardown; a listener from an older generation stops.
     generation: u64,
 }
@@ -665,11 +798,15 @@ impl Api {
             exit_code: 0,
             sandbox: None,
             session: None,
-            log: Arc::default(),
+            log: {
+                std::fs::create_dir_all(container_dir(&id)).map_err(|e| (500, format!("cannot store the container: {e}")))?;
+                Log::open(container_dir(&id).join("log"))
+            },
             address: String::new(),
             segment: String::new(),
             ports: Vec::new(),
         };
+        container.save();
         emit(&mut inner.events, "create", &container);
         inner.containers.insert(id.clone(), container);
         Ok((201, json!({ "Id": id, "Warnings": [] })))
@@ -766,12 +903,21 @@ impl Api {
         let network = host_config["NetworkMode"].as_str() != Some("none");
         let cpus = host_config["NanoCpus"].as_u64().filter(|&n| n > 0).map_or(2, |n| n.div_ceil(1_000_000_000));
         let mem_mb = host_config["Memory"].as_u64().filter(|&m| m > 0).map_or(2048, |m| (m >> 20).max(128));
+        // Its own root disk: a clone of the image's on the first start, the
+        // same disk with whatever it wrote on every later one.
+        let disk = container_dir(&id).join("rootfs.img");
+        if !disk.exists() {
+            self.rootfs(&image_id)
+                .and_then(|image_disk| daemon::clone_file(&image_disk, &disk))
+                .inspect_err(|_| release(self))
+                .map_err(|e| (500, e))?;
+        }
         let created = daemon::handle(
             &self.daemon,
             &json!({
                 "op": "create", "image": "minimal", "pool": false, "elastic_memory": true,
                 "net": if network { "nat" } else { "none" }, "cpus": cpus, "mem_mb": mem_mb,
-                "root_disk": oci_dir(&image_id).join("rootfs.img"), "l2": segment,
+                "boot_disk": disk, "l2": segment,
                 "mounts": self.mounts(&body).inspect_err(|_| release(self))?,
             }),
         )
@@ -844,6 +990,7 @@ impl Api {
             c.ports = ports;
             // The same log as before: a client may already be attached to it.
             c.log.chunks.lock().unwrap().1 = false;
+            c.save();
             let log = c.log.clone();
             let inner = &mut *inner;
             emit(&mut inner.events, "start", &inner.containers[&id]);
@@ -851,8 +998,10 @@ impl Api {
         };
         self.changed.notify_all();
         self.refresh_hosts();
+        log.compact();
 
         let api = self.clone();
+        let keeps_disk = body["HostConfig"]["AutoRemove"].as_bool() != Some(true);
         std::thread::spawn(move || {
             let mut reader = reader;
             let mut payload = Vec::new();
@@ -868,6 +1017,11 @@ impl Api {
                     Err(_) => break 137, // the VM went away: stopped or killed
                 }
             };
+            // The VM is about to be destroyed, and the disk outlives it: have
+            // the guest write out what it still holds in memory.
+            if keeps_disk && code != 137 {
+                let _ = client::control(&sandbox, "freeze");
+            }
             api.finished(&id, code);
         });
         Ok((204, Value::Null))
@@ -886,6 +1040,9 @@ impl Api {
             c.address.clear();
             c.segment.clear();
             let found = (c.sandbox.take(), c.log.clone(), c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true));
+            if !found.2 {
+                c.save();
+            }
             let inner = &mut *inner;
             emit(&mut inner.events, "die", &inner.containers[id]);
             found
@@ -902,6 +1059,7 @@ impl Api {
                 }
                 inner.gone.insert(c.id.clone(), c.exit_code);
                 emit(&mut inner.events, "destroy", &c);
+                forget(&c.id);
             }
         }
         self.changed.notify_all();
@@ -941,23 +1099,27 @@ impl Api {
 
     /// Send a signal to the main process; KILL takes the whole VM down.
     fn signal(&self, key: &str, signal: i32) -> Reply {
-        let (sandbox, session) = {
+        let (id, sandbox, session) = {
             let inner = self.inner.lock().unwrap();
             let id = inner.resolve(key).ok_or(not_found(key))?;
             let c = &inner.containers[&id];
             if c.status != Status::Running {
                 return Err((409, format!("Container {id} is not running")));
             }
-            (c.sandbox.clone(), c.session.as_ref().and_then(|s| s.try_clone().ok()))
+            (id.clone(), c.sandbox.clone(), c.session.as_ref().and_then(|s| s.try_clone().ok()))
         };
-        match (signal, sandbox, session) {
-            (libc::SIGKILL, Some(sandbox), _) => {
-                let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
-            }
-            (_, _, Some(mut session)) => {
-                let _ = proto::write_frame(&mut session, proto::SIGNAL, &[signal as u8]);
-            }
-            _ => {}
+        if let Some(mut session) = session {
+            let _ = proto::write_frame(&mut session, proto::SIGNAL, &[signal as u8]);
+        }
+        // A kill must work even when the guest no longer answers: after a
+        // moment, the VM itself goes.
+        if let (libc::SIGKILL, Some(sandbox)) = (signal, sandbox) {
+            let api = API.get().unwrap().clone();
+            std::thread::spawn(move || {
+                if !api.wait_exit(&id, Some(Duration::from_secs(3))) {
+                    let _ = daemon::handle(&api.daemon, &json!({ "op": "destroy", "id": sandbox }));
+                }
+            });
         }
         Ok((204, Value::Null))
     }
@@ -1011,6 +1173,7 @@ impl Api {
         let mut inner = self.inner.lock().unwrap();
         if let Some(c) = inner.containers.remove(&id) {
             emit(&mut inner.events, "destroy", &c);
+            forget(&c.id);
         }
         drop(inner);
         self.changed.notify_all();
@@ -1069,6 +1232,13 @@ impl Api {
             .collect();
         rows.sort_by_key(|c| std::cmp::Reverse(c.created));
         Ok((200, Value::Array(rows.into_iter().map(summary).collect())))
+    }
+}
+
+/// Delete a removed container's files: its settings, log and root disk.
+fn forget(id: &str) {
+    if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let _ = std::fs::remove_dir_all(container_dir(id));
     }
 }
 
@@ -1269,13 +1439,23 @@ impl Api {
         done
     }
 
+    /// Wait, for up to a minute, until a container that was not running is
+    /// started (its start time moves on from `since`) or is removed.
+    fn await_start(&self, id: &str, since: Option<SystemTime>) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut inner = self.inner.lock().unwrap();
+        while inner.containers.get(id).is_some_and(|c| c.started == since) && Instant::now() < deadline {
+            inner = self.changed.wait_timeout(inner, Duration::from_secs(1)).unwrap().0;
+        }
+    }
+
     /// Stream a container's output, and feed it the client's input.
     fn attach(&self, id: &str, req: &Request, reader: BufReader<UnixStream>) -> Done {
         let flag = |name: &str| req.query.get(name).is_some_and(|v| v == "1" || v == "true");
-        let (log, tty) = {
+        let (log, tty, since) = {
             let inner = self.inner.lock().unwrap();
             let c = &inner.containers[id];
-            (c.log.clone(), c.body["Tty"].as_bool() == Some(true))
+            (c.log.clone(), c.body["Tty"].as_bool() == Some(true), (c.status != Status::Running).then_some(c.started))
         };
         let from = if flag("logs") { 0 } else { log.len() };
         if !respond_stream(reader.get_ref(), req.header("Upgrade").is_some(), "application/vnd.docker.raw-stream") {
@@ -1288,13 +1468,12 @@ impl Api {
             std::thread::spawn(move || {
                 let mut reader = reader;
                 // Input may arrive before the container starts.
-                let session = loop {
+                if let Some(since) = since {
+                    api.await_start(&id, since);
+                }
+                let session = {
                     let inner = api.inner.lock().unwrap();
-                    match inner.containers.get(&id) {
-                        Some(c) if c.status == Status::Running => break c.session.as_ref().and_then(|s| s.try_clone().ok()),
-                        Some(c) if c.status == Status::Created => drop(api.changed.wait_timeout(inner, Duration::from_secs(1)).unwrap()),
-                        _ => break None,
-                    }
+                    inner.containers.get(&id).filter(|c| c.status == Status::Running).and_then(|c| c.session.as_ref()?.try_clone().ok())
                 };
                 let Some(mut session) = session else { return };
                 let mut buf = vec![0u8; 32 * 1024];
@@ -1307,6 +1486,11 @@ impl Api {
             });
         }
         if flag("stream") {
+            // Attached to a container that is not running: `docker run` and
+            // `docker start -a` do this just before they start it.
+            if let Some(since) = since {
+                self.await_start(id, since);
+            }
             log.stream(from, true, tty, (flag("stdout"), flag("stderr")), &output);
         }
         let _ = output.shutdown(std::net::Shutdown::Both);
@@ -1437,7 +1621,14 @@ impl Api {
 
             ("POST", ["containers", "create"]) => self.create(&req.query, body),
             ("GET", ["containers", "json"]) => self.list(&req.query),
-            ("POST", ["containers", "prune"]) => Ok((200, json!({ "ContainersDeleted": [], "SpaceReclaimed": 0 }))),
+            ("POST", ["containers", "prune"]) => {
+                let stopped: Vec<String> = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.containers.values().filter(|c| c.status != Status::Running).map(|c| c.id.clone()).collect()
+                };
+                let deleted: Vec<&String> = stopped.iter().filter(|id| self.remove(id, &HashMap::new()).is_ok()).collect();
+                Ok((200, json!({ "ContainersDeleted": deleted, "SpaceReclaimed": 0 })))
+            }
             ("GET", ["containers", key, "json"]) => resolve(key).map(|id| (200, inspect(&self.inner.lock().unwrap().containers[&id]))),
             ("POST", ["containers", key, "start"]) => self.start(key),
             ("POST", ["containers", key, "stop"]) => self.stop(key, &req.query),
@@ -1454,10 +1645,14 @@ impl Api {
             },
             ("POST", [kind @ ("containers" | "exec"), key, "resize"]) => {
                 let size = |name: &str| req.query.get(name).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
-                let inner = self.inner.lock().unwrap();
-                let session = match *kind {
-                    "exec" => inner.execs.get(*key).and_then(|e| e.session.as_ref()),
-                    _ => inner.resolve(key).and_then(|id| inner.containers[&id].session.as_ref()),
+                // Written after the lock is released: a guest that is slow to
+                // read must not hold everyone else up.
+                let session = {
+                    let inner = self.inner.lock().unwrap();
+                    match *kind {
+                        "exec" => inner.execs.get(*key).and_then(|e| e.session.as_ref()).and_then(|s| s.try_clone().ok()),
+                        _ => inner.resolve(key).and_then(|id| inner.containers[&id].session.as_ref().and_then(|s| s.try_clone().ok())),
+                    }
                 };
                 if let (Some(mut session), true) = (session, size("h") > 0 && size("w") > 0) {
                     let _ = proto::write_frame(&mut session, proto::RESIZE, &proto::resize_payload(size("h"), size("w")));
@@ -1513,19 +1708,28 @@ impl Api {
                     network["Attachable"] = json!(body["Attachable"].as_bool().unwrap_or(false));
                     network["Internal"] = json!(body["Internal"].as_bool().unwrap_or(false));
                     let mut inner = self.inner.lock().unwrap();
-                    // Every network is its own segment with its own range.
-                    inner.subnets = inner.subnets.wrapping_add(1).max(1);
-                    network["IPAM"]["Config"] = json!([{ "Subnet": format!("10.89.{}.0/24", inner.subnets) }]);
-                    inner.networks.insert(id.clone(), network);
-                    drop(inner);
-                    Ok((201, json!({ "Id": id, "Warning": "" })))
+                    // Every network is its own segment with its own range:
+                    // the first one no other network has.
+                    let range = |n: u8| format!("10.89.{n}.0/24");
+                    let free = (1..=255u8).find(|&n| inner.networks.values().all(|other| other["IPAM"]["Config"][0]["Subnet"] != range(n).as_str()));
+                    match free {
+                        Some(n) => {
+                            network["IPAM"]["Config"] = json!([{ "Subnet": range(n) }]);
+                            inner.networks.insert(id.clone(), network);
+                            inner.save_networks();
+                            Ok((201, json!({ "Id": id, "Warning": "" })))
+                        }
+                        None => Err((500, "no address range left for another network".into())),
+                    }
                 }
             }
             ("POST", ["networks", "prune"]) => Ok((200, json!({ "NetworksDeleted": [] }))),
             ("GET", ["networks", key]) => self.network(key).map(|n| (200, n)).ok_or((404, format!("network {key} not found"))),
             ("DELETE", ["networks", key]) => match self.network(key) {
                 Some(n) => {
-                    self.inner.lock().unwrap().networks.remove(n["Id"].as_str().unwrap_or(""));
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.networks.remove(n["Id"].as_str().unwrap_or(""));
+                    inner.save_networks();
                     Ok((204, Value::Null))
                 }
                 None => Err((404, format!("network {key} not found"))),
@@ -1610,11 +1814,13 @@ fn connection(api: Arc<Api>, stream: UnixStream) {
         if trace {
             eprintln!("[api] {} {} {:?}", req.method, req.path, req.query);
         }
+        let began = Instant::now();
         let routed = api.route(&req, body, reader);
         if trace {
+            let ms = began.elapsed().as_millis();
             match &routed.0 {
-                Done::Reply(status, _) => eprintln!("[api]   -> {status} for {} {}", req.method, req.path),
-                Done::Closed => eprintln!("[api]   -> closed after {} {}", req.method, req.path),
+                Done::Reply(status, _) => eprintln!("[api]   -> {status} for {} {} ({ms} ms)", req.method, req.path),
+                Done::Closed => eprintln!("[api]   -> closed after {} {} ({ms} ms)", req.method, req.path),
             }
         }
         match routed {
@@ -1642,6 +1848,7 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
                 engine: Mutex::new(Engine { id: None, users: 0, last_used: Instant::now() }),
                 converting: Mutex::new(()),
             });
+            api.inner.lock().unwrap().load();
             // Stop the image engine once nothing has used it for a while.
             let idle = api.clone();
             std::thread::spawn(move || loop {
@@ -1677,7 +1884,8 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
     Ok(json!({ "socket": path }))
 }
 
-/// Stop every container and the image engine, and stop listening.
+/// Stop every container and the image engine, and stop listening. The
+/// containers stay, stopped, for the next `up`.
 pub fn stop() -> Value {
     let Some(api) = API.get() else { return json!({}) };
     let running: Vec<String> = {
@@ -1685,11 +1893,17 @@ pub fn stop() -> Value {
         inner.generation += 1;
         inner.containers.values().filter(|c| c.status == Status::Running).map(|c| c.id.clone()).collect()
     };
-    for id in &running {
-        api.signal(id, libc::SIGKILL).ok();
-        api.wait_exit(id, Some(Duration::from_secs(5)));
+    // All at once, each with a moment to finish what it is writing.
+    let stops: Vec<_> = running
+        .iter()
+        .map(|id| {
+            let (api, id) = (api.clone(), id.clone());
+            std::thread::spawn(move || api.stop(&id, &HashMap::from([("t".to_string(), "3".to_string())])))
+        })
+        .collect();
+    for stop in stops {
+        let _ = stop.join();
     }
-    api.inner.lock().unwrap().containers.clear();
     api.engine_stop();
     let path = socket_path();
     // Wake the listener so it sees the new generation and exits.

@@ -215,7 +215,7 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
                 req = json!({});
             }
             req["op"] = json!("create");
-            for key in ["raw_disk", "root_disk", "data_disk", "l2"] {
+            for key in ["raw_disk", "root_disk", "boot_disk", "data_disk", "l2"] {
                 req.as_object_mut().map(|o| o.remove(key)); // host paths are not for agents
             }
             check_mounts(&mut req["mounts"])?;

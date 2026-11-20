@@ -78,10 +78,16 @@ fn is_internal(ip: IpAddr) -> bool {
             let s = v6.segments();
             let v4 = |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8));
             // Forms that carry an IPv4 address inside are judged by that
-            // address: mapped, compatible, NAT64 (well-known and local) and 6to4.
+            // address, and only where the layout is unambiguous: mapped,
+            // compatible, well-known NAT64 (/96) and 6to4. The other
+            // translation and tunnelling ranges (local NAT64, Teredo and the
+            // rest of 2001::/23) are refused outright.
+            if (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] != [0; 4]) || (s[0] == 0x2001 && s[1] < 0x200) {
+                return true;
+            }
             let embedded = if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) && (s[6], s[7]) != (0, 0) && (s[6], s[7]) != (0, 1) {
                 Some(v4(s[6], s[7]))
-            } else if s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 0 || s[2] == 1) {
+            } else if s[0] == 0x64 && s[1] == 0xff9b {
                 Some(v4(s[6], s[7]))
             } else if s[0] == 0x2002 {
                 Some(v4(s[1], s[2]))
@@ -258,7 +264,7 @@ mod tests {
     #[test]
     fn internal_addresses() {
         for ip in ["127.0.0.1", "10.1.2.3", "192.168.64.1", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1", "100.64.0.1",
-            "0.1.2.3", "::10.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::a00:1", "2002:c0a8:101::1", "fec0::1", "::", "fe80::1", "ff02::1", "240.0.0.1"] {
+            "0.1.2.3", "::10.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::a00:1", "64:ff9b:1::101:101", "64:ff9b:0:1::101:101", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2002:c0a8:101::1", "fec0::1", "::", "fe80::1", "ff02::1", "240.0.0.1"] {
             assert!(is_internal(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["1.1.1.1", "151.101.0.223", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1"] {
