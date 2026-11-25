@@ -114,6 +114,16 @@ check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" |
 check "docker down leaves no VM running" 0 "$($P ls | grep -c running)"
 $P docker env >/dev/null 2>&1; check "docker env fails when down" 125 $?
 
+# The Mac's DHCP server for VMs is sometimes unreachable (security software
+# has been seen dropping every request to it). A container then takes an
+# address set aside for it, and still has a network.
+PORTAL_DHCP=off $P docker up >/dev/null
+check "without DHCP a container still reaches the internet, by name" 1 "$(docker run --rm $img sh -c 'wget -q -O - http://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz | wc -c' 2>/dev/null | awk '{ print ($1 > 100000) }')"
+docker run -d --name portal-smoke-static $img sleep 30 >/dev/null 2>&1
+check "two such containers get different addresses" 2 "$( (docker exec portal-smoke-static ip -4 -o addr show eth0; docker run --rm $img ip -4 -o addr show eth0) 2>/dev/null | awk '{ print $4 }' | sort -u | wc -l | tr -d ' ')"
+docker rm -f portal-smoke-static >/dev/null 2>&1
+$P docker down
+
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"
 exit "$fails"

@@ -140,7 +140,9 @@ pub fn linux(
         let boot =
             VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(spec.kernel));
         boot.setInitialRamdiskURL(Some(&file_url(spec.initramfs)));
-        boot.setCommandLine(&NSString::from_str(&format!("console=hvc0 quiet {}", spec.cmdline)));
+        // The dummy network driver, when built in, would otherwise give
+        // every VM a `dummy0` device it never asked for.
+        boot.setCommandLine(&NSString::from_str(&format!("console=hvc0 quiet dummy.numdummies=0 {}", spec.cmdline)));
 
         let attachment =
             VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(

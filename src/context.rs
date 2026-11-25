@@ -34,13 +34,30 @@ fn previous_file() -> PathBuf {
     paths::home().join("docker-context.previous")
 }
 
-/// Replace a file in one step, so a reader never sees half of it.
+/// Replace a file in one step, so a reader never sees half of it. Docker's
+/// settings can hold registry credentials, so the new copy has its final
+/// permissions from the moment it exists.
 fn replace(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let describe = |e: std::io::Error| format!("{}: {e}", path.display());
-    let temporary = path.with_extension("portal-tmp");
-    std::fs::write(&temporary, content).map_err(describe)?;
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode)).map_err(describe)?;
-    std::fs::rename(&temporary, path).map_err(describe)
+    let temporary = path.with_extension(format!("portal-tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map_err(describe)
 }
 
 /// Create the context, or point it at `socket` if it exists already.

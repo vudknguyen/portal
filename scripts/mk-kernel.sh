@@ -31,7 +31,10 @@ $P exec --timeout 900 "$id" -- sh -c "mkdir -p /build && cd /build && wget -q ht
 tar -xzOf "$apk" "boot/config-$version-0-virt" 2>/dev/null | $P exec -i "$id" -- sh -c 'cat > /build/linux/.config'
 
 # The modules a sandbox uses; `localyesconfig` compiles these in and turns
-# every other module off.
+# every other module off. After the basics come the ones container
+# networking needs (bridges, virtual links, packet filtering and address
+# translation, overlay networks), so that a container can itself run
+# containers: Kubernetes in a container (k3s, kind), or Docker in Docker.
 $P exec -i "$id" -- sh -c 'cat > /build/lsmod' <<'LSMOD'
 Module                  Size  Used by
 vmw_vsock_virtio_transport 0 0
@@ -54,6 +57,98 @@ virtio_balloon 0 0
 loop 0 0
 tun 0 0
 overlay 0 0
+bridge 0 0
+stp 0 0
+llc 0 0
+br_netfilter 0 0
+veth 0 0
+vxlan 0 0
+udp_tunnel 0 0
+ip6_udp_tunnel 0 0
+dummy 0 0
+nf_conntrack 0 0
+nf_defrag_ipv4 0 0
+nf_defrag_ipv6 0 0
+nf_nat 0 0
+nf_conntrack_netlink 0 0
+nfnetlink 0 0
+nf_log_syslog 0 0
+nf_tables 0 0
+nft_compat 0 0
+nft_chain_nat 0 0
+nft_ct 0 0
+nft_masq 0 0
+nft_nat 0 0
+nft_redir 0 0
+nft_reject 0 0
+nft_reject_inet 0 0
+nft_reject_ipv4 0 0
+nft_reject_ipv6 0 0
+nft_counter 0 0
+nft_limit 0 0
+nft_log 0 0
+nft_fib 0 0
+nft_fib_inet 0 0
+nft_fib_ipv4 0 0
+nft_fib_ipv6 0 0
+nft_numgen 0 0
+nft_hash 0 0
+nf_reject_ipv4 0 0
+nf_reject_ipv6 0 0
+ip_tables 0 0
+iptable_filter 0 0
+iptable_nat 0 0
+iptable_mangle 0 0
+iptable_raw 0 0
+ipt_REJECT 0 0
+ip6_tables 0 0
+ip6table_filter 0 0
+ip6table_nat 0 0
+ip6table_mangle 0 0
+ip6table_raw 0 0
+ip6t_REJECT 0 0
+x_tables 0 0
+xt_conntrack 0 0
+xt_comment 0 0
+xt_mark 0 0
+xt_connmark 0 0
+xt_MASQUERADE 0 0
+xt_addrtype 0 0
+xt_multiport 0 0
+xt_statistic 0 0
+xt_REDIRECT 0 0
+xt_tcpudp 0 0
+xt_nat 0 0
+xt_physdev 0 0
+xt_recent 0 0
+xt_limit 0 0
+xt_hashlimit 0 0
+xt_set 0 0
+xt_LOG 0 0
+xt_NFLOG 0 0
+xt_owner 0 0
+xt_state 0 0
+xt_CT 0 0
+xt_TCPMSS 0 0
+xt_nfacct 0 0
+xt_bpf 0 0
+ip_set 0 0
+ip_set_hash_ip 0 0
+ip_set_hash_net 0 0
+ip_set_hash_ipport 0 0
+ip_set_hash_ipportip 0 0
+ip_set_hash_ipportnet 0 0
+ip_set_bitmap_port 0 0
+ip_vs 0 0
+ip_vs_rr 0 0
+ip_vs_wrr 0 0
+ip_vs_sh 0 0
+nf_conntrack_ftp 0 0
+sch_htb 0 0
+sch_fq_codel 0 0
+cls_bpf 0 0
+cls_cgroup 0 0
+act_mirred 0 0
 LSMOD
 
 $P exec --timeout 600 "$id" -- sh -c '
@@ -67,7 +162,16 @@ for off in DEBUG_INFO DEBUG_INFO_BTF DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT KVM VIRT
 done
 scripts/config -e DEBUG_INFO_NONE
 make olddefconfig >> /build/config.log 2>&1
-for need in VIRTIO_BLK EXT4_FS VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS PACKET FUSE_FS VIRTIO_FS HW_RANDOM_VIRTIO VIRTIO_BALLOON UNIX98_PTYS; do
+for on in BPF_SYSCALL CGROUP_BPF CGROUP_PIDS CGROUP_DEVICE CGROUP_FREEZER CPUSETS MEMCG CFS_BANDWIDTH BLK_CGROUP \
+          NET_CLS_CGROUP CGROUP_NET_PRIO SECCOMP SECCOMP_FILTER USER_NS NETFILTER_ADVANCED BRIDGE_VLAN_FILTERING \
+          NETFILTER_XT_MATCH_IPVS IP_VS_NFCT IP_VS_PROTO_TCP IP_VS_PROTO_UDP; do
+  scripts/config -e $on
+done
+make olddefconfig >> /build/config.log 2>&1
+for need in VIRTIO_BLK EXT4_FS VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS PACKET FUSE_FS VIRTIO_FS HW_RANDOM_VIRTIO VIRTIO_BALLOON UNIX98_PTYS \
+            OVERLAY_FS BRIDGE BRIDGE_NETFILTER VETH VXLAN NF_CONNTRACK NF_NAT NF_TABLES NFT_COMPAT IP_NF_IPTABLES IP_NF_NAT IP_NF_FILTER \
+            IP6_NF_IPTABLES NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_MULTIPORT \
+            NETFILTER_XT_MATCH_STATISTIC NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_MARK IP_SET IP_VS CGROUP_BPF CGROUP_PIDS MEMCG CPUSETS; do
   grep -q "^CONFIG_$need=y" .config || { echo "CONFIG_$need is not built in"; exit 1; }
 done
 echo "modules left: $(grep -c "=m$" .config), built in: $(grep -c "=y$" .config)"

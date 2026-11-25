@@ -322,11 +322,60 @@ fn interface_address(name: &str, ip: &str, mask: &str) -> Result<(), String> {
     }
 }
 
+/// Add the default route through `gateway`.
+fn default_route(gateway: std::net::Ipv4Addr) -> Result<(), String> {
+    let address = |ip: std::net::Ipv4Addr| -> libc::sockaddr {
+        let mut plain: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        plain.sin_family = libc::AF_INET as _;
+        plain.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
+        unsafe { std::mem::transmute(plain) }
+    };
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut route: libc::rtentry = std::mem::zeroed();
+        route.rt_dst = address(std::net::Ipv4Addr::UNSPECIFIED);
+        route.rt_genmask = address(std::net::Ipv4Addr::UNSPECIFIED);
+        route.rt_gateway = address(gateway);
+        route.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
+        let ok = libc::ioctl(fd, libc::SIOCADDRT as _, &route) == 0;
+        let err = std::io::Error::last_os_error();
+        libc::close(fd);
+        if ok { Ok(()) } else { Err(format!("default route: {err}")) }
+    }
+}
+
+/// Take the address the host set aside for this VM (`portal.fallback=
+/// ADDRESS:GATEWAY`) when DHCP gave none. The Mac's DHCP server for VMs can
+/// be unreachable for minutes at a time (security software on the Mac has
+/// been seen dropping every request to it), while the network itself works.
+fn network_fallback() {
+    let Some(option) = boot_option("portal.fallback") else { return };
+    let Some((address, gateway)) = option.split_once(':') else { return };
+    let set = interface_address("eth0", address, "255.255.255.0")
+        .and_then(|()| gateway.parse().map_err(|_| format!("bad gateway: {gateway}")))
+        .and_then(default_route);
+    match set {
+        Ok(()) => {
+            let _ = std::fs::create_dir_all("/etc");
+            let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {gateway}\n"));
+            let _ = std::fs::write("/run/portal-address", address);
+            log(&format!("network: no DHCP answer; using {address}"));
+        }
+        Err(e) => log(&format!("network: no DHCP answer, and the fallback address failed: {e}")),
+    }
+}
+
 /// Start DHCP on eth0 using the initramfs busybox, without waiting for the
 /// lease: the DHCP exchange takes several hundred milliseconds, and the rest
 /// of boot can run meanwhile. The lease script prints the DNS servers.
 fn network_start() -> Option<std::process::Child> {
     load_group("net");
+    // With a fallback address at hand, a few seconds without an answer is
+    // enough; without one, DHCP is the only way to a network.
+    let tries = if boot_option("portal.fallback").is_some() { "3" } else { "20" };
     let busybox = |args: &[&str]| {
         let mut cmd = Command::new("/bin/busybox");
         cmd.args(args).stdin(Stdio::null());
@@ -335,7 +384,10 @@ fn network_start() -> Option<std::process::Child> {
     if !busybox(&["ip", "link", "set", "eth0", "up"]).status().map(|s| s.success()).unwrap_or(false) {
         log("network: cannot bring eth0 up");
     }
-    busybox(&["udhcpc", "-i", "eth0", "-f", "-q", "-n", "-t", "20", "-T", "1", "-s", "/etc/udhcpc.script"])
+    if boot_option("portal.dhcp").as_deref() == Some("off") {
+        return None;
+    }
+    busybox(&["udhcpc", "-i", "eth0", "-f", "-q", "-n", "-t", tries, "-T", "1", "-s", "/etc/udhcpc.script"])
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| log(&format!("network: udhcpc: {e}")))
@@ -343,7 +395,8 @@ fn network_start() -> Option<std::process::Child> {
 }
 
 /// Wait for the lease and record the DNS servers it came with.
-fn network_finish(dhcp: std::process::Child) {
+fn network_finish(dhcp: Option<std::process::Child>) {
+    let Some(dhcp) = dhcp else { return network_fallback() };
     match dhcp.wait_with_output() {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -355,7 +408,10 @@ fn network_finish(dhcp: std::process::Child) {
                 let _ = std::fs::write("/run/portal-address", address);
             }
         }
-        other => log(&format!("network: no DHCP lease: {:?}", other.map(|o| o.status))),
+        other => {
+            log(&format!("network: no DHCP lease: {:?}", other.map(|o| o.status)));
+            network_fallback();
+        }
     }
 }
 
@@ -895,8 +951,9 @@ fn main() {
     mount(c"cgroup2", c"/sys/fs/cgroup", c"cgroup2");
     load_group("core");
     loopback_up();
-    let dhcp = boot_option("portal.net").and_then(|_| network_start());
-    if dhcp.is_none() && boot_option("portal.l2").is_some() {
+    let wants_network = boot_option("portal.net").is_some();
+    let dhcp = if wants_network { network_start() } else { None };
+    if !wants_network && boot_option("portal.l2").is_some() {
         load_group("net");
     }
     if !boot_options("portal.mount").is_empty() {
@@ -940,7 +997,7 @@ fn main() {
 
     // The network is up before the sandbox reports ready, but a boot hook
     // that needs it immediately must wait for the default route itself.
-    if let Some(dhcp) = dhcp {
+    if wants_network {
         network_finish(dhcp);
     }
 

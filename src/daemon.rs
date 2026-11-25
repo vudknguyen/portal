@@ -110,6 +110,28 @@ impl Mac {
     }
 }
 
+impl Mac {
+    /// An address on the NAT network for this VM to fall back on, as
+    /// `ADDRESS:GATEWAY`, counted down from the top of the range: macOS
+    /// hands its own out from the bottom. Only the first VMs get one, so
+    /// the two cannot meet in ordinary use.
+    fn fallback(&self) -> Option<String> {
+        static GATEWAY: std::sync::OnceLock<std::net::Ipv4Addr> = std::sync::OnceLock::new();
+        // The network's address is 192.168.64.1 unless it has been changed
+        // in the system's settings for shared VM networks.
+        let gateway = GATEWAY.get_or_init(|| {
+            Command::new("/usr/bin/defaults")
+                .args(["read", "/Library/Preferences/SystemConfiguration/com.apple.vmnet.plist", "Shared_Net_Address"])
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
+                .unwrap_or(std::net::Ipv4Addr::new(192, 168, 64, 1))
+        });
+        let [a, b, c, _] = gateway.octets();
+        (self.0 < 100).then(|| format!("{a}.{b}.{c}.{}:{gateway}", 254 - self.0))
+    }
+}
+
 impl Drop for Mac {
     fn drop(&mut self) {
         MACS_IN_USE.lock().unwrap().remove(&self.0);
@@ -336,6 +358,9 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         .arg(format!("mem={}", spec.mem_mb))
         .arg(format!("net={}", spec.net))
         .args(mac.as_ref().map(|mac| format!("mac={}", mac.address())))
+        .args(mac.as_ref().and_then(Mac::fallback).map(|fallback| format!("fallback={fallback}")))
+        // PORTAL_DHCP=off skips DHCP and uses the fallback address at once.
+        .args(std::env::var("PORTAL_DHCP").ok().filter(|v| v == "off").map(|_| "dhcp=off"))
         .arg(format!("socket={}", paths::sandbox_socket(&id).display()))
         .arg(format!("console={}", paths::console_log(&id).display()));
 

@@ -5,6 +5,7 @@
 //!                 [volume=ro|rw:GUEST_PATH:P]... [tmpfs=GUEST_PATH]...
 //!                 [bind=ro|rw:GUEST_SOURCE:GUEST_PATH]...
 //!                 [net=none|nat|filtered [allow=HOST,HOST...]] [mac=ADDRESS]
+//!                 [fallback=ADDRESS:GATEWAY] [dhcp=off]
 //!                 [share=ro|rw:GUEST_PATH:HOST_PATH]...
 //!
 //! Once the guest agent is up it listens on <socket>; each client connection
@@ -216,6 +217,13 @@ pub fn run(args: &[String]) -> ! {
     }
     if nat {
         cmdline.push_str("portal.net=dhcp ");
+        // fallback=ADDRESS:GATEWAY: what the guest uses if DHCP stays silent.
+        if let Some(fallback) = arg("fallback") {
+            cmdline.push_str(&format!("portal.fallback={fallback} "));
+        }
+        if arg("dhcp") == Some("off") {
+            cmdline.push_str("portal.dhcp=off ");
+        }
     }
     let filtered = arg("net") == Some("filtered");
     if filtered {
