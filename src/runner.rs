@@ -1,17 +1,22 @@
 //! Per-VM runner process: owns one VM and nothing else.
 //!
 //!   portal runner kernel=P initramfs=P socket=P console=P
-//!                 [cpus=N] [mem=MB] [disk=P [root=1]]
-//!                 [net=none|nat|filtered [allow=HOST,HOST...]]
+//!                 [cpus=N] [mem=MB] [disk=P [root=1]] [data=P]...
+//!                 [volume=ro|rw:GUEST_PATH:P]... [tmpfs=GUEST_PATH]...
+//!                 [bind=ro|rw:GUEST_SOURCE:GUEST_PATH]...
+//!                 [net=none|nat|filtered [allow=HOST,HOST...]] [mac=ADDRESS]
 //!                 [share=ro|rw:GUEST_PATH:HOST_PATH]...
 //!
 //! Once the guest agent is up it listens on <socket>; each client connection
 //! becomes one vsock connection to the agent, with bytes piped both ways and
-//! never parsed. stdout speaks a line protocol to the daemon ("ready <ms>",
-//! then "ok"/"err ..." per command); stdin takes "pause", "resume" and
-//! "forward <host-address> <guest-address>" (a host Unix socket path or
-//! tcp:127.0.0.1:PORT whose connections tunnel to a socket inside the guest)
-//! with "unforward <host-address>" to stop one, and EOF on stdin (daemon gone or sandbox destroyed) ends the process and VM.
+//! never parsed.
+//!
+//! The daemon drives the runner over its standard streams. stdout carries
+//! "ready <ms>", then "ok" or "err ..." per command. stdin takes "pause",
+//! "resume", "forward <host-address> <guest-address>" (a host Unix socket
+//! path or tcp:127.0.0.1:PORT whose connections tunnel to a socket inside
+//! the guest) and "unforward <host-address>". EOF on stdin (daemon gone or
+//! sandbox destroyed) ends the process and the VM.
 
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
@@ -226,6 +231,29 @@ pub fn run(args: &[String]) -> ! {
         // Zero-on-allocate would make the guest touch every page it gives up.
         cmdline.push_str(&format!("portal.memory={mem_mb} init_on_alloc=0 "));
     }
+    // Persistent disks after the root disk: data=HOST_DISK is left for the
+    // image to mount; volume=ro|rw:GUEST_PATH:HOST_DISK is mounted by the agent.
+    let mut data: Vec<&str> = args.iter().filter_map(|a| a.strip_prefix("data=")).collect();
+    for volume in args.iter().filter_map(|a| a.strip_prefix("volume=")) {
+        let mut parts = volume.splitn(3, ':');
+        let (Some(mode), Some(guest_path), Some(host_disk)) = (parts.next(), parts.next(), parts.next()) else {
+            die(&format!("bad volume: {volume}"));
+        };
+        let first = if arg("disk").is_some() { b'b' } else { b'a' };
+        let Some(letter) = u8::try_from(data.len()).ok().and_then(|n| first.checked_add(n)).filter(|l| *l <= b'z') else {
+            die("too many volumes");
+        };
+        cmdline.push_str(&format!("portal.volume=vd{}:{mode}:{guest_path} ", letter as char));
+        data.push(host_disk);
+    }
+    // bind=ro|rw:GUEST_SOURCE:GUEST_PATH and tmpfs=GUEST_PATH are the agent's
+    // business alone.
+    for bind in args.iter().filter_map(|a| a.strip_prefix("bind=")) {
+        cmdline.push_str(&format!("portal.bind={bind} "));
+    }
+    for tmpfs in args.iter().filter_map(|a| a.strip_prefix("tmpfs=")) {
+        cmdline.push_str(&format!("portal.tmpfs={tmpfs} "));
+    }
     // share=ro|rw:GUEST_PATH:HOST_PATH, any number of times.
     let mut shares = Vec::new();
     for (n, share) in args.iter().filter_map(|a| a.strip_prefix("share=")).enumerate() {
@@ -246,8 +274,9 @@ pub fn run(args: &[String]) -> ! {
         console: console.into_raw_fd(),
         cmdline: &cmdline,
         disk: arg("disk"),
-        data: arg("data"),
+        data,
         nat,
+        mac: arg("mac"),
         l2,
         shares: &shares,
     };

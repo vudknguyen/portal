@@ -1,7 +1,9 @@
-//! Portal: agent-native sandbox VMs on Apple's Virtualization.framework.
+//! Portal: a container runtime for the Mac, built on Apple's
+//! Virtualization.framework. Containers and sandboxes each run in their own
+//! lightweight Linux VM.
 //!
 //! One binary, several roles: the CLI, `daemon` (portald), `runner` (one per
-//! VM, spawned by the daemon) and `mcp` (the agent interface).
+//! VM, spawned by the daemon) and `mcp` (the interface for AI agents).
 
 use std::io::Write;
 use std::time::Duration;
@@ -10,6 +12,7 @@ use portal_proto::{self as proto, ExecRequest};
 use serde_json::{json, Value};
 
 mod client;
+mod context;
 mod daemon;
 mod docker;
 mod dockerapi;
@@ -25,8 +28,7 @@ const USAGE: &str = "\
 usage:
   portal create [--image NAME] [--cpus N] [--mem MB] [--net none|nat|filtered]
                 [--allow HOST]...   (filtered: host, *.domain or host:port)
-                [--mount HOST_DIR:GUEST_DIR[:ro]]...
-                                                           start a sandbox, print its id
+                [--mount HOST_DIR:GUEST_DIR[:ro]]...       start a sandbox, print its id
   portal exec [-i] [-e K=V] [-w DIR] [--timeout SECS] ID [--] CMD [ARG...]
   portal run  [create and exec options] [--] CMD [ARG...]  create, exec, destroy
   portal fork ID                                           new sandbox from a copy of ID's disk
@@ -35,7 +37,9 @@ usage:
   portal rmi NAME...                                       delete images
   portal forward ID HOST GUEST                             HOST: port on localhost, or a socket path
                                                            GUEST: port, unix:/path or tcp:host:port
-  portal docker up | down | env                            container engine with a Docker-compatible socket
+  portal docker up [--activate] | down | env               Docker API for docker and docker compose;
+                                                           --activate makes it the current Docker context
+  portal docker activate | deactivate                      switch the current Docker context to Portal, or back
   portal cp SRC DST                                        copy one file; one side is ID:PATH
   portal ls                                                list sandboxes
   portal rm ID...                                          destroy sandboxes

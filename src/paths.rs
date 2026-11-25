@@ -6,6 +6,15 @@
 //!   run/<id>.disk         one sandbox's copy-on-write clone of rootfs.img
 //!   run/<id>.sock         one sandbox's session socket
 //!   run/<id>.console.log  that sandbox's guest console
+//!
+//! The Docker API (dockerapi.rs) adds:
+//!
+//!   docker.sock           the Docker API socket
+//!   containers/<id>/      one container's config.json, log and rootfs.img
+//!   networks.json         user-defined networks
+//!   volumes/<name>/       named volumes
+//!   oci/<image id>/       bootable disks converted from container images
+//!   engine/data.img       the image engine's persistent disk
 
 use std::path::PathBuf;
 
@@ -44,7 +53,8 @@ pub fn image_dir(name: &str) -> PathBuf {
     home().join("images").join(name)
 }
 
-/// Sandbox ids and image names become file names; keep them boring.
+/// Sandbox ids and image names are used as file names, so only a plain
+/// character set is accepted.
 pub fn is_safe_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64

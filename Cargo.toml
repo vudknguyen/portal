@@ -13,7 +13,7 @@ objc2-foundation = "0.3.2"
 objc2-virtualization = "0.3.2"
 png = "0.18.1"
 portal-proto = { path = "proto" }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [workspace]
 members = ["guest", "proto"]

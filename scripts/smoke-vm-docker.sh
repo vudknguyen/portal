@@ -20,6 +20,7 @@ check "exit code passes through" 7 "$(docker run --rm $img sh -c 'exit 7' >/dev/
 check "stderr is separate from stdout" "out" "$(docker run --rm $img sh -c 'echo out; echo err >&2' 2>/dev/null)"
 check "stdin reaches the container" "piped" "$(echo piped | docker run --rm -i $img cat 2>/dev/null)"
 check "env and working directory" "bar /tmp" "$(docker run --rm -e FOO=bar -w /tmp $img sh -c 'echo $FOO $(pwd)' 2>/dev/null)"
+check "/dev/stdout and /dev/stderr reach the log" "err out" "$(docker run --rm $img sh -c 'echo out > /dev/stdout; echo err > /dev/stderr' 2>&1 | sort | tr '\n' ' ' | sed 's/ $//')"
 check "each container has its own kernel" 1 "$(docker run --rm $img sh -c 'ls /proc | grep -c "^1$"' 2>/dev/null)"
 check "containers reach the internet" 1 "$(docker run --rm $img sh -c 'wget -q -O - http://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz | wc -c' 2>/dev/null | awk '{ print ($1 > 100000) }')"
 check "--network none has no network" "lo" "$(docker run --rm --network none $img ls /sys/class/net 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
@@ -72,8 +73,41 @@ YAML
 sleep 4
 check "compose: service reaches another by name" "served-by-web" "$(cd "$work" && docker compose logs client 2>/dev/null | sed 's/.*| //' | tail -1)"
 check "compose: published port reachable on localhost" "served-by-web" "$(curl -s -m 5 http://127.0.0.1:18473/)"
+check "compose: a second up leaves running services alone" 0 "$(cd "$work" && docker compose up -d 2>&1 | grep -c Recreate)"
 (cd "$work" && docker compose down >/dev/null 2>&1)
 check "compose down removes its containers" 0 "$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')"
+
+# What real stacks lean on: files mounted singly, volumes a database can own,
+# health checks, restart policies, extra host names.
+files="$HOME/.portal-smoke-files"; mkdir -p "$files"; echo single > "$files/one.txt"; echo beside > "$files/other.txt"
+check "a single file can be mounted" "single" "$(docker run --rm -v "$files/one.txt:/etc/one.txt:ro" $img cat /etc/one.txt 2>/dev/null)"
+check "the files beside it are not exposed" 1 "$(docker run --rm -v "$files/one.txt:/etc/one.txt:ro" $img sh -c 'ls /run/portal-files/ro | wc -l' 2>/dev/null | tr -d ' ')"
+check "a file mounted read-only cannot be written" "single" "$(docker run --rm -v "$files/one.txt:/etc/one.txt:ro" $img sh -c 'echo x > /etc/one.txt; echo x > /run/portal-files/ro/0' >/dev/null 2>&1; cat "$files/one.txt")"
+docker run --rm -v "$files/one.txt:/one.txt" $img sh -c 'echo changed > /one.txt' >/dev/null 2>&1
+check "a file mounted read-write is written through" "changed" "$(cat "$files/one.txt")"
+rm -rf "$files"
+docker volume rm portal-smoke-own >/dev/null 2>&1
+check "a volume lets its owner be changed" "1000:1000 700" "$(docker run --rm -v portal-smoke-own:/v $img sh -c 'chown 1000:1000 /v && chmod 700 /v && stat -c "%u:%g %a" /v' 2>/dev/null)"
+check "a new volume starts with the image's files" "yes" "$(docker volume rm portal-smoke-own >/dev/null 2>&1; docker run --rm -v portal-smoke-own:/etc $img sh -c '[ -f /etc/passwd ] && echo yes' 2>/dev/null)"
+docker run -d --name portal-smoke-hold -v portal-smoke-own:/v $img sleep 60 >/dev/null 2>&1
+check "a volume in use is refused, with the reason" 1 "$(docker run --rm -v portal-smoke-own:/v $img true 2>&1 | grep -c 'in use by container portal-smoke-hold')"
+docker rm -f portal-smoke-hold >/dev/null 2>&1; docker volume rm portal-smoke-own >/dev/null 2>&1
+check "tmpfs" 1 "$(docker run --rm --tmpfs /scratch $img sh -c 'mount | grep -c "on /scratch type tmpfs"' 2>/dev/null)"
+check "--add-host and host.docker.internal" 2 "$(docker run --rm --add-host legacy:10.1.2.3 $img sh -c 'grep -cE "^10.1.2.3 legacy$|host.docker.internal" /etc/hosts' 2>/dev/null)"
+docker run -d --name portal-smoke-health --health-cmd 'test -f /ok' --health-interval 1s --health-retries 2 $img sh -c 'sleep 6; touch /ok; sleep 60' >/dev/null 2>&1
+sleep 1; check "health: starting" "starting" "$(docker inspect portal-smoke-health --format '{{.State.Health.Status}}' 2>/dev/null)"
+sleep 3; check "health: unhealthy after failures" "unhealthy" "$(docker inspect portal-smoke-health --format '{{.State.Health.Status}}' 2>/dev/null)"
+sleep 5; check "health: healthy once the check passes" "healthy" "$(docker inspect portal-smoke-health --format '{{.State.Health.Status}}' 2>/dev/null)"
+docker rename portal-smoke-health portal-smoke-renamed >/dev/null 2>&1
+check "rename" 1 "$(docker ps --filter name=portal-smoke-renamed -q | wc -l | tr -d ' ')"
+docker rm -f portal-smoke-renamed >/dev/null 2>&1
+docker run -d --name portal-smoke-again --restart on-failure:2 $img sh -c 'exit 1' >/dev/null 2>&1; sleep 5
+check "restart policy: on-failure stops at its limit" "2 exited" "$(docker inspect portal-smoke-again --format '{{.RestartCount}} {{.State.Status}}' 2>/dev/null)"
+docker rm -f portal-smoke-again >/dev/null 2>&1
+docker run -d --name portal-smoke-always --restart always $img sh -c 'sleep 1' >/dev/null 2>&1; sleep 4; docker stop -t 1 portal-smoke-always >/dev/null 2>&1; sleep 2
+check "restart policy: a stopped container stays stopped" "exited" "$(docker inspect portal-smoke-always --format '{{.State.Status}}' 2>/dev/null)"
+docker rm -f portal-smoke-always >/dev/null 2>&1
+check "a failed start of a --rm container ends, and removes it" "125 0" "$(docker run --rm --name portal-smoke-bad -v /etc/hosts:relative $img true >/dev/null 2>&1; echo "$? $(docker ps -aq --filter name=portal-smoke-bad | wc -l | tr -d ' ')")"
 
 $P docker down
 check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^docker.sock$')"

@@ -87,6 +87,137 @@ fn mount_shares() {
     }
 }
 
+/// Copy a directory's contents, keeping owners, modes and symbolic links.
+/// Anything else (devices, sockets) is left out.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    use std::os::unix::fs::{chown, lchown, symlink, MetadataExt};
+    for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        let (source, dest) = (entry.path(), to.join(entry.file_name()));
+        let Ok(meta) = std::fs::symlink_metadata(&source) else { continue };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            if let Ok(link) = std::fs::read_link(&source) {
+                let _ = symlink(link, &dest);
+                let _ = lchown(&dest, Some(meta.uid()), Some(meta.gid()));
+            }
+        } else if kind.is_dir() {
+            let _ = std::fs::create_dir(&dest);
+            copy_tree(&source, &dest);
+            let _ = chown(&dest, Some(meta.uid()), Some(meta.gid()));
+            let _ = std::fs::set_permissions(&dest, meta.permissions());
+        } else if kind.is_file() {
+            let _ = std::fs::copy(&source, &dest);
+            let _ = chown(&dest, Some(meta.uid()), Some(meta.gid()));
+            let _ = std::fs::set_permissions(&dest, meta.permissions());
+        }
+    }
+}
+
+/// Mount volume disks. Each option is `device:ro|rw:/path`. As Docker does,
+/// a volume that is still empty first receives what the image has at that
+/// path, with the directory's owner and mode, so that a program which
+/// expects its own files there finds them.
+fn mount_volumes() {
+    use std::os::unix::fs::{chown, MetadataExt};
+    for (n, option) in boot_options("portal.volume").iter().enumerate() {
+        let mut parts = option.splitn(3, ':');
+        let (Some(device), Some(mode), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            log(&format!("bad portal.volume option: {option}"));
+            continue;
+        };
+        let stage = format!("/run/portal-volume-{n}");
+        let _ = std::fs::create_dir_all(&stage);
+        let (device, stage_c) = (cstr(&format!("/dev/{device}")), cstr(&stage));
+        // The device shows up shortly after its driver loads.
+        let mounted = (0..4000).any(|_| {
+            let rc = unsafe { libc::mount(device.as_ptr(), stage_c.as_ptr(), c"ext4".as_ptr(), libc::MS_NOATIME, std::ptr::null()) };
+            if rc != 0 {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            rc == 0
+        });
+        if !mounted {
+            log(&format!("volume for {path}: {}", std::io::Error::last_os_error()));
+            continue;
+        }
+        let target = std::path::Path::new(path);
+        // A freshly formatted disk has this one folder, which programs that
+        // insist on an empty data folder (Postgres) trip over.
+        let _ = std::fs::remove_dir(format!("{stage}/lost+found"));
+        let empty = std::fs::read_dir(&stage).is_ok_and(|mut entries| entries.next().is_none());
+        if let (true, Ok(meta)) = (empty, std::fs::metadata(target)) {
+            if meta.is_dir() {
+                copy_tree(target, std::path::Path::new(&stage));
+                let _ = chown(&stage, Some(meta.uid()), Some(meta.gid()));
+                let _ = std::fs::set_permissions(&stage, meta.permissions());
+            }
+        }
+        let _ = std::fs::create_dir_all(target);
+        let path_c = cstr(path);
+        let mut rc = unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) };
+        if rc == 0 && mode == "ro" {
+            let flags = libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME;
+            rc = unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
+        }
+        if rc != 0 {
+            log(&format!("mount volume at {path}: {}", std::io::Error::last_os_error()));
+        }
+        let _ = std::fs::remove_dir(&stage);
+    }
+}
+
+/// Memory-backed folders. Each `portal.tmpfs` option is a path.
+fn mount_tmpfs() {
+    for path in boot_options("portal.tmpfs") {
+        let _ = std::fs::create_dir_all(&path);
+        let rc = unsafe { libc::mount(c"tmpfs".as_ptr(), cstr(&path).as_ptr(), c"tmpfs".as_ptr(), 0, c"mode=1777".as_ptr().cast()) };
+        if rc != 0 {
+            log(&format!("tmpfs at {path}: {}", std::io::Error::last_os_error()));
+        }
+    }
+}
+
+/// Make single files appear at other paths. Each option is
+/// `ro|rw:/source:/path`, the source being a file in a shared folder: a
+/// host folder can only be shared whole, so a single file is shared through
+/// a folder that holds nothing else and bound into place here.
+fn mount_binds() {
+    for option in boot_options("portal.bind") {
+        let mut parts = option.splitn(3, ':');
+        let (Some(mode), Some(source), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            log(&format!("bad portal.bind option: {option}"));
+            continue;
+        };
+        let target = std::path::Path::new(path);
+        if !target.exists() {
+            let _ = target.parent().map(std::fs::create_dir_all);
+            let _ = File::create(target);
+        }
+        let (source, path_c) = (cstr(source), cstr(path));
+        let mut rc = unsafe { libc::mount(source.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+        if rc == 0 && mode == "ro" {
+            let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
+            rc = unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
+        }
+        if rc != 0 {
+            log(&format!("bind {path}: {}", std::io::Error::last_os_error()));
+        }
+    }
+}
+
+/// The default route's gateway: on a NAT network, the Mac.
+fn gateway() -> Option<String> {
+    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    routes.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 || fields[1] != "00000000" {
+            return None;
+        }
+        let raw = u32::from_str_radix(fields[2], 16).ok()?;
+        Some(std::net::Ipv4Addr::from(raw.to_le_bytes()).to_string())
+    })
+}
+
 /// Value of `key=` on the kernel command line.
 fn boot_option(key: &str) -> Option<String> {
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
@@ -272,6 +403,7 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
     let mut words = command.split_whitespace();
     match words.next() {
         Some("address") => Ok(std::fs::read("/run/portal-address").unwrap_or_default()),
+        Some("gateway") => Ok(gateway().unwrap_or_default().into_bytes()),
         // ifaddr <interface> <ipv4> <netmask>: give an interface a static address.
         Some("ifaddr") => {
             let (Some(name), Some(ip), Some(mask)) = (words.next(), words.next(), words.next()) else {
@@ -755,6 +887,10 @@ fn main() {
     mount(c"tmpfs", c"/tmp", c"tmpfs");
     mount(c"tmpfs", c"/run", c"tmpfs");
     mount(c"devpts", c"/dev/pts", c"devpts");
+    // Programs log by opening these (nginx's log files are links to them).
+    for (target, link) in [(c"/proc/self/fd", c"/dev/fd"), (c"/proc/self/fd/0", c"/dev/stdin"), (c"/proc/self/fd/1", c"/dev/stdout"), (c"/proc/self/fd/2", c"/dev/stderr")] {
+        unsafe { libc::symlink(target.as_ptr(), link.as_ptr()) };
+    }
     mount(c"tmpfs", c"/dev/shm", c"tmpfs");
     mount(c"cgroup2", c"/sys/fs/cgroup", c"cgroup2");
     load_group("core");
@@ -775,7 +911,10 @@ fn main() {
     } else if boot_option("portal.disk").is_some() {
         load_group("disk");
     }
+    mount_volumes();
+    mount_tmpfs();
     mount_shares();
+    mount_binds();
     if boot_option("portal.proxy").is_some() {
         let proxy = format!("http://127.0.0.1:{}", proto::GUEST_PROXY_PORT);
         for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {

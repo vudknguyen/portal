@@ -7,11 +7,12 @@
 # `portal docker up --shared` (all containers in one engine VM).
 #
 # Each engine is shut down when its run ends (OrbStack's app is quit too),
-# so nothing is left running. One engine at a time, with no other VM running, so the memory and CPU
-# figures belong to the engine under test. Results are printed and saved to
-# bench/<engine>.txt. Only DOCKER_HOST inside this script is changed; Docker
-# contexts and engine settings are left alone. Colima and OrbStack run with
-# whatever size their own profile says, so set those to match CPUS/MEM_MB.
+# so nothing is left running. Run one engine at a time, with no other VM
+# running, so the memory and CPU figures belong to the engine under test.
+# Results are printed and saved to bench/<engine>.txt. Only DOCKER_HOST
+# inside this script is changed; Docker contexts and engine settings are left
+# alone. Colima and OrbStack run with whatever size their own profile says,
+# so set those to match CPUS/MEM_MB.
 zmodload zsh/datetime
 cd "$(dirname "$0")/.."
 engine=${1:?usage: bench-engines.sh portal|colima|orbstack|apple [CPUS] [MEM_MB]}

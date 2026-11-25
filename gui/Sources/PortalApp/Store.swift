@@ -1,0 +1,368 @@
+// What the windows show, kept current by Portal's event stream rather than
+// by polling: the app does nothing while nothing changes.
+
+import AppKit
+import Foundation
+import Observation
+
+struct PortBinding: Hashable {
+    let host: Int
+    let container: Int
+}
+
+struct ContainerItem: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let image: String
+    let state: String
+    let status: String
+    let ports: [PortBinding]
+    let project: String?
+    let command: String
+
+    var running: Bool { state == "running" }
+    var failed: Bool { state == "exited" && !status.hasPrefix("Exited (0)") }
+    var shortID: String { String(id.prefix(12)) }
+}
+
+struct ImageItem: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let size: Int64
+    let created: Date
+}
+
+struct VolumeItem: Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let created: String
+    let path: String
+}
+
+struct NetworkItem: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let driver: String
+    let subnet: String
+    var builtin: Bool { ["bridge", "host", "none"].contains(name) }
+}
+
+@Observable
+final class Store {
+    private(set) var connected = false
+    /// Starting or stopping Portal itself.
+    private(set) var switching = false
+    private(set) var containers: [ContainerItem] = []
+    /// nil until asked for: listing images wakes the image engine's VM.
+    private(set) var images: [ImageItem]?
+    private(set) var loadingImages = false
+    private(set) var volumes: [VolumeItem] = []
+    private(set) var networks: [NetworkItem] = []
+    /// Containers with an action in flight.
+    private(set) var busy: Set<String> = []
+    var problem: String?
+    /// Whether Portal is the current Docker context while it runs, so that
+    /// `docker` and Compose use it without `DOCKER_HOST`. Remembered across
+    /// launches; `portal docker down` always gives the context back.
+    private(set) var defaultDocker = UserDefaults.standard.bool(forKey: "defaultDocker")
+
+    let docker = Docker()
+    private let work = DispatchQueue(label: "portal.work", attributes: .concurrent)
+    private var refreshPending = false
+    private var ticker: Timer?
+
+    init() {
+        let monitor = Thread { [weak self] in self?.monitor() }
+        monitor.name = "portal.events"
+        monitor.start()
+        // "Up 3 minutes" goes stale without an event; a slow tick fixes it.
+        ticker = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self, self.connected, NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized }) else { return }
+            self.refresh()
+        }
+    }
+
+    // MARK: Keeping current
+
+    /// Follows the event stream for as long as Portal is up; looks for
+    /// Portal every two seconds while it is not.
+    private func monitor() {
+        while true {
+            if let events = try? docker.open("/events") {
+                DispatchQueue.main.async {
+                    self.connected = true
+                    self.refresh()
+                }
+                while events.next() != nil {
+                    DispatchQueue.main.async { self.refresh() }
+                }
+                DispatchQueue.main.async {
+                    self.connected = false
+                    self.containers = []
+                    self.images = nil
+                    self.volumes = []
+                    self.networks = []
+                }
+            }
+            Thread.sleep(forTimeInterval: 2)
+        }
+    }
+
+    /// Reload containers, a moment from now, so a burst of events costs one
+    /// reload.
+    func refresh() {
+        guard !refreshPending else { return }
+        refreshPending = true
+        work.asyncAfter(deadline: .now() + 0.12) {
+            let loaded = try? self.docker.list("/containers/json?all=1").map(Store.container)
+            DispatchQueue.main.async {
+                self.refreshPending = false
+                if let loaded {
+                    self.containers = loaded.sorted { ($0.project ?? "", $0.name) < ($1.project ?? "", $1.name) }
+                }
+            }
+        }
+    }
+
+    private static func container(_ c: [String: Any]) -> ContainerItem {
+        let labels = c["Labels"] as? [String: String] ?? [:]
+        let ports = (c["Ports"] as? [[String: Any]] ?? []).compactMap { p -> PortBinding? in
+            guard let host = p["PublicPort"] as? Int, let inside = p["PrivatePort"] as? Int, host > 0 else { return nil }
+            return PortBinding(host: host, container: inside)
+        }
+        let name = (c["Names"] as? [String])?.first.map { String($0.drop(while: { $0 == "/" })) } ?? ""
+        return ContainerItem(
+            id: c["Id"] as? String ?? "",
+            name: name,
+            image: c["Image"] as? String ?? "",
+            state: c["State"] as? String ?? "",
+            status: c["Status"] as? String ?? "",
+            ports: Array(Set(ports)).sorted { $0.host < $1.host },
+            project: labels["com.docker.compose.project"],
+            command: c["Command"] as? String ?? ""
+        )
+    }
+
+    func loadImages() {
+        guard connected, !loadingImages else { return }
+        loadingImages = true
+        run({
+            try self.docker.list("/images/json").flatMap { image -> [ImageItem] in
+                let id = image["Id"] as? String ?? ""
+                let tags = (image["RepoTags"] as? [String] ?? []).filter { $0 != "<none>:<none>" }
+                let size = (image["Size"] as? NSNumber)?.int64Value ?? 0
+                let created = Date(timeIntervalSince1970: (image["Created"] as? NSNumber)?.doubleValue ?? 0)
+                return (tags.isEmpty ? ["<untagged>"] : tags).map { ImageItem(id: id + $0, name: $0, size: size, created: created) }
+            }
+        }, then: { images in
+            self.loadingImages = false
+            if let images { self.images = images.sorted { $0.name < $1.name } }
+        })
+    }
+
+    func loadVolumes() {
+        run({
+            let volumes = try self.docker.object("/volumes")["Volumes"] as? [[String: Any]] ?? []
+            return volumes.map {
+                VolumeItem(name: $0["Name"] as? String ?? "", created: String(($0["CreatedAt"] as? String ?? "").prefix(10)), path: $0["Mountpoint"] as? String ?? "")
+            }
+        }, then: { if let volumes = $0 { self.volumes = volumes.sorted { $0.name < $1.name } } })
+    }
+
+    func loadNetworks() {
+        run({
+            try self.docker.list("/networks").map { n in
+                let ipam = (n["IPAM"] as? [String: Any])?["Config"] as? [[String: Any]]
+                return NetworkItem(id: n["Id"] as? String ?? "", name: n["Name"] as? String ?? "", driver: n["Driver"] as? String ?? "", subnet: ipam?.first?["Subnet"] as? String ?? "")
+            }
+        }, then: { if let networks = $0 { self.networks = networks.sorted { ($0.builtin ? 0 : 1, $0.name) < ($1.builtin ? 0 : 1, $1.name) } } })
+    }
+
+    /// Do `job` off the main thread; hand its result (nil if it failed, with
+    /// the reason in `problem`) back on the main thread.
+    private func run<T>(_ job: @escaping () throws -> T, then: @escaping (T?) -> Void) {
+        work.async {
+            let result = Result { try job() }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let value):
+                    then(value)
+                case .failure(let error):
+                    self.problem = error.localizedDescription
+                    then(nil)
+                }
+            }
+        }
+    }
+
+    // MARK: Actions
+
+    /// start, stop or restart.
+    func perform(_ verb: String, on container: ContainerItem) {
+        busy.insert(container.id)
+        let query = verb == "start" ? "" : "?t=5"
+        run({ try self.docker.call("POST", "/containers/\(container.id)/\(verb)\(query)") }, then: { _ in
+            self.busy.remove(container.id)
+            self.refresh()
+        })
+    }
+
+    func remove(_ container: ContainerItem) {
+        busy.insert(container.id)
+        run({ try self.docker.call("DELETE", "/containers/\(container.id)?force=1") }, then: { _ in
+            self.busy.remove(container.id)
+            self.refresh()
+        })
+    }
+
+    func remove(_ image: ImageItem) {
+        let name = image.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? image.name
+        run({ try self.docker.call("DELETE", "/images/\(name)") }, then: { _ in
+            self.loadingImages = false
+            self.loadImages()
+        })
+    }
+
+    func remove(_ volume: VolumeItem) {
+        run({ try self.docker.call("DELETE", "/volumes/\(volume.name)") }, then: { _ in self.loadVolumes() })
+    }
+
+    func remove(_ network: NetworkItem) {
+        run({ try self.docker.call("DELETE", "/networks/\(network.id)") }, then: { _ in self.loadNetworks() })
+    }
+
+    func inspect(_ container: ContainerItem, then: @escaping (String) -> Void) {
+        run({
+            let object = try JSONSerialization.jsonObject(with: self.docker.call("GET", "/containers/\(container.id)/json"))
+            let pretty = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            return String(decoding: pretty, as: UTF8.self)
+        }, then: { then($0 ?? "") })
+    }
+
+    // MARK: Portal itself
+
+    /// The `portal` command: beside the app when bundled, else on the PATH.
+    static var portalBinary: String? {
+        var places = [Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/portal").path]
+        if let named = ProcessInfo.processInfo.environment["PORTAL_BIN"] { places.insert(named, at: 0) }
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        places += (path.split(separator: ":").map(String.init) + ["/usr/local/bin", "/opt/homebrew/bin"]).map { $0 + "/portal" }
+        return places.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Run the `portal` command to completion; its error output is the
+    /// failure message.
+    private func portal(_ arguments: [String]) throws {
+        guard let binary = Store.portalBinary else {
+            throw DockerError(message: "Cannot find the portal command. Put it on your PATH or set PORTAL_BIN.")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = arguments
+        let errors = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errors
+        try process.run()
+        let said = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            throw DockerError(message: String(decoding: said, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    /// `portal docker up` or `portal docker down`.
+    func power(on: Bool) {
+        guard !switching else { return }
+        switching = true
+        let arguments = ["docker"] + (on ? (defaultDocker ? ["up", "--activate"] : ["up"]) : ["down"])
+        run({ try self.portal(arguments) }, then: { _ in self.switching = false })
+    }
+
+    /// Turn the default-Docker setting on or off. It applies at once if
+    /// Portal is running, otherwise at the next start.
+    func setDefaultDocker(_ on: Bool) {
+        defaultDocker = on
+        UserDefaults.standard.set(on, forKey: "defaultDocker")
+        guard connected else { return }
+        run({ try self.portal(["docker", on ? "activate" : "deactivate"]) }, then: { _ in })
+    }
+
+    /// A shell inside a container, in the user's Terminal.
+    func openTerminal(_ container: ContainerItem) {
+        let script = """
+        #!/bin/sh
+        export DOCKER_HOST='unix://\(docker.socketPath)'
+        clear
+        exec docker exec -it \(container.id) sh -c 'command -v bash >/dev/null && exec bash || exec sh'
+        """
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("portal-\(container.shortID).command")
+        do {
+            try script.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+            NSWorkspace.shared.open(file)
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+}
+
+/// A container's output, followed live and handed to the view in batches.
+final class LogStream {
+    private var connection: Connection?
+    private let lock = NSLock()
+    private var waiting = ""
+    private var flushScheduled = false
+    private var stopped = false
+    var onText: ((String) -> Void)?
+
+    private static let escapes = try! NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]")
+
+    func start(_ docker: Docker, container: String) {
+        Thread { [self] in
+            let terminal = ((try? docker.object("/containers/\(container)/json"))?["Config"] as? [String: Any])?["Tty"] as? Bool ?? false
+            guard let stream = try? docker.open("/containers/\(container)/logs?stdout=1&stderr=1&follow=1") else { return }
+            lock.lock()
+            connection = stream
+            let late = stopped
+            lock.unlock()
+            if late { return }
+            var decoder = LogDecoder(raw: terminal)
+            while let data = stream.next() {
+                let text = decoder.feed(data)
+                if !text.isEmpty { deliver(text) }
+            }
+        }.start()
+    }
+
+    private func deliver(_ text: String) {
+        lock.lock()
+        waiting += text
+        // Cap what is queued for the view; when output outruns drawing,
+        // only the most recent part is kept.
+        if waiting.utf8.count > 512 * 1024 {
+            waiting = String(waiting.suffix(256 * 1024))
+        }
+        let schedule = !flushScheduled
+        flushScheduled = true
+        lock.unlock()
+        guard schedule else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [self] in
+            lock.lock()
+            let text = waiting
+            waiting = ""
+            flushScheduled = false
+            lock.unlock()
+            let range = NSRange(text.startIndex..., in: text)
+            onText?(LogStream.escapes.stringByReplacingMatches(in: text, range: range, withTemplate: ""))
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        connection?.cancel()
+        connection = nil
+        lock.unlock()
+        onText = nil
+    }
+}

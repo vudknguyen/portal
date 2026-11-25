@@ -6,6 +6,10 @@
 //! dockerapi.rs. Nothing of yours is shared into a container unless a
 //! container asks for it with a bind mount.
 //!
+//! Docker tools find it through the `portal` Docker context (context.rs),
+//! which `up` registers and `up --activate` or `activate` makes current, or
+//! through `DOCKER_HOST` (`eval "$(portal docker env)"`).
+//!
 //! With `--shared`, all containers share one engine VM instead (dockerd, or
 //! Podman with `--engine podman`), exposed as `$PORTAL_HOME/shared.sock`. The
 //! rest of this comment describes that mode:
@@ -27,7 +31,7 @@ use std::time::Duration;
 use portal_proto::ExecRequest;
 use serde_json::json;
 
-use crate::{client, paths};
+use crate::{client, context, paths};
 
 /// Image and API socket inside the guest for each engine.
 fn engine(opts: &[String]) -> Result<(&'static str, &'static str), String> {
@@ -62,7 +66,7 @@ fn sh(id: &str, script: &str) -> Result<i32, String> {
 fn up(opts: &[String]) -> Result<(), String> {
     if !opts.iter().any(|a| a == "--shared") {
         client::request(&json!({ "op": "docker_serve" }))?;
-        env(false);
+        announce(false, opts);
         return Ok(());
     }
     if running().is_none() {
@@ -104,8 +108,31 @@ fn up(opts: &[String]) -> Result<(), String> {
         client::request(&json!({ "op": "watch_ports", "id": id, "engine_socket": guest_socket }))?;
         std::fs::write(id_file(), &id).map_err(|e| e.to_string())?;
     }
-    env(true);
+    announce(true, opts);
     Ok(())
+}
+
+/// Tell Docker tools where Portal is: the `portal` context always, the
+/// current context with `--activate`, and the `DOCKER_HOST` line for `eval`.
+/// The engine is up either way, so a context that cannot be written is a
+/// warning, not a failure.
+fn announce(shared: bool, opts: &[String]) {
+    let result = match opts.iter().any(|a| a == "--activate") {
+        true => context::activate(&socket(shared)),
+        false => context::register(&socket(shared)),
+    };
+    if let Err(e) = result {
+        eprintln!("portal: Docker context not updated: {e}");
+    }
+    env(shared);
+}
+
+/// Which socket is answering, if either is.
+fn serving() -> Option<bool> {
+    if std::os::unix::net::UnixStream::connect(socket(false)).is_ok() {
+        return Some(false);
+    }
+    running().map(|_| true)
 }
 
 fn env(shared: bool) {
@@ -124,17 +151,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
             env(shared);
             Ok(())
         }
+        Some("activate") => match serving() {
+            Some(shared) => context::activate(&socket(shared)),
+            None => Err("not running (portal docker up)".into()),
+        },
+        Some("deactivate") => context::deactivate(),
         Some("down") => {
-            // Only talk to a daemon that is already there.
+            context::deactivate()?;
+            // Only talk to a daemon that is already there: asking one that
+            // is not would start it.
             if std::os::unix::net::UnixStream::connect(paths::daemon_socket()).is_ok() {
                 client::request(&json!({ "op": "docker_stop" }))?;
-            }
-            if let Some(id) = running() {
-                client::request(&json!({ "op": "destroy", "id": id }))?;
+                if let Some(id) = running() {
+                    client::request(&json!({ "op": "destroy", "id": id }))?;
+                }
+                // With no sandboxes left the daemon has nothing to do, and
+                // its warm VMs only hold memory, so it stops too. It starts
+                // again on demand. It exits without replying.
+                let list = client::request(&json!({ "op": "list" }))?;
+                if list["sandboxes"].as_array().is_some_and(|s| s.is_empty()) {
+                    let _ = client::request(&json!({ "op": "shutdown" }));
+                }
             }
             let _ = std::fs::remove_file(id_file());
             Ok(())
         }
-        _ => Err("usage: portal docker up | down | env\n       portal docker up --shared [--engine docker|podman] [--cpus N] [--mem MB] [--mount DIR]... [--no-mount]".into()),
+        _ => Err("usage: portal docker up [--activate] | down | env\n       portal docker activate | deactivate    make Portal the current Docker context, or undo it\n       portal docker up --shared [--engine docker|podman] [--cpus N] [--mem MB] [--mount DIR]... [--no-mount]".into()),
     }
 }

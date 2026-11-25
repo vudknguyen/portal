@@ -12,7 +12,7 @@
 //! determined program reach other sites on that CDN ("domain fronting").
 //! Allowlist hosts you trust, not just hosts you need.
 //!
-//! Policy is by host name, which is what an allowlist author actually means
+//! Policy is by host name, which is what an allowlist author means
 //! ("pypi.org"), not by IP. The cost is that only proxy-aware programs get
 //! out, which covers package managers, git over HTTPS, curl and wget.
 

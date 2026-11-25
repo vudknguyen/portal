@@ -11,7 +11,7 @@ use objc2_virtualization::{
     VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration, VZSharedDirectory,
     VZSingleDirectoryShare, VZVirtioFileSystemDeviceConfiguration, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment,
     VZDiskImageSynchronizationMode, VZEntropyDeviceConfiguration,
-    VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZNATNetworkDeviceAttachment,
+    VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZMACAddress, VZNATNetworkDeviceAttachment,
     VZNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZSerialPortAttachment,
     VZSerialPortConfiguration, VZSocketDeviceConfiguration, VZStorageDeviceAttachment,
     VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
@@ -95,11 +95,13 @@ pub struct LinuxSpec<'a> {
     pub cmdline: &'a str,
     /// Writable raw disk image, seen by the guest as /dev/vda.
     pub disk: Option<&'a str>,
-    /// A second, persistent disk (the guest sees it as vdb). Unlike the root
-    /// disk, guest flushes are passed through to the SSD.
-    pub data: Option<&'a str>,
+    /// Further, persistent disks (the guest sees them as vdb, vdc, ...).
+    /// Unlike the root disk, guest flushes are passed through to the SSD.
+    pub data: Vec<&'a str>,
     /// Attach a NAT network device. Without it the guest has no network.
     pub nat: bool,
+    /// The NAT device's MAC address; a random one when not given.
+    pub mac: Option<&'a str>,
     /// One end of a datagram socket carrying raw Ethernet frames: a network
     /// device on a private segment that Portal switches itself.
     pub l2: Option<RawFd>,
@@ -173,11 +175,9 @@ pub fn linux(
         // Sandbox root disks are disposable: use the host page cache and do
         // not pass guest flushes through to the SSD. Data disks are kept.
         let mut disks = Vec::new();
-        for (disk, sync) in [
-            (spec.disk, VZDiskImageSynchronizationMode::None),
-            (spec.data, VZDiskImageSynchronizationMode::Fsync),
-        ] {
-            let Some(disk) = disk else { continue };
+        let root = spec.disk.map(|disk| (disk, VZDiskImageSynchronizationMode::None));
+        let data = spec.data.iter().map(|disk| (*disk, VZDiskImageSynchronizationMode::Fsync));
+        for (disk, sync) in root.into_iter().chain(data) {
             let attachment =
                 VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
                     VZDiskImageStorageDeviceAttachment::alloc(),
@@ -227,6 +227,9 @@ pub fn linux(
             let nat = VZNATNetworkDeviceAttachment::new();
             let nat: &VZNetworkDeviceAttachment = &nat;
             net.setAttachment(Some(nat));
+            if let Some(mac) = spec.mac.and_then(|mac| VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(mac))) {
+                net.setMACAddress(&mac);
+            }
             nets.push(Retained::into_super(net));
         }
         if let Some(fd) = spec.l2 {

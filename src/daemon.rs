@@ -2,7 +2,8 @@
 //!
 //! Control protocol: JSON lines over `portald.sock`. Requests carry `op`
 //! (`create`, `fork`, `snapshot`, `forward`, `list`, `images`, `remove_image`,
-//! `destroy`, `ping`, `shutdown`); replies carry `ok` and either the result fields or `error`.
+//! `destroy`, `ping`, `shutdown`); replies carry `ok` and either the result
+//! fields or `error`.
 //! Exec traffic never passes through here: clients talk to the sandbox's own
 //! socket.
 //!
@@ -52,6 +53,13 @@ struct Spec {
     boot_disk: Option<String>,
     /// A persistent second disk (vdb in the guest), created by the caller.
     data_disk: Option<String>,
+    /// Volume disks the guest mounts: (host disk, guest path, read-only).
+    volumes: Vec<(String, String, bool)>,
+    /// Single files bound into place inside the guest: (guest source, guest
+    /// path, read-only). The source is a file in one of `mounts`.
+    binds: Vec<(String, String, bool)>,
+    /// Guest paths that get a memory-backed folder.
+    tmpfs: Vec<String>,
     /// Hand memory the guest is not using back to macOS, and give it back to
     /// the guest (up to `mem_mb`) when it needs more.
     elastic: bool,
@@ -70,6 +78,42 @@ struct Sandbox {
     forwards: Vec<String>,
     boot_ms: u64,
     created: u64,
+    /// Its network identity, given back when the sandbox is gone.
+    _mac: Option<Mac>,
+}
+
+/// One of a small set of MAC addresses that VMs on the NAT network take
+/// turns with.
+///
+/// macOS gives each new MAC address on that network its own IP address
+/// from a pool of about 250 and keeps it reserved for about an hour after
+/// the VM is gone. With a random MAC per VM, a busy hour of containers uses
+/// the pool up, after which a new VM waits a long time for an address or
+/// gets none. Reusing the lowest free
+/// MAC keeps the number of reservations at the largest number of VMs that
+/// ever ran at once.
+struct Mac(u16);
+
+static MACS_IN_USE: Mutex<std::collections::BTreeSet<u16>> = Mutex::new(std::collections::BTreeSet::new());
+
+impl Mac {
+    fn take() -> Option<Mac> {
+        let mut in_use = MACS_IN_USE.lock().unwrap();
+        let free = (0..=u16::MAX).find(|n| !in_use.contains(n))?;
+        in_use.insert(free);
+        Some(Mac(free))
+    }
+
+    /// Locally administered, so it cannot collide with a real device's.
+    fn address(&self) -> String {
+        format!("02:50:4f:52:{:02x}:{:02x}", self.0 >> 8, self.0 & 0xff)
+    }
+}
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        MACS_IN_USE.lock().unwrap().remove(&self.0);
+    }
 }
 
 impl Sandbox {
@@ -224,7 +268,27 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
         }
         mounts.push((host.to_string_lossy().into_owned(), guest.to_string(), m["ro"].as_bool().unwrap_or(false)));
     }
+    // These end up as words on the guest's kernel command line.
+    let plain = |path: &str| path.starts_with('/') && !path.contains(|c: char| c.is_whitespace() || c == ':');
+    let triple = |key: &str, from: &str| -> Result<Vec<(String, String, bool)>, String> {
+        let mut found = Vec::new();
+        for entry in req[key].as_array().into_iter().flatten() {
+            let (source, guest) = (entry[from].as_str().unwrap_or(""), entry["guest"].as_str().unwrap_or(""));
+            if !plain(source) || !plain(guest) {
+                return Err(format!("{key}: '{source}' and '{guest}' must be absolute paths without spaces or colons"));
+            }
+            found.push((source.to_string(), guest.to_string(), entry["ro"].as_bool().unwrap_or(false)));
+        }
+        Ok(found)
+    };
+    let tmpfs: Vec<String> = req["tmpfs"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+    if let Some(bad) = tmpfs.iter().find(|path| !plain(path)) {
+        return Err(format!("tmpfs: '{bad}' must be an absolute path without spaces or colons"));
+    }
     Ok(Spec {
+        volumes: triple("volumes", "disk")?,
+        binds: triple("binds", "source")?,
+        tmpfs,
         mounts,
         allow,
         image: image.to_string(),
@@ -262,6 +326,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         return Err(format!("no kernel/initramfs in {} (run scripts/mk-guest-assets.sh)", stock.display()));
     }
     let id = new_id();
+    let mac = if spec.net == "nat" { Mac::take() } else { None };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("runner")
@@ -270,6 +335,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         .arg(format!("cpus={}", spec.cpus))
         .arg(format!("mem={}", spec.mem_mb))
         .arg(format!("net={}", spec.net))
+        .args(mac.as_ref().map(|mac| format!("mac={}", mac.address())))
         .arg(format!("socket={}", paths::sandbox_socket(&id).display()))
         .arg(format!("console={}", paths::console_log(&id).display()));
 
@@ -282,8 +348,18 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
     if let Some(data) = &spec.data_disk {
         cmd.arg(format!("data={data}"));
     }
+    let mode = |read_only: &bool| if *read_only { "ro" } else { "rw" };
+    for (disk, guest, read_only) in &spec.volumes {
+        cmd.arg(format!("volume={}:{guest}:{disk}", mode(read_only)));
+    }
+    for path in &spec.tmpfs {
+        cmd.arg(format!("tmpfs={path}"));
+    }
     for (host, guest, read_only) in &spec.mounts {
-        cmd.arg(format!("share={}:{guest}:{host}", if *read_only { "ro" } else { "rw" }));
+        cmd.arg(format!("share={}:{guest}:{host}", mode(read_only)));
+    }
+    for (source, guest, read_only) in &spec.binds {
+        cmd.arg(format!("bind={}:{source}:{guest}", mode(read_only)));
     }
 
     let image_root = dir.join("rootfs.img");
@@ -345,7 +421,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         let why = line.trim().strip_prefix("err ").unwrap_or("runner exited before the guest was ready");
         return Err(format!("{why} ({})", paths::console_log(&id).display()));
     };
-    Ok(Sandbox { id, spec: spec.clone(), child, stdin, stdout, disk, forwards: Vec::new(), boot_ms, created: now() })
+    Ok(Sandbox { id, spec: spec.clone(), child, stdin, stdout, disk, forwards: Vec::new(), boot_ms, created: now(), _mac: mac })
 }
 
 /// Top the pool for `spec` back up, off the request path.
@@ -657,8 +733,11 @@ fn images() -> Value {
 /// unaffected; warm VMs of that image are discarded.
 fn remove_image(state: &Shared, req: &Value) -> Result<Value, String> {
     let name = req["name"].as_str().ok_or("missing name")?;
-    if !paths::is_safe_name(name) || name == "minimal" {
-        return Err(format!("cannot remove image '{name}'"));
+    if !paths::is_safe_name(name) {
+        return Err(format!("invalid image name: {name}"));
+    }
+    if name == "minimal" {
+        return Err("the built-in image 'minimal' cannot be removed".into());
     }
     let dir = paths::image_dir(name);
     if !dir.is_dir() {
@@ -776,7 +855,6 @@ pub fn run() -> ! {
     // Warm the default spec right away if its image is installed.
     if let Ok(spec) = parse_spec(&json!({})) {
         if paths::image_dir(&spec.image).join("kernel").exists() {
-            // (the default image is the stock one)
             replenish(&state, &spec);
         }
     }
