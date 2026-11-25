@@ -229,8 +229,8 @@ pub fn run(args: &[String]) -> ! {
     if filtered {
         cmdline.push_str("portal.proxy=1 ");
     }
-    let l2: Option<RawFd> = arg("l2").and_then(|fd| fd.parse().ok());
-    if l2.is_some() {
+    let l2: Vec<RawFd> = args.iter().filter_map(|a| a.strip_prefix("l2=")?.parse().ok()).collect();
+    if !l2.is_empty() {
         cmdline.push_str("portal.l2=1 ");
     }
     let mem_mb: u64 = arg("mem").and_then(|s| s.parse().ok()).unwrap_or(512);

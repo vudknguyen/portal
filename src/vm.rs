@@ -104,7 +104,7 @@ pub struct LinuxSpec<'a> {
     pub mac: Option<&'a str>,
     /// One end of a datagram socket carrying raw Ethernet frames: a network
     /// device on a private segment that Portal switches itself.
-    pub l2: Option<RawFd>,
+    pub l2: Vec<RawFd>,
     /// Host folders to share: (tag, host path, read-only).
     pub shares: &'a [(String, String, bool)],
 }
@@ -234,7 +234,7 @@ pub fn linux(
             }
             nets.push(Retained::into_super(net));
         }
-        if let Some(fd) = spec.l2 {
+        for fd in spec.l2.iter().copied() {
             let net = VZVirtioNetworkDeviceConfiguration::new();
             let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), fd, true);
             let segment = VZFileHandleNetworkDeviceAttachment::initWithFileHandle(

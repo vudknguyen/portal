@@ -77,6 +77,22 @@ check "compose: a second up leaves running services alone" 0 "$(cd "$work" && do
 (cd "$work" && docker compose down >/dev/null 2>&1)
 check "compose down removes its containers" 0 "$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')"
 
+# A container on two networks reaches both; the networks stay apart.
+docker network create portal-smoke-front >/dev/null 2>&1; docker network create portal-smoke-back >/dev/null 2>&1
+docker run -d --name portal-smoke-inner --network portal-smoke-back $img sleep 120 >/dev/null 2>&1
+docker run -d --name portal-smoke-outer --network portal-smoke-front $img sleep 120 >/dev/null 2>&1
+docker create --name portal-smoke-both --network portal-smoke-front $img sleep 120 >/dev/null 2>&1
+docker network connect --alias inside-name portal-smoke-back portal-smoke-both >/dev/null 2>&1
+docker start portal-smoke-both >/dev/null 2>&1
+check "a container on two networks reaches both" "1 1" "$(docker exec portal-smoke-both sh -c 'ping -c1 -W2 portal-smoke-inner | grep -c "bytes from"; ping -c1 -W2 portal-smoke-outer | grep -c "bytes from"' 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+check "it has an address on each" 2 "$(docker inspect portal-smoke-both --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' 2>/dev/null | wc -w | tr -d ' ')"
+check "an alias is known on its own network" 1 "$(docker exec portal-smoke-inner ping -c1 -W2 inside-name 2>/dev/null | grep -c 'bytes from')"
+check "and not on the other" 0 "$(docker exec portal-smoke-outer ping -c1 -W2 inside-name 2>/dev/null | grep -c 'bytes from')"
+check "the two networks still cannot reach each other" 0 "$(docker exec portal-smoke-outer ping -c1 -W2 portal-smoke-inner 2>/dev/null | grep -c 'bytes from')"
+check "joining a network while running is refused, with the reason" 1 "$(docker network connect portal-smoke-back portal-smoke-outer 2>&1 | grep -c 'only while it is stopped')"
+docker rm -f portal-smoke-inner portal-smoke-outer portal-smoke-both >/dev/null 2>&1
+docker network rm portal-smoke-front portal-smoke-back >/dev/null 2>&1
+
 # What real stacks lean on: files mounted singly, volumes a database can own,
 # health checks, restart policies, extra host names.
 files="$HOME/.portal-smoke-files"; mkdir -p "$files"; echo single > "$files/one.txt"; echo beside > "$files/other.txt"

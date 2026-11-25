@@ -22,8 +22,8 @@
 //! image, once per image, cached under `$PORTAL_HOME/oci/<image id>/`. Each
 //! container gets a copy-on-write clone of that disk on its first start.
 //!
-//! Not done yet: single-file bind mounts, more than one network per
-//! container, restart policies, health checks.
+//! Not done yet: a read-only root filesystem, copying files in and out,
+//! `top`, `pause` and `stats`, and joining a network while running.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -191,9 +191,9 @@ struct Container {
     /// The main process's session: signals and stdin are written here.
     session: Option<UnixStream>,
     log: Arc<Log>,
-    /// Address on its network's private segment, and that segment's id.
-    address: String,
-    segment: String,
+    /// The private segments it is on while it runs, one per Docker network,
+    /// in the order of its network devices.
+    links: Vec<Link>,
     /// (container port/proto, host port) published on localhost.
     ports: Vec<(String, u16)>,
     /// The Mac's address as this container sees it, when it has a network.
@@ -255,8 +255,7 @@ impl Container {
             sandbox: None,
             session: None,
             log: Log::open(dir.join("log")),
-            address: String::new(),
-            segment: String::new(),
+            links: Vec::new(),
             ports: Vec::new(),
             gateway: String::new(),
             volumes: Vec::new(),
@@ -319,6 +318,28 @@ struct Mounts {
     /// Single files, bound into place from a shared folder.
     binds: Vec<Value>,
     tmpfs: Vec<Value>,
+}
+
+/// A running container's place on one Docker network.
+#[derive(Clone)]
+struct Link {
+    /// The network as the container names it, and the switch segment it is.
+    network: String,
+    segment: String,
+    address: String,
+    /// Further names it answers to on this network only.
+    aliases: Vec<String>,
+}
+
+impl Container {
+    /// Its address on a network, or on its first one; empty when it has none.
+    fn address_on(&self, network: Option<&str>) -> &str {
+        let link = match network {
+            Some(name) => self.links.iter().find(|link| link.network == name),
+            None => self.links.first(),
+        };
+        link.map_or("", |link| link.address.as_str())
+    }
 }
 
 struct ExecState {
@@ -746,7 +767,7 @@ fn inspect(c: &Container) -> Value {
         .into_iter()
         .map(|(name, endpoint)| {
             let settings = json!({
-                "IPAddress": c.address, "IPPrefixLen": 24, "Gateway": "", "NetworkID": name, "EndpointID": if c.status == Status::Running { &c.id[..] } else { "" },
+                "IPAddress": c.address_on(Some(&name)), "IPPrefixLen": 24, "Gateway": "", "NetworkID": name, "EndpointID": if c.status == Status::Running { &c.id[..] } else { "" },
                 "MacAddress": "", "Aliases": endpoint["Aliases"], "DNSNames": endpoint["Aliases"], "Links": null, "IPAMConfig": null,
             });
             (name, settings)
@@ -786,7 +807,7 @@ fn inspect(c: &Container) -> Value {
             "ExposedPorts": c.image_config["ExposedPorts"], "Volumes": null, "OnBuild": null,
         },
         "NetworkSettings": {
-            "Bridge": "", "SandboxID": c.sandbox, "IPAddress": c.address, "IPPrefixLen": 24, "Gateway": "", "MacAddress": "",
+            "Bridge": "", "SandboxID": c.sandbox, "IPAddress": c.address_on(None), "IPPrefixLen": 24, "Gateway": "", "MacAddress": "",
             "Ports": port_map(c), "Networks": networks,
         },
     });
@@ -842,7 +863,7 @@ fn summary(c: &Container) -> Value {
         .collect();
     let networks: serde_json::Map<String, Value> = networks_of(c)
         .into_iter()
-        .map(|(name, _)| (name.clone(), json!({ "IPAddress": c.address, "NetworkID": name })))
+        .map(|(name, _)| (name.clone(), json!({ "IPAddress": c.address_on(Some(&name)), "NetworkID": name })))
         .collect();
     json!({
         "Id": c.id, "Names": [format!("/{}", c.name)], "Image": c.image, "ImageID": c.image_id,
@@ -918,8 +939,7 @@ impl Api {
                 std::fs::create_dir_all(container_dir(&id)).map_err(|e| (500, format!("cannot store the container: {e}")))?;
                 Log::open(container_dir(&id).join("log"))
             },
-            address: String::new(),
-            segment: String::new(),
+            links: Vec::new(),
             ports: Vec::new(),
             gateway: String::new(),
             volumes: Vec::new(),
@@ -1075,33 +1095,51 @@ impl Api {
             let (argv, env, cwd) = process_of(c);
             (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c))
         };
-        // Its place on a private segment: the first network it names.
-        let (segment, address) = {
-            let wanted = {
+        // Its place on each Docker network it names: an address on that
+        // network's private segment.
+        let links = {
+            let wanted: Vec<(String, Vec<String>)> = {
                 let inner = self.inner.lock().unwrap();
-                networks_of(&inner.containers[&id]).keys().next().cloned().unwrap_or_default()
+                networks_of(&inner.containers[&id])
+                    .into_iter()
+                    .filter(|(name, _)| name != "none" && name != "host")
+                    .map(|(name, endpoint)| {
+                        let aliases = endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                        (name, aliases)
+                    })
+                    .collect()
             };
-            match self.network(&wanted).filter(|_| wanted != "none" && wanted != "host") {
-                Some(network) => {
-                    let segment = network["Id"].as_str().unwrap_or("bridge").to_string();
-                    let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
-                    let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
-                    let mut inner = self.inner.lock().unwrap();
-                    let taken: Vec<&str> = inner.containers.values().filter(|c| c.segment == segment).map(|c| c.address.as_str()).collect();
-                    let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
-                        return Err((500, format!("network {wanted} has no free addresses")));
-                    };
-                    // Reserve it now, so a concurrent start picks another.
-                    let c = inner.containers.get_mut(&id).unwrap();
-                    (c.segment, c.address) = (segment.clone(), address.clone());
-                    (Some(segment), address)
+            let mut links: Vec<Link> = Vec::new();
+            for (name, aliases) in wanted {
+                let Some(network) = self.network(&name) else { continue };
+                let segment = network["Id"].as_str().unwrap_or("bridge").to_string();
+                if links.iter().any(|link| link.segment == segment) {
+                    continue;
                 }
-                None => (None, String::new()),
+                let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
+                let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
+                let mut inner = self.inner.lock().unwrap();
+                let taken: Vec<&str> = inner
+                    .containers
+                    .values()
+                    .flat_map(|c| &c.links)
+                    .filter(|link| link.segment == segment)
+                    .map(|link| link.address.as_str())
+                    .collect();
+                let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
+                    inner.containers.get_mut(&id).unwrap().links.clear();
+                    return Err((500, format!("network {name} has no free addresses")));
+                };
+                // Reserve it now, so a concurrent start picks another.
+                let link = Link { network: name, segment, address, aliases };
+                inner.containers.get_mut(&id).unwrap().links.push(link.clone());
+                links.push(link);
             }
+            links
         };
         let release = |api: &Api| {
             if let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id) {
-                (c.segment, c.address) = (String::new(), String::new());
+                c.links.clear();
                 c.volumes.clear();
             }
         };
@@ -1145,7 +1183,7 @@ impl Api {
             &json!({
                 "op": "create", "image": "minimal", "pool": false, "elastic_memory": true,
                 "net": if network { "nat" } else { "none" }, "cpus": cpus, "mem_mb": mem_mb,
-                "boot_disk": disk, "l2": segment,
+                "boot_disk": disk, "l2": links.iter().map(|link| link.segment.as_str()).collect::<Vec<_>>(),
                 "mounts": mounts.shares, "volumes": mounts.volumes, "binds": mounts.binds, "tmpfs": mounts.tmpfs,
             }),
         )
@@ -1162,10 +1200,10 @@ impl Api {
             true => client::control_reply(&sandbox, "gateway").map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default(),
             false => String::new(),
         };
-        if segment.is_some() {
-            // The segment's device comes after the NAT one, when there is one.
-            let device = if network { "eth1" } else { "eth0" };
-            client::control(&sandbox, &format!("ifaddr {device} {address} 255.255.255.0")).map_err(|e| abandon(e))?;
+        for (n, link) in links.iter().enumerate() {
+            // Segment devices come after the NAT one, when there is one.
+            let device = n + usize::from(network);
+            client::control(&sandbox, &format!("ifaddr eth{device} {} 255.255.255.0", link.address)).map_err(|e| abandon(e))?;
         }
 
         // Published ports appear on localhost.
@@ -1281,8 +1319,7 @@ impl Api {
             c.finished = Some(SystemTime::now());
             c.session = None;
             c.ports.clear();
-            c.address.clear();
-            c.segment.clear();
+            c.links.clear();
             c.gateway.clear();
             c.volumes.clear();
             c.health.clear();
@@ -1397,8 +1434,8 @@ impl Api {
     /// `(id, VM, gateway)`. Its names must be in place before its first
     /// instruction, and the others should know it by then too.
     fn refresh_hosts_with(&self, starting: Option<(&str, &str, &str)>) {
-        // (VM, segment, address, names, lines of its own) of every running container.
-        let running: Vec<(String, String, String, Vec<String>, String)> = {
+        // (VM, links, names, lines of its own) of every running container.
+        let running: Vec<(String, Vec<Link>, Vec<String>, String)> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .containers
@@ -1411,9 +1448,6 @@ impl Api {
                     };
                     let mut names = vec![c.name.clone(), hostname_of(c), c.id[..12].to_string()];
                     names.extend(c.body["Labels"]["com.docker.compose.service"].as_str().map(String::from));
-                    for (_, endpoint) in networks_of(c) {
-                        names.extend(endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)));
-                    }
                     names.sort();
                     names.dedup();
                     // The Mac, under the names Docker Desktop gives it, and
@@ -1431,14 +1465,23 @@ impl Api {
                             own.push_str(&format!("{address} {name}\n"));
                         }
                     }
-                    Some((sandbox, c.segment.clone(), c.address.clone(), names, own))
+                    Some((sandbox, c.links.clone(), names, own))
                 })
                 .collect()
         };
-        for (sandbox, segment, _, _, own) in &running {
+        for (sandbox, links, _, own) in &running {
             let mut hosts = String::from("hosts\n127.0.0.1 localhost\n::1 localhost\n");
-            for (_, _, address, names, _) in running.iter().filter(|(_, s, a, _, _)| s == segment && !a.is_empty()) {
-                hosts.push_str(&format!("{address} {}\n", names.join(" ")));
+            // Everyone it shares a segment with, itself included, at their
+            // address on that segment.
+            for link in links {
+                for (_, theirs, names, _) in &running {
+                    for peer in theirs.iter().filter(|peer| peer.segment == link.segment) {
+                        let mut known: Vec<&str> = names.iter().chain(&peer.aliases).map(String::as_str).collect();
+                        known.sort();
+                        known.dedup();
+                        hosts.push_str(&format!("{} {}\n", peer.address, known.join(" ")));
+                    }
+                }
             }
             hosts.push_str(own);
             let _ = client::control(sandbox, &hosts);
@@ -2104,7 +2147,33 @@ impl Api {
                 }
                 None => Err((404, format!("network {key} not found"))),
             },
-            ("POST", ["networks", _, "connect" | "disconnect"]) => Ok((200, Value::Null)),
+            // A network is a device the VM is built with, so a container
+            // joins or leaves one while it is not running.
+            ("POST", ["networks", key, action @ ("connect" | "disconnect")]) => {
+                let container = body["Container"].as_str().unwrap_or("");
+                match (self.network(key), resolve(container)) {
+                    (None, _) => Err((404, format!("network {key} not found"))),
+                    (_, Err(e)) => Err(e),
+                    (Some(network), Ok(id)) => {
+                        let name = network["Name"].as_str().unwrap_or(key).to_string();
+                        let mut inner = self.inner.lock().unwrap();
+                        let c = inner.containers.get_mut(&id).unwrap();
+                        if c.status == Status::Running {
+                            Err((409, format!("container {} is running; Portal changes a container's networks only while it is stopped", c.name)))
+                        } else {
+                            let mut endpoints = networks_of(c);
+                            endpoints.retain(|existing, _| *existing != name && existing != key);
+                            if *action == "connect" {
+                                let endpoint = &body["EndpointConfig"];
+                                endpoints.insert(name, if endpoint.is_object() { endpoint.clone() } else { json!({}) });
+                            }
+                            c.body["NetworkingConfig"]["EndpointsConfig"] = Value::Object(endpoints);
+                            c.save();
+                            Ok((200, Value::Null))
+                        }
+                    }
+                }
+            }
 
             ("GET", ["volumes"]) => {
                 let wanted = filters();

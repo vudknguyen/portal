@@ -44,8 +44,9 @@ struct Spec {
     raw_disk: Option<String>,
     /// Host folders shared into the guest: (host path, guest path, read-only).
     mounts: Vec<(String, String, bool)>,
-    /// Private network segment to join (see switch.rs).
-    l2: Option<String>,
+    /// Private network segments to join, one network device each, in this
+    /// order (see switch.rs).
+    l2: Vec<String>,
     /// Boot from a clone of this root disk instead of the image's own.
     root_disk: Option<String>,
     /// Boot from this very disk, which the caller owns: no clone is made
@@ -319,7 +320,10 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
         net: net.to_string(),
         raw_disk: req["raw_disk"].as_str().map(String::from),
         elastic: req["elastic_memory"].as_bool() == Some(true),
-        l2: req["l2"].as_str().map(String::from),
+        l2: match &req["l2"] {
+            Value::String(one) => vec![one.clone()],
+            many => many.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
+        },
         root_disk: req["root_disk"].as_str().map(String::from),
         boot_disk: req["boot_disk"].as_str().map(String::from),
         data_disk: req["data_disk"].as_str().map(String::from),
@@ -404,10 +408,10 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         disk = Some(clone);
     }
 
-    // A private segment: the runner inherits one end of a socket pair, the
-    // switch keeps the other.
-    let mut segment = None;
-    if let Some(name) = &spec.l2 {
+    // Private segments: for each, the runner inherits one end of a socket
+    // pair and the switch keeps the other.
+    let mut segments = Vec::new();
+    for name in &spec.l2 {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         let (vm_end, switch_end) = crate::switch::pair()?;
@@ -419,7 +423,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
                 Ok(())
             })
         };
-        segment = Some((name.clone(), vm_end, switch_end));
+        segments.push((name.clone(), vm_end, switch_end));
     }
 
     let mut child = cmd
@@ -427,7 +431,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn runner: {e}"))?;
-    if let Some((name, vm_end, switch_end)) = segment {
+    for (name, vm_end, switch_end) in segments {
         drop(vm_end); // the runner has its own copy now
         crate::switch::plug(&name, &id, switch_end);
     }
