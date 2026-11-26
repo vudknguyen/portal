@@ -18,7 +18,8 @@
 //!
 //! Two more CONNECT targets pass a volume from the VM that holds its disk
 //! to another: `volume:/path` makes the stream a 9P2000.L connection to a
-//! file server for that folder, and `mount:ro|rw:/path` has the guest mount
+//! file server for the volume mounted there (writable even where the mount
+//! is read-only), and `mount:ro|rw:/path` has the guest mount
 //! at that path whatever file server the stream leads to. The host joins
 //! one stream of each kind. `mounted\n<path>` (CONTROL) then waits for the
 //! mount and reports how it went.
@@ -38,10 +39,6 @@ pub const PROXY_PORT: u32 = 1026;
 pub const MEMORY_PORT: u32 = 1027;
 /// Where the guest agent offers that proxy to programs, on 127.0.0.1.
 pub const GUEST_PROXY_PORT: u16 = 3128;
-
-/// Where the guest first mounts volume disk number N: this, then N. A
-/// read-only volume stays mounted here, writable, to be served from.
-pub const VOLUME_STAGE: &str = "/run/portal-volume-";
 
 pub const EXEC: u8 = 1;
 pub const STDIN: u8 = 2;
@@ -93,6 +90,9 @@ pub struct ExecRequest {
     /// Run on a terminal of this size (rows, columns) instead of pipes. All
     /// output then arrives as STDOUT.
     pub tty: Option<(u16, u16)>,
+    /// The capabilities the command may hold, one bit per capability number.
+    /// Without it the command keeps them all.
+    pub caps: Option<u64>,
 }
 
 pub fn resize_payload(rows: u16, cols: u16) -> [u8; 4] {
@@ -139,6 +139,9 @@ impl ExecRequest {
         for n in [on, rows.into(), cols.into()] {
             b.extend_from_slice(&n.to_le_bytes());
         }
+        if let Some(caps) = self.caps {
+            b.extend_from_slice(&caps.to_le_bytes());
+        }
         b
     }
 
@@ -152,7 +155,8 @@ impl ExecRequest {
         let user = Some(c.string()?).filter(|s| !s.is_empty());
         let (on, rows, cols) = (c.u32()?, c.u32()? as u16, c.u32()? as u16);
         let tty = (on != 0).then_some((rows, cols));
-        (!argv.is_empty()).then_some(Self { argv, env, cwd, user, tty })
+        let caps = c.0.first_chunk::<8>().map(|bytes| u64::from_le_bytes(*bytes));
+        (!argv.is_empty()).then_some(Self { argv, env, cwd, user, tty, caps })
     }
 }
 
@@ -168,8 +172,11 @@ mod tests {
             cwd: Some("/tmp".into()),
             user: Some("1000:1000".into()),
             tty: Some((24, 80)),
+            caps: Some(0xa80425fb),
         };
-        assert_eq!(ExecRequest::decode(&req.encode()), Some(req));
+        assert_eq!(ExecRequest::decode(&req.encode()), Some(req.clone()));
+        let all = ExecRequest { caps: None, ..req };
+        assert_eq!(ExecRequest::decode(&all.encode()), Some(all));
         assert_eq!(ExecRequest::decode(&[1, 0, 0]), None);
         assert_eq!(ExecRequest::decode(&ExecRequest::default().encode()), None);
     }

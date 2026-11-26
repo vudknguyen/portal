@@ -157,10 +157,26 @@ check "a failed start of a --rm container ends, and removes it" "125 0" "$(docke
 
 # A read-only root, and copying files in and out.
 check "read-only root: the root refuses writes, tmpfs takes them" "tmpfs" "$(docker run --rm --read-only --tmpfs /scratch $img sh -c 'touch /x 2>/dev/null && echo root; touch /scratch/x && echo tmpfs' 2>/dev/null)"
+check "read-only root: no remount, no write to the disk as a device, no kernel hook" "held" "$(docker run --rm --read-only $img sh -c 'mount -o remount,rw /; touch /x && echo remounted; mknod /tmp/disk b 254 0; echo x | dd of=/tmp/disk conv=notrunc && echo raw; echo x | dd of=/dev/vda conv=notrunc && echo device; echo "|/bin/sh" > /proc/sys/kernel/core_pattern && echo hook; echo held' 2>/dev/null)"
+docker volume create portal-smoke-rov >/dev/null 2>&1
+check "read-only volume: no writable way around" "0 held" "$(docker run --rm -v portal-smoke-rov:/data:ro $img sh -c 'touch /data/x && echo written; mount -o remount,rw /data && echo remounted; echo "$(grep -c portal-volume /proc/mounts) held"' 2>/dev/null)"
+docker volume rm portal-smoke-rov >/dev/null 2>&1
+
+# Capabilities: Docker's default set, changed by --cap-add and --cap-drop.
+caps() { docker run --rm "$@" $img sh -c 'grep CapEff /proc/self/status | cut -f2' 2>/dev/null; }
+check "capabilities: the default set" "00000000a80425fb" "$(caps)"
+check "capabilities: none for another user" "0000000000000000" "$(caps -u 1000)"
+check "capabilities: --cap-add and --cap-drop" "00000000a82425fa" "$(caps --cap-add SYS_ADMIN --cap-drop cap_chown)"
+check "capabilities: --cap-drop ALL" "0000000000000000" "$(caps --cap-drop ALL)"
+check "capabilities: --privileged keeps them all" "000001ffffffffff" "$(caps --privileged)"
+check "capabilities: an unknown one is refused" 125 "$(docker run --rm --cap-add NOPE $img true >/dev/null 2>&1; echo $?)"
+check "kernel settings are read-only, unless privileged" "refused set" "$(docker run --rm $img sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward || echo refused' 2>/dev/null) $(docker run --rm --privileged $img sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward && echo set' 2>/dev/null)"
 docker run -d --name portal-smoke-ro --read-only $img sleep 60 >/dev/null 2>&1
 docker run -d --name portal-smoke-cp $img sleep 60 >/dev/null 2>&1
 sleep 1
 check "read-only root: other containers' names still arrive" 1 "$(docker exec portal-smoke-ro grep -c portal-smoke-cp /etc/hosts 2>/dev/null)"
+check "exec has the container's capabilities, and all with --privileged" "00000000a80425fb 000001ffffffffff" "$(docker exec portal-smoke-ro grep CapEff /proc/self/status 2>/dev/null | cut -f2) $(docker exec --privileged portal-smoke-ro grep CapEff /proc/self/status 2>/dev/null | cut -f2)"
+check "the agent is out of a container's reach" "refused" "$(docker exec portal-smoke-ro sh -c 'cat /proc/1/environ >/dev/null 2>&1 && echo open || echo refused' 2>/dev/null)"
 mkdir -p "$work/tree/sub"; echo top > "$work/tree/a"; echo deep > "$work/tree/sub/b"; ln -s a "$work/tree/link"
 docker cp "$work/tree" portal-smoke-cp:/tmp/ >/dev/null 2>&1
 check "docker cp into a container: files, folders and links" "top deep a" "$(docker exec portal-smoke-cp sh -c 'cat /tmp/tree/a /tmp/tree/sub/b; readlink /tmp/tree/link' 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"

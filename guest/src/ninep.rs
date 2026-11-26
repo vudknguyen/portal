@@ -166,10 +166,8 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(root: &str) -> Result<Server, String> {
-        let path = CString::new(root).map_err(|e| e.to_string())?;
-        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        let root = owned(unsafe { libc::open(path.as_ptr(), flags) }).map_err(|e| format!("{root}: {}", std::io::Error::from_raw_os_error(e)))?;
+    /// A server for the folder `root` is open on.
+    pub fn new(root: OwnedFd) -> Result<Server, String> {
         let st = stat_of(root.as_raw_fd()).map_err(|e| std::io::Error::from_raw_os_error(e).to_string())?;
         Ok(Server { root, root_id: (st.st_dev, st.st_ino), fids: HashMap::new(), msize: MAX_MESSAGE })
     }
@@ -429,7 +427,7 @@ impl Server {
             18 => {
                 let dir = self.fid(m.u32()?)?;
                 let (name, mode, major, minor, gid) = (m.name()?, m.u32()?, m.u32()?, m.u32()?, m.u32()?);
-                check(unsafe { libc::mknodat(dir.path.as_raw_fd(), name.as_ptr(), mode, libc::makedev(major, minor)) })?;
+                check(unsafe { libc::mknodat(dir.path.as_raw_fd(), name.as_ptr(), mode & (libc::S_IFMT | 0o7777), libc::makedev(major, minor)) })?;
                 put_stat_qid(out, &self.give(dir, &name, gid)?);
             }
             // Tmkdir

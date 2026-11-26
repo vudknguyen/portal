@@ -813,6 +813,49 @@ fn user_of(c: &Container) -> Option<String> {
     [&c.body["User"], &c.image_config["User"]].iter().find_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
 }
 
+/// Linux capabilities by number.
+const CAPABILITIES: [&str; 41] = [
+    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP",
+    "LINUX_IMMUTABLE", "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER",
+    "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE",
+    "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP",
+    "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF",
+    "CHECKPOINT_RESTORE",
+];
+/// What a container holds unless told otherwise, the same set as Docker's.
+const DEFAULT_CAPABILITIES: [&str; 14] = [
+    "CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID", "SETFCAP", "SETPCAP",
+    "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE",
+];
+
+/// The capabilities a container's processes may hold, as a bit per number:
+/// the default set, changed by CapAdd and CapDrop. None for a privileged
+/// container, which keeps them all.
+fn capabilities(host_config: &Value) -> Result<Option<u64>, String> {
+    if host_config["Privileged"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let all = (1u64 << CAPABILITIES.len()) - 1;
+    let bits = |key: &str| {
+        host_config[key].as_array().into_iter().flatten().filter_map(Value::as_str).try_fold(0u64, |bits, name| {
+            let upper = name.to_ascii_uppercase();
+            let short = upper.strip_prefix("CAP_").unwrap_or(&upper);
+            match CAPABILITIES.iter().position(|known| *known == short) {
+                Some(number) => Ok(bits | 1 << number),
+                None if short == "ALL" => Ok(all),
+                None => Err(format!("unknown capability: {name}")),
+            }
+        })
+    };
+    let (add, drop) = (bits("CapAdd")?, bits("CapDrop")?);
+    let usual = DEFAULT_CAPABILITIES.iter().fold(0u64, |bits, name| bits | 1 << CAPABILITIES.iter().position(|c| c == name).unwrap());
+    Ok(Some((usual & !drop) | add))
+}
+
+fn caps_of(c: &Container) -> Option<u64> {
+    capabilities(&c.body["HostConfig"]).unwrap_or(Some(0))
+}
+
 fn hostname_of(c: &Container) -> String {
     c.body["Hostname"].as_str().filter(|h| !h.is_empty()).map_or(c.id[..12].to_string(), String::from)
 }
@@ -961,6 +1004,7 @@ impl Api {
         if image.is_empty() {
             return Err((400, "no image specified".into()));
         }
+        capabilities(&body["HostConfig"]).map_err(|e| (400, e))?;
         let (image_id, image_config) = self.image(&image)?;
         let mut inner = self.inner.lock().unwrap();
         let id = random_hex(32);
@@ -1245,10 +1289,7 @@ impl Api {
                         remotes.push(Remote { sandbox: volume.sandbox.clone(), source: volume.path.clone(), target, read_only });
                     }
                     None => {
-                        // Read-only here, it is still served writable, from
-                        // where the guest first mounts it.
-                        let path = if read_only { format!("{}{}", proto::VOLUME_STAGE, disks.len()) } else { target };
-                        inner.attached.insert(name.clone(), Attached { sandbox: String::new(), path, users: vec![id.clone()], closing: false });
+                        inner.attached.insert(name.clone(), Attached { sandbox: String::new(), path: target, users: vec![id.clone()], closing: false });
                         held.push(name.clone());
                         disks.push(spec.clone());
                     }
@@ -1323,6 +1364,10 @@ impl Api {
         }
 
         self.refresh_hosts_with(Some((&id, &sandbox, &gateway)));
+        let caps = capabilities(host_config).map_err(|e| abandon(e))?;
+        if caps.is_some() {
+            client::control(&sandbox, "confine").map_err(|e| abandon(e))?;
+        }
         if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
             client::control(&sandbox, "readonly").map_err(|e| abandon(e))?;
         }
@@ -1334,6 +1379,7 @@ impl Api {
             cwd: Some(cwd).filter(|c| c != "/"),
             user,
             tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
+            caps,
         };
         let mut session = UnixStream::connect(paths::sandbox_socket(&sandbox)).map_err(|e| abandon(e.to_string()))?;
         let mut hello = Vec::new();
@@ -1527,11 +1573,11 @@ impl Api {
                 let inner = self.inner.lock().unwrap();
                 inner.containers.get(&id).filter(|c| this_run(c)).and_then(|c| {
                     let (_, env, cwd) = process_of(c);
-                    Some((c.sandbox.clone()?, env, cwd, user_of(c)))
+                    Some((c.sandbox.clone()?, env, cwd, user_of(c), caps_of(c)))
                 })
             };
-            let Some((sandbox, env, cwd, user)) = found else { return };
-            let request = proto::ExecRequest { argv: probe.argv.clone(), env, cwd: Some(cwd), user, tty: None };
+            let Some((sandbox, env, cwd, user, caps)) = found else { return };
+            let request = proto::ExecRequest { argv: probe.argv.clone(), env, cwd: Some(cwd), user, tty: None, caps };
             let passed = client::exec(&sandbox, &request, None, Some(probe.timeout), |_, _| {}) == Ok(0);
             let mut inner = self.inner.lock().unwrap();
             let Some(c) = inner.containers.get_mut(&id).filter(|c| this_run(c)) else { return };
@@ -2082,12 +2128,12 @@ impl Api {
             exec.and_then(|(container, config)| {
                 let c = inner.containers.get(&container)?;
                 let (_, env, cwd) = process_of(c);
-                let found = (c.sandbox.clone()?, env, cwd, config, user_of(c));
+                let found = (c.sandbox.clone()?, env, cwd, config, user_of(c), caps_of(c));
                 inner.execs.get_mut(exec_id)?.running = true;
                 Some(found)
             })
         };
-        let Some((sandbox, mut env, cwd, config, user)) = found else {
+        let Some((sandbox, mut env, cwd, config, user, caps)) = found else {
             let body = json!({ "message": "exec: the container is not running" }).to_string();
             respond(reader.get_ref(), 409, "application/json", body.as_bytes(), false);
             return Done::Closed;
@@ -2104,6 +2150,8 @@ impl Api {
             cwd: Some(config["WorkingDir"].as_str().filter(|w| !w.is_empty()).map_or(cwd, String::from)),
             user: config["User"].as_str().filter(|u| !u.is_empty()).map(String::from).or(user),
             tty: tty.then(|| console_size(&config["ConsoleSize"])),
+            // `exec --privileged` lifts the container's limits for one command.
+            caps: caps.filter(|_| config["Privileged"].as_bool() != Some(true)),
         };
         let detach = body["Detach"].as_bool() == Some(true);
         let wants_input = config["AttachStdin"].as_bool() == Some(true) && !detach;

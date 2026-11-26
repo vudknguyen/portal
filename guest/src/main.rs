@@ -120,9 +120,10 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
 /// image has at that path, with the directory's owner and mode, so that a
 /// program which expects its own files there finds them.
 ///
-/// A read-only volume is read-only at `path` alone and `stage` stays, so
-/// that this VM can still serve the volume, writable, to other containers.
-fn place_volume(stage: &str, path: &str, read_only: bool) -> Result<(), String> {
+/// The stage then leaves the file tree. What is returned still reaches the
+/// volume, writable whatever `read_only` says, past anything mounted inside
+/// it at `path`; nothing the container runs can.
+fn place_volume(stage: &str, path: &str, read_only: bool) -> Result<std::os::fd::OwnedFd, String> {
     use std::os::unix::fs::{chown, MetadataExt};
     let os_err = |what: &str| format!("{what} {path}: {}", std::io::Error::last_os_error());
     let target = std::path::Path::new(path);
@@ -136,21 +137,31 @@ fn place_volume(stage: &str, path: &str, read_only: bool) -> Result<(), String> 
     }
     let _ = std::fs::create_dir_all(target);
     let (stage_c, path_c) = (cstr(stage), cstr(path));
-    if !read_only {
-        if unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) } != 0 {
-            return Err(os_err("mount volume at"));
-        }
-        let _ = std::fs::remove_dir(stage);
-        return Ok(());
-    }
     if unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } != 0 {
         return Err(os_err("mount volume at"));
     }
-    let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME;
-    if unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
+    let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME | libc::MS_NODEV;
+    if read_only && unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
         return Err(os_err("make read-only the volume at"));
     }
-    Ok(())
+    let root = unsafe { libc::open(stage_c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if root < 0 {
+        return Err(os_err("open volume at"));
+    }
+    unsafe { libc::umount2(stage_c.as_ptr(), libc::MNT_DETACH) };
+    let _ = std::fs::remove_dir(stage);
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(root) })
+}
+
+/// The volumes whose disks this VM has, by the path each is mounted at
+/// (see `place_volume`). Other containers are served from these.
+static VOLUMES: Mutex<Vec<(String, std::os::fd::OwnedFd)>> = Mutex::new(Vec::new());
+
+/// A volume of this VM's, for use apart from the container's own mount.
+fn volume(path: &str) -> Result<std::os::fd::OwnedFd, String> {
+    let volumes = VOLUMES.lock().unwrap();
+    let held = volumes.iter().find(|(at, _)| at == path).ok_or(format!("no volume at {path}"))?;
+    held.1.try_clone().map_err(|e| e.to_string())
 }
 
 /// Mount volume disks. Each option is `device:ro|rw:/path`.
@@ -161,12 +172,12 @@ fn mount_volumes() {
             log(&format!("bad portal.volume option: {option}"));
             continue;
         };
-        let stage = format!("{}{n}", proto::VOLUME_STAGE);
+        let stage = format!("/run/portal-volume-{n}");
         let _ = std::fs::create_dir_all(&stage);
         let (device, stage_c) = (cstr(&format!("/dev/{device}")), cstr(&stage));
         // The device shows up shortly after its driver loads.
         let mounted = (0..4000).any(|_| {
-            let rc = unsafe { libc::mount(device.as_ptr(), stage_c.as_ptr(), c"ext4".as_ptr(), libc::MS_NOATIME, std::ptr::null()) };
+            let rc = unsafe { libc::mount(device.as_ptr(), stage_c.as_ptr(), c"ext4".as_ptr(), libc::MS_NOATIME | libc::MS_NODEV, std::ptr::null()) };
             if rc != 0 {
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
@@ -179,8 +190,12 @@ fn mount_volumes() {
         // A freshly formatted disk has this one folder, which programs that
         // insist on an empty data folder (Postgres) trip over.
         let _ = std::fs::remove_dir(format!("{stage}/lost+found"));
-        if let Err(e) = place_volume(&stage, path, mode == "ro") {
-            log(&e);
+        // Device files on a volume open nothing, here or in a container the
+        // volume is passed on to: one container must not hand another a way
+        // to its disks.
+        match place_volume(&stage, path, mode == "ro") {
+            Ok(root) => VOLUMES.lock().unwrap().push((path.to_string(), root)),
+            Err(e) => log(&e),
         }
     }
 }
@@ -201,13 +216,9 @@ fn mount_remote(conn: File, read_only: bool, path: &str) {
     // map needs: the other containers must see every write. A program
     // waiting for a file lock asks again every second.
     let options = cstr(&format!("trans=fd,rfdno={fd},wfdno={fd},version=9p2000.L,cache=mmap,msize=1048576,locktimeout=1"));
-    let rc = unsafe { libc::mount(c"portal".as_ptr(), cstr(&stage).as_ptr(), c"9p".as_ptr(), libc::MS_NOATIME, options.as_ptr().cast()) };
+    let rc = unsafe { libc::mount(c"portal".as_ptr(), cstr(&stage).as_ptr(), c"9p".as_ptr(), libc::MS_NOATIME | libc::MS_NODEV, options.as_ptr().cast()) };
     let outcome = match rc {
-        0 => place_volume(&stage, path, read_only).map(|()| {
-            // Unlike a disk's, this stage is of no further use.
-            unsafe { libc::umount2(cstr(&stage).as_ptr(), libc::MNT_DETACH) };
-            let _ = std::fs::remove_dir(&stage);
-        }),
+        0 => place_volume(&stage, path, read_only).map(drop),
         _ => Err(format!("mount volume at {path}: {}", std::io::Error::last_os_error())),
     };
     if let Err(e) = &outcome {
@@ -530,7 +541,12 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
     }
     // flush\n<path>: write out what the filesystem at a path still holds in memory.
     if let Some(path) = command.strip_prefix("flush\n") {
-        let dir = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let held = volume(path)?;
+        let dir = unsafe { libc::openat(held.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if dir < 0 {
+            return Err(format!("flush {path}: {}", std::io::Error::last_os_error()));
+        }
+        let dir = unsafe { File::from_raw_fd(dir) };
         return match unsafe { libc::syncfs(dir.as_raw_fd()) } {
             0 => Ok(Vec::new()),
             _ => Err(format!("flush {path}: {}", std::io::Error::last_os_error())),
@@ -552,10 +568,33 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
                 unsafe { libc::mount(cstr(&kept).as_ptr(), cstr(&file).as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
             }
             let flags = libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME;
-            match unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), flags, std::ptr::null()) } {
-                0 => Ok(Vec::new()),
-                _ => Err(format!("readonly: {}", std::io::Error::last_os_error())),
+            if unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
+                return Err(format!("readonly: {}", std::io::Error::last_os_error()));
             }
+            // The disk itself refuses writes from here on, so the root can
+            // be neither remounted writable nor written to as a device.
+            const BLKROSET: libc::c_ulong = 0x125d;
+            let on: libc::c_int = 1;
+            let protected = boot_option("portal.root")
+                .and_then(|dev| File::open(format!("/dev/{dev}")).ok())
+                .is_some_and(|disk| unsafe { libc::ioctl(disk.as_raw_fd(), BLKROSET as _, &on) } == 0);
+            if protected { Ok(Vec::new()) } else { Err("readonly: cannot write-protect the root disk".into()) }
+        }
+        // What a container without privileges must not change: kernel
+        // settings and devices' controls become read-only for everyone in
+        // the VM. Undoing it takes a capability such a container lacks.
+        Some("confine") => {
+            let ro = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
+            for (path, bind) in [(c"/proc/sys", true), (c"/proc/sysrq-trigger", true), (c"/sys/fs/cgroup", false), (c"/sys", false)] {
+                let ok = unsafe {
+                    (!bind || libc::mount(path.as_ptr(), path.as_ptr(), std::ptr::null(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) == 0)
+                        && libc::mount(std::ptr::null(), path.as_ptr(), std::ptr::null(), ro, std::ptr::null()) == 0
+                };
+                if !ok {
+                    return Err(format!("confine {}: {}", path.to_string_lossy(), std::io::Error::last_os_error()));
+                }
+            }
+            Ok(Vec::new())
         }
         Some("address") => Ok(std::fs::read("/run/portal-address").unwrap_or_default()),
         Some("gateway") => Ok(gateway().unwrap_or_default().into_bytes()),
@@ -798,7 +837,7 @@ fn session(conn: File) {
             let Ok(mut errors) = reader.try_clone() else { return };
             // volume:/path: serve that folder to another VM.
             if let Some(path) = target.strip_prefix("volume:") {
-                match ninep::Server::new(path) {
+                match volume(path).and_then(ninep::Server::new) {
                     Ok(mut server) => {
                         if proto::write_frame(&mut errors, proto::EXIT, &0i32.to_le_bytes()).is_ok() {
                             drop(errors);
@@ -882,6 +921,7 @@ fn session(conn: File) {
     }
     let on_terminal = terminal.is_some();
     let who = identity.clone();
+    let caps = req.caps;
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(move || {
@@ -896,6 +936,18 @@ fn session(conn: File) {
                 // window changes then reach it the usual way.
                 libc::setsid();
                 libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            }
+            // Capabilities outside the allowed set leave the bounding set, so
+            // neither the command nor anything it starts can get them back.
+            // As root it keeps exactly what remains; as anyone else, none.
+            if let Some(keep) = caps {
+                for cap in (0..64).filter(|cap| keep >> cap & 1 == 0) {
+                    let dropped = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) == 0;
+                    // Numbers past the kernel's last capability are refused.
+                    if !dropped && io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
             }
             if let Some(who) = &who {
                 if libc::setgroups(who.groups.len(), who.groups.as_ptr()) != 0
@@ -1042,12 +1094,17 @@ fn agent() -> ! {
     }
     std::thread::spawn(|| ready_link());
     loop {
+        let (mut peer, mut len) = (vsock_addr(0, 0), ADDR_LEN);
         let fd = unsafe {
-            libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+            libc::accept4(listener, &mut peer as *mut _ as *mut libc::sockaddr, &mut len, libc::SOCK_CLOEXEC)
         };
         if fd >= 0 {
             let conn = unsafe { File::from_raw_fd(fd) };
-            std::thread::spawn(move || session(conn));
+            // Sessions come from the Mac only: a program in here must not
+            // reach the agent and have it run something with full rights.
+            if peer.svm_cid == libc::VMADDR_CID_HOST {
+                std::thread::spawn(move || session(conn));
+            }
         }
     }
 }
