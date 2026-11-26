@@ -35,6 +35,8 @@ tar -xzOf "$apk" "boot/config-$version-0-virt" 2>/dev/null | $P exec -i "$id" --
 # networking needs (bridges, virtual links, packet filtering and address
 # translation, overlay networks), so that a container can itself run
 # containers: Kubernetes in a container (k3s, kind), or Docker in Docker.
+# Last is 9P, which carries a volume from the VM that holds its disk to
+# the other containers that mount it.
 $P exec -i "$id" -- sh -c 'cat > /build/lsmod' <<'LSMOD'
 Module                  Size  Used by
 vmw_vsock_virtio_transport 0 0
@@ -149,6 +151,9 @@ sch_fq_codel 0 0
 cls_bpf 0 0
 cls_cgroup 0 0
 act_mirred 0 0
+9pnet 0 0
+9pnet_fd 0 0
+9p 0 0
 LSMOD
 
 $P exec --timeout 600 "$id" -- sh -c '
@@ -157,7 +162,8 @@ cd /build/linux
 yes "" | make LSMOD=/build/lsmod localyesconfig > /build/config.log 2>&1
 # Not needed in a sandbox, slow to build or slow to boot.
 for off in DEBUG_INFO DEBUG_INFO_BTF DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT KVM VIRTUALIZATION SOUND MD FTRACE \
-           GCC_PLUGINS GCC_PLUGIN_LATENT_ENTROPY GCC_PLUGIN_STACKLEAK KALLSYMS_ALL INIT_ON_ALLOC_DEFAULT_ON PSI_DEFAULT_DISABLED MODULE_SIG SECURITY_LOCKDOWN_LSM; do
+           GCC_PLUGINS GCC_PLUGIN_LATENT_ENTROPY GCC_PLUGIN_STACKLEAK KALLSYMS_ALL INIT_ON_ALLOC_DEFAULT_ON PSI_DEFAULT_DISABLED MODULE_SIG SECURITY_LOCKDOWN_LSM \
+           9P_FSCACHE NET_9P_VIRTIO; do
   scripts/config -d $off
 done
 scripts/config -e DEBUG_INFO_NONE
@@ -171,7 +177,8 @@ make olddefconfig >> /build/config.log 2>&1
 for need in VIRTIO_BLK EXT4_FS VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS PACKET FUSE_FS VIRTIO_FS HW_RANDOM_VIRTIO VIRTIO_BALLOON UNIX98_PTYS \
             OVERLAY_FS BRIDGE BRIDGE_NETFILTER VETH VXLAN NF_CONNTRACK NF_NAT NF_TABLES NFT_COMPAT IP_NF_IPTABLES IP_NF_NAT IP_NF_FILTER \
             IP6_NF_IPTABLES NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_MULTIPORT \
-            NETFILTER_XT_MATCH_STATISTIC NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_MARK IP_SET IP_VS CGROUP_BPF CGROUP_PIDS MEMCG CPUSETS; do
+            NETFILTER_XT_MATCH_STATISTIC NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_MARK IP_SET IP_VS CGROUP_BPF CGROUP_PIDS MEMCG CPUSETS \
+            NET_9P NET_9P_FD 9P_FS; do
   grep -q "^CONFIG_$need=y" .config || { echo "CONFIG_$need is not built in"; exit 1; }
 done
 echo "modules left: $(grep -c "=m$" .config), built in: $(grep -c "=y$" .config)"

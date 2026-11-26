@@ -71,6 +71,10 @@ add_module disk ext4
 add_module net virtio_net
 add_module net af_packet
 add_module share virtiofs
+# For a volume whose disk is in another container's VM. It is mounted after
+# boot, when the modules are out of reach, so they load with the disk ones.
+add_module disk 9pnet_fd
+add_module disk 9p
 
 cargo build -q --release -p portal-guest --target aarch64-unknown-linux-musl
 cp target/aarch64-unknown-linux-musl/release/portal-guest "$stage/init"

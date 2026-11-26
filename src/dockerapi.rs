@@ -198,9 +198,6 @@ struct Container {
     ports: Vec<(String, u16)>,
     /// The Mac's address as this container sees it, when it has a network.
     gateway: String,
-    /// Named volumes attached while it runs. A volume is a disk, so only
-    /// one running container can have it at a time.
-    volumes: Vec<String>,
     /// Health check result: empty (no check), `starting`, `healthy` or
     /// `unhealthy`, and how many checks in a row have failed.
     health: String,
@@ -258,7 +255,6 @@ impl Container {
             links: Vec::new(),
             ports: Vec::new(),
             gateway: String::new(),
-            volumes: Vec::new(),
             health: String::new(),
             failing: 0,
             restarts: 0,
@@ -278,6 +274,39 @@ impl Container {
 }
 
 impl Inner {
+    /// A container, or a start of one that failed, is done with its
+    /// volumes. Returned are the VMs that no longer have a container and
+    /// whose volumes nothing uses, each with the paths to flush before it
+    /// is destroyed (see `Api::retire`).
+    fn leave_volumes(&mut self, id: &str) -> Vec<(String, Vec<String>)> {
+        for volume in self.attached.values_mut() {
+            volume.users.retain(|user| user != id);
+        }
+        // A start that failed before its VM existed.
+        self.attached.retain(|_, volume| !(volume.users.is_empty() && volume.sandbox.is_empty()));
+        let mut idle: Vec<(String, Vec<String>)> = Vec::new();
+        for volume in self.attached.values().filter(|volume| !volume.closing) {
+            let sandbox = &volume.sandbox;
+            let in_use = self.attached.values().any(|other| other.sandbox == *sandbox && !other.users.is_empty())
+                || self.containers.values().any(|c| c.sandbox.as_ref() == Some(sandbox));
+            if !in_use && !sandbox.is_empty() {
+                match idle.iter_mut().find(|(found, _)| found == sandbox) {
+                    Some((_, paths)) => paths.push(volume.path.clone()),
+                    None => idle.push((sandbox.clone(), vec![volume.path.clone()])),
+                }
+            }
+        }
+        for volume in self.attached.values_mut() {
+            volume.closing |= idle.iter().any(|(sandbox, _)| *sandbox == volume.sandbox);
+        }
+        idle
+    }
+
+    /// A VM is gone, and with it the volumes it had.
+    fn lose_vm(&mut self, sandbox: &str) {
+        self.attached.retain(|_, volume| volume.sandbox != sandbox);
+    }
+
     /// Fill in the ids of the networks a container description names.
     /// Compose compares them, and the description's mounts, with what its
     /// project declares, and recreates a container that does not match.
@@ -365,6 +394,33 @@ struct Inner {
     gone: HashMap<String, i64>,
     /// Bumped on teardown; a listener from an older generation stops.
     generation: u64,
+    /// The volumes in use, by name.
+    attached: HashMap<String, Attached>,
+}
+
+/// A volume in use. Its disk is attached to one VM: that of the first
+/// container to start with it. Every container that starts with it later
+/// gets it from that VM, over 9P (see `Api::remote_volume`). The VM
+/// therefore stays for as long as any of them runs, even after its own
+/// container has ended.
+struct Attached {
+    /// The VM with the disk. Empty while that VM is still being started.
+    sandbox: String,
+    /// Where that VM has the volume, writable.
+    path: String,
+    /// The containers using it.
+    users: Vec<String>,
+    /// Nothing uses it any more and its VM is being destroyed. A container
+    /// that wants the volume waits for that, then attaches the disk itself.
+    closing: bool,
+}
+
+/// A volume the container gets from another container's VM.
+struct Remote {
+    sandbox: String,
+    source: String,
+    target: String,
+    read_only: bool,
 }
 
 struct Engine {
@@ -942,7 +998,6 @@ impl Api {
             links: Vec::new(),
             ports: Vec::new(),
             gateway: String::new(),
-            volumes: Vec::new(),
             health: String::new(),
             failing: 0,
             restarts: 0,
@@ -1138,10 +1193,15 @@ impl Api {
             links
         };
         let release = |api: &Api| {
-            if let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id) {
-                c.links.clear();
-                c.volumes.clear();
-            }
+            let idle = {
+                let mut inner = api.inner.lock().unwrap();
+                if let Some(c) = inner.containers.get_mut(&id) {
+                    c.links.clear();
+                }
+                inner.leave_volumes(&id)
+            };
+            api.changed.notify_all();
+            api.retire(idle);
         };
         if argv.is_empty() {
             release(self);
@@ -1161,21 +1221,38 @@ impl Api {
                 .map_err(|e| (500, e))?;
         }
         let mounts = self.mounts(&id, &body).inspect_err(|_| release(self))?;
+        if let Some(twice) = mounts.names.iter().enumerate().find_map(|(n, name)| mounts.names[..n].contains(name).then_some(name)) {
+            release(self);
+            return Err((400, format!("volume {twice} is mounted at two paths in one container, which Portal does not support")));
+        }
+        // A volume is a disk, and a disk is attached to one VM. A volume
+        // that no running container has yet goes to this container's VM;
+        // one that is in use is passed on by the VM that has it.
+        let (mut disks, mut held, mut remotes) = (Vec::new(), Vec::new(), Vec::new());
         {
-            // A volume is a disk: it can be attached to one VM at a time.
             let mut inner = self.inner.lock().unwrap();
-            let holder = inner
-                .containers
-                .values()
-                .find_map(|c| Some((mounts.names.iter().find(|name| c.id != id && c.volumes.contains(name))?, c.name.clone())));
-            if let Some((volume, holder)) = holder {
-                let why = format!("volume {volume} is in use by container {holder}; Portal attaches a volume to one running container at a time");
-                drop(inner);
-                release(self);
-                return Err((409, why));
+            // Another container may be starting with one of them right
+            // now, or the last one to use it may just have ended: wait
+            // until that VM is up and can serve it, or is gone.
+            while mounts.names.iter().any(|name| inner.attached.get(name).is_some_and(|volume| volume.sandbox.is_empty() || volume.closing)) {
+                inner = self.changed.wait(inner).unwrap();
             }
-            if let Some(c) = inner.containers.get_mut(&id) {
-                c.volumes = mounts.names.clone();
+            for (name, spec) in mounts.names.iter().zip(&mounts.volumes) {
+                let (target, read_only) = (spec["guest"].as_str().unwrap_or("").to_string(), spec["ro"] == true);
+                match inner.attached.get_mut(name) {
+                    Some(volume) => {
+                        volume.users.push(id.clone());
+                        remotes.push(Remote { sandbox: volume.sandbox.clone(), source: volume.path.clone(), target, read_only });
+                    }
+                    None => {
+                        // Read-only here, it is still served writable, from
+                        // where the guest first mounts it.
+                        let path = if read_only { format!("{}{}", proto::VOLUME_STAGE, disks.len()) } else { target };
+                        inner.attached.insert(name.clone(), Attached { sandbox: String::new(), path, users: vec![id.clone()], closing: false });
+                        held.push(name.clone());
+                        disks.push(spec.clone());
+                    }
+                }
             }
         }
         let created = daemon::handle(
@@ -1184,7 +1261,7 @@ impl Api {
                 "op": "create", "image": "minimal", "pool": false, "elastic_memory": true,
                 "net": if network { "nat" } else { "none" }, "cpus": cpus, "mem_mb": mem_mb,
                 "boot_disk": disk, "l2": links.iter().map(|link| link.segment.as_str()).collect::<Vec<_>>(),
-                "mounts": mounts.shares, "volumes": mounts.volumes, "binds": mounts.binds, "tmpfs": mounts.tmpfs,
+                "mounts": mounts.shares, "volumes": disks, "binds": mounts.binds, "tmpfs": mounts.tmpfs,
             }),
         )
         .inspect_err(|_| release(self))
@@ -1192,9 +1269,24 @@ impl Api {
         let sandbox = created["id"].as_str().unwrap_or("").to_string();
         let abandon = |why: String| -> Fail {
             let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
+            self.inner.lock().unwrap().lose_vm(&sandbox);
             release(self);
             (500, why)
         };
+        if !held.is_empty() {
+            // The guest mounted its disks before it reported ready.
+            let mut inner = self.inner.lock().unwrap();
+            for name in &held {
+                if let Some(volume) = inner.attached.get_mut(name) {
+                    volume.sandbox = sandbox.clone();
+                }
+            }
+            drop(inner);
+            self.changed.notify_all();
+        }
+        for remote in &remotes {
+            remote_volume(remote, &sandbox).map_err(|e| abandon(e))?;
+        }
         let _ = client::control(&sandbox, &format!("hostname {hostname}"));
         let gateway = match network {
             true => client::control_reply(&sandbox, "gateway").map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default(),
@@ -1306,15 +1398,30 @@ impl Api {
             if keeps_data && !vm_gone {
                 let _ = client::control(&sandbox, "freeze");
             }
-            api.finished(&id, code);
+            api.finished(&id, code, vm_gone);
         });
         Ok((204, Value::Null))
     }
 
+    /// Destroy VMs whose volumes nothing uses any more (see `Attached`),
+    /// once each has written out what it holds of them. Only then are the
+    /// volumes free for another VM to attach.
+    fn retire(&self, idle: Vec<(String, Vec<String>)>) {
+        for (sandbox, paths) in idle {
+            for path in paths {
+                let _ = client::control(&sandbox, &format!("flush\n{path}"));
+            }
+            let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
+            self.inner.lock().unwrap().lose_vm(&sandbox);
+            self.changed.notify_all();
+        }
+    }
+
     /// The main process ended: record it, give the VM (and its memory) back.
-    fn finished(self: &Arc<Self>, id: &str, code: i64) {
+    /// `vm_gone` says the VM went first.
+    fn finished(self: &Arc<Self>, id: &str, code: i64, vm_gone: bool) {
         let mut again = None;
-        let (sandbox, log, remove) = {
+        let (sandbox, log, remove, idle) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(c) = inner.containers.get_mut(id) else { return };
             c.status = Status::Exited;
@@ -1324,7 +1431,6 @@ impl Api {
             c.ports.clear();
             c.links.clear();
             c.gateway.clear();
-            c.volumes.clear();
             c.health.clear();
             let policy = &c.body["HostConfig"]["RestartPolicy"];
             let limit = policy["MaximumRetryCount"].as_u64().unwrap_or(0);
@@ -1339,17 +1445,37 @@ impl Api {
                 let tries = if lasted >= Duration::from_secs(10) { 0 } else { c.restarts.min(7) };
                 again = Some(Duration::from_millis(100 << tries));
             }
-            let found = (c.sandbox.take(), c.log.clone(), c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true));
-            if !found.2 {
+            let (mut sandbox, log, remove) = (c.sandbox.take(), c.log.clone(), c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true));
+            if !remove {
                 c.save();
             }
             let inner = &mut *inner;
             emit(&mut inner.events, "die", &inner.containers[id]);
-            found
+            if let (true, Some(sandbox)) = (vm_gone, &sandbox) {
+                inner.lose_vm(sandbox);
+            }
+            let idle = inner.leave_volumes(id);
+            if idle.iter().any(|(other, _)| Some(other) == sandbox.as_ref()) {
+                // Its VM had volumes: `retire` destroys it.
+                sandbox = None;
+            } else if sandbox.as_ref().is_some_and(|own| inner.attached.values().any(|volume| volume.sandbox == *own)) {
+                // Other containers still get a volume from this VM, so it
+                // stays. Its root disk is at rest (frozen, above) but still
+                // attached, and the next start of this container must not
+                // write to it as well: that start gets a copy.
+                let disk = container_dir(id).join("rootfs.img");
+                let copy = disk.with_extension("next");
+                if !remove && daemon::clone_file(&disk, &copy).and_then(|()| std::fs::rename(&copy, &disk).map_err(|e| e.to_string())).is_err() {
+                    let _ = std::fs::remove_file(&copy);
+                }
+                sandbox = None;
+            }
+            (sandbox, log, remove, idle)
         };
         if let Some(sandbox) = sandbox {
             let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
         }
+        self.retire(idle);
         log.finish();
         if remove {
             let mut inner = self.inner.lock().unwrap();
@@ -1650,6 +1776,18 @@ fn signal_number(name: &str) -> i32 {
 }
 
 // ---------------------------------------------------------------- volumes, networks
+
+/// Give the VM `sandbox` a volume that another VM has: join a connection
+/// to the file server in that VM with one that this VM's kernel mounts.
+/// Neither end is ever read here.
+fn remote_volume(remote: &Remote, sandbox: &str) -> Result<(), String> {
+    let why = |e: String| format!("cannot mount the volume at {}: {e}", remote.target);
+    let serving = client::tunnel(&remote.sandbox, &format!("volume:{}", remote.source)).map_err(why)?;
+    let mode = if remote.read_only { "ro" } else { "rw" };
+    let mounting = client::tunnel(sandbox, &format!("mount:{mode}:{}", remote.target)).map_err(why)?;
+    std::thread::spawn(move || crate::runner::pipe(File::from(OwnedFd::from(mounting)), File::from(OwnedFd::from(serving))));
+    client::control(sandbox, &format!("mounted\n{}", remote.target))
+}
 
 fn volume_dir(name: &str) -> PathBuf {
     paths::home().join("volumes").join(name)
@@ -2352,6 +2490,9 @@ impl Api {
             }
             ("POST", ["volumes", "prune"]) => Ok((200, json!({ "VolumesDeleted": [], "SpaceReclaimed": 0 }))),
             ("GET", ["volumes", name]) => volume(name).map(|v| (200, v)).ok_or((404, format!("get {name}: no such volume"))),
+            ("DELETE", ["volumes", name]) if self.inner.lock().unwrap().attached.contains_key(*name) => {
+                Err((409, format!("remove {name}: volume is in use")))
+            }
             ("DELETE", ["volumes", name]) => match volume(name) {
                 Some(_) => std::fs::remove_dir_all(volume_dir(name)).map(|()| (204, Value::Null)).map_err(|e| (500, e.to_string())),
                 None => Err((404, format!("get {name}: no such volume"))),
@@ -2483,6 +2624,10 @@ pub fn stop() -> Value {
     for stop in stops {
         let _ = stop.join();
     }
+    // Normally none is left: the last container to stop takes the VM that
+    // served it a volume along.
+    let kept: Vec<Attached> = api.inner.lock().unwrap().attached.drain().map(|(_, volume)| volume).collect();
+    api.retire(kept.into_iter().filter(|volume| !volume.sandbox.is_empty()).map(|volume| (volume.sandbox, vec![volume.path])).collect());
     api.engine_stop();
     // End every open event stream, after the stops above have been reported
     // on it: a client following events (the desktop app, `docker events`)

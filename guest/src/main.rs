@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use portal_proto as proto;
 
+mod ninep;
+
 const HOST_CID: u32 = 2;
 const FIFREEZE: libc::c_ulong = 0xC004_5877;
 const FITHAW: libc::c_ulong = 0xC004_5878;
@@ -113,19 +115,53 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Mount volume disks. Each option is `device:ro|rw:/path`. As Docker does,
-/// a volume that is still empty first receives what the image has at that
-/// path, with the directory's owner and mode, so that a program which
-/// expects its own files there finds them.
-fn mount_volumes() {
+/// Put a mounted volume, which is at `stage`, where the container expects
+/// it. As Docker does, a volume that is still empty first receives what the
+/// image has at that path, with the directory's owner and mode, so that a
+/// program which expects its own files there finds them.
+///
+/// A read-only volume is read-only at `path` alone and `stage` stays, so
+/// that this VM can still serve the volume, writable, to other containers.
+fn place_volume(stage: &str, path: &str, read_only: bool) -> Result<(), String> {
     use std::os::unix::fs::{chown, MetadataExt};
+    let os_err = |what: &str| format!("{what} {path}: {}", std::io::Error::last_os_error());
+    let target = std::path::Path::new(path);
+    let empty = std::fs::read_dir(stage).is_ok_and(|mut entries| entries.next().is_none());
+    if let (true, Ok(meta)) = (empty, std::fs::metadata(target)) {
+        if meta.is_dir() {
+            copy_tree(target, std::path::Path::new(stage));
+            let _ = chown(stage, Some(meta.uid()), Some(meta.gid()));
+            let _ = std::fs::set_permissions(stage, meta.permissions());
+        }
+    }
+    let _ = std::fs::create_dir_all(target);
+    let (stage_c, path_c) = (cstr(stage), cstr(path));
+    if !read_only {
+        if unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) } != 0 {
+            return Err(os_err("mount volume at"));
+        }
+        let _ = std::fs::remove_dir(stage);
+        return Ok(());
+    }
+    if unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } != 0 {
+        return Err(os_err("mount volume at"));
+    }
+    let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME;
+    if unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
+        return Err(os_err("make read-only the volume at"));
+    }
+    Ok(())
+}
+
+/// Mount volume disks. Each option is `device:ro|rw:/path`.
+fn mount_volumes() {
     for (n, option) in boot_options("portal.volume").iter().enumerate() {
         let mut parts = option.splitn(3, ':');
         let (Some(device), Some(mode), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
             log(&format!("bad portal.volume option: {option}"));
             continue;
         };
-        let stage = format!("/run/portal-volume-{n}");
+        let stage = format!("{}{n}", proto::VOLUME_STAGE);
         let _ = std::fs::create_dir_all(&stage);
         let (device, stage_c) = (cstr(&format!("/dev/{device}")), cstr(&stage));
         // The device shows up shortly after its driver loads.
@@ -140,30 +176,44 @@ fn mount_volumes() {
             log(&format!("volume for {path}: {}", std::io::Error::last_os_error()));
             continue;
         }
-        let target = std::path::Path::new(path);
         // A freshly formatted disk has this one folder, which programs that
         // insist on an empty data folder (Postgres) trip over.
         let _ = std::fs::remove_dir(format!("{stage}/lost+found"));
-        let empty = std::fs::read_dir(&stage).is_ok_and(|mut entries| entries.next().is_none());
-        if let (true, Ok(meta)) = (empty, std::fs::metadata(target)) {
-            if meta.is_dir() {
-                copy_tree(target, std::path::Path::new(&stage));
-                let _ = chown(&stage, Some(meta.uid()), Some(meta.gid()));
-                let _ = std::fs::set_permissions(&stage, meta.permissions());
-            }
+        if let Err(e) = place_volume(&stage, path, mode == "ro") {
+            log(&e);
         }
-        let _ = std::fs::create_dir_all(target);
-        let path_c = cstr(path);
-        let mut rc = unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) };
-        if rc == 0 && mode == "ro" {
-            let flags = libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME;
-            rc = unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
-        }
-        if rc != 0 {
-            log(&format!("mount volume at {path}: {}", std::io::Error::last_os_error()));
-        }
-        let _ = std::fs::remove_dir(&stage);
     }
+}
+
+/// How each volume from another VM fared, by the path it was to appear at.
+static REMOTE: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
+
+/// Mount a volume whose disk is in another container's VM. `conn` reaches
+/// that VM's file server (see `ninep`), and from here on belongs to the
+/// kernel's 9P client. The outcome is kept for the `mounted` control
+/// command, as the connection can no longer carry a reply.
+fn mount_remote(conn: File, read_only: bool, path: &str) {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let stage = format!("/run/portal-remote-{}", COUNT.fetch_add(1, Ordering::Relaxed));
+    let _ = std::fs::create_dir_all(&stage);
+    let fd = conn.as_raw_fd();
+    // No copy of the contents is kept here beyond what a writable memory
+    // map needs: the other containers must see every write. A program
+    // waiting for a file lock asks again every second.
+    let options = cstr(&format!("trans=fd,rfdno={fd},wfdno={fd},version=9p2000.L,cache=mmap,msize=1048576,locktimeout=1"));
+    let rc = unsafe { libc::mount(c"portal".as_ptr(), cstr(&stage).as_ptr(), c"9p".as_ptr(), libc::MS_NOATIME, options.as_ptr().cast()) };
+    let outcome = match rc {
+        0 => place_volume(&stage, path, read_only).map(|()| {
+            // Unlike a disk's, this stage is of no further use.
+            unsafe { libc::umount2(cstr(&stage).as_ptr(), libc::MNT_DETACH) };
+            let _ = std::fs::remove_dir(&stage);
+        }),
+        _ => Err(format!("mount volume at {path}: {}", std::io::Error::last_os_error())),
+    };
+    if let Err(e) = &outcome {
+        log(e);
+    }
+    REMOTE.lock().unwrap().push((path.to_string(), outcome));
 }
 
 /// Memory-backed folders. Each `portal.tmpfs` option is a path.
@@ -468,6 +518,24 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             Err(_) => Vec::new(),
         });
     }
+    // mounted\n<path>: wait for a volume from another VM (see `mount_remote`).
+    if let Some(path) = command.strip_prefix("mounted\n") {
+        for _ in 0..3000 {
+            if let Some((_, outcome)) = REMOTE.lock().unwrap().iter().rev().find(|(at, _)| at == path) {
+                return outcome.clone().map(|()| Vec::new());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        return Err(format!("mount volume at {path}: no answer from the VM that holds it"));
+    }
+    // flush\n<path>: write out what the filesystem at a path still holds in memory.
+    if let Some(path) = command.strip_prefix("flush\n") {
+        let dir = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        return match unsafe { libc::syncfs(dir.as_raw_fd()) } {
+            0 => Ok(Vec::new()),
+            _ => Err(format!("flush {path}: {}", std::io::Error::last_os_error())),
+        };
+    }
     let mut words = command.split_whitespace();
     match words.next() {
         // Make the root filesystem read-only. The files Portal keeps
@@ -728,6 +796,27 @@ fn session(conn: File) {
             let target = String::from_utf8_lossy(&payload).into_owned();
             drop(writer);
             let Ok(mut errors) = reader.try_clone() else { return };
+            // volume:/path: serve that folder to another VM.
+            if let Some(path) = target.strip_prefix("volume:") {
+                match ninep::Server::new(path) {
+                    Ok(mut server) => {
+                        if proto::write_frame(&mut errors, proto::EXIT, &0i32.to_le_bytes()).is_ok() {
+                            drop(errors);
+                            server.run(reader);
+                        }
+                    }
+                    Err(e) => drop(proto::write_frame(&mut errors, proto::ERROR, e.as_bytes())),
+                }
+                return;
+            }
+            // mount:ro|rw:/path: the connection is to such a server.
+            if let Some((mode, path)) = target.strip_prefix("mount:").and_then(|rest| rest.split_once(':')) {
+                if proto::write_frame(&mut errors, proto::EXIT, &0i32.to_le_bytes()).is_ok() {
+                    drop(errors);
+                    mount_remote(reader, mode == "ro", path);
+                }
+                return;
+            }
             if let Err(e) = tunnel(reader, &target) {
                 let _ = proto::write_frame(&mut errors, proto::ERROR, e.as_bytes());
             }

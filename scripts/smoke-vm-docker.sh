@@ -105,9 +105,39 @@ rm -rf "$files"
 docker volume rm portal-smoke-own >/dev/null 2>&1
 check "a volume lets its owner be changed" "1000:1000 700" "$(docker run --rm -v portal-smoke-own:/v $img sh -c 'chown 1000:1000 /v && chmod 700 /v && stat -c "%u:%g %a" /v' 2>/dev/null)"
 check "a new volume starts with the image's files" "yes" "$(docker volume rm portal-smoke-own >/dev/null 2>&1; docker run --rm -v portal-smoke-own:/etc $img sh -c '[ -f /etc/passwd ] && echo yes' 2>/dev/null)"
-docker run -d --name portal-smoke-hold -v portal-smoke-own:/v $img sleep 60 >/dev/null 2>&1
-check "a volume in use is refused, with the reason" 1 "$(docker run --rm -v portal-smoke-own:/v $img true 2>&1 | grep -c 'in use by container portal-smoke-hold')"
-docker rm -f portal-smoke-hold >/dev/null 2>&1; docker volume rm portal-smoke-own >/dev/null 2>&1
+# A volume shared by running containers: the first one's VM has the disk
+# and passes it on to the others.
+docker volume rm portal-smoke-own >/dev/null 2>&1
+docker run -d --name portal-smoke-hold -v portal-smoke-own:/v:ro $img sleep 300 >/dev/null 2>&1
+docker run -d --name portal-smoke-peer -v portal-smoke-own:/data $img sleep 300 >/dev/null 2>&1
+check "a second container mounts a volume in use" "9p" "$(docker exec portal-smoke-peer sh -c 'grep " /data " /proc/mounts | cut -d" " -f3' 2>/dev/null)"
+docker exec portal-smoke-peer sh -c 'echo shared > /data/f; mkdir /data/d; ln -s f /data/link; ln /data/f /data/hard; chown 1000:1000 /data/d; chmod 750 /data/d' >/dev/null 2>&1
+check "what one writes the other reads" "shared shared 1000:1000 750 2" "$(docker exec portal-smoke-hold sh -c 'echo $(cat /v/f) $(cat /v/link) $(stat -c "%u:%g %a" /v/d) $(stat -c %h /v/hard)' 2>/dev/null)"
+check "read-only for one, writable for another" "shared" "$(docker exec portal-smoke-hold sh -c 'echo x > /v/f' >/dev/null 2>&1; docker exec portal-smoke-peer cat /data/f 2>/dev/null)"
+check "a file made by a user is theirs" "1000:1000" "$(docker exec portal-smoke-peer sh -c 'chmod 777 /data' >/dev/null 2>&1; docker exec -u 1000:1000 portal-smoke-peer sh -c 'echo mine > /data/mine' >/dev/null 2>&1; docker exec portal-smoke-hold stat -c '%u:%g' /v/mine 2>/dev/null)"
+check "another user cannot write a private folder" "refused" "$(docker exec -u 2000:2000 portal-smoke-peer sh -c 'echo x > /data/d/x' >/dev/null 2>&1 && echo written || echo refused)"
+check "a large file arrives whole" "$(docker exec portal-smoke-peer sh -c 'dd if=/dev/urandom of=/data/big bs=1M count=24 2>/dev/null; md5sum < /data/big' 2>/dev/null)" "$(docker run --rm -v portal-smoke-own:/third $img sh -c 'md5sum < /third/big' 2>/dev/null)"
+check "rename, remove and list" "d hard link mine moved" "$(docker exec portal-smoke-peer sh -c 'mv /data/f /data/moved; rm /data/big; ls /data | tr "\n" " " | sed "s/ $//"' 2>/dev/null)"
+docker exec -d portal-smoke-peer sh -c 'flock /data/moved sleep 3' >/dev/null 2>&1; sleep 1
+check "a file lock holds across containers" "busy" "$(docker run --rm -v portal-smoke-own:/v $img sh -c 'flock -n /v/moved true && echo free || echo busy' 2>/dev/null)"
+check "a volume in use cannot be removed" 1 "$(docker volume rm portal-smoke-own 2>&1 | grep -c 'in use')"
+# The container whose VM has the disk ends first: the others keep the volume.
+docker rm -f portal-smoke-hold >/dev/null 2>&1
+check "it outlives the container that had it first" "shared" "$(docker exec portal-smoke-peer cat /data/moved 2>/dev/null)"
+check "the VM that serves it stays, and only that" 2 "$($P ls | grep -c minimal)"
+check "a container started now still gets it" "shared" "$(docker run --rm -v portal-smoke-own:/v $img cat /v/moved 2>/dev/null)"
+docker exec portal-smoke-peer sh -c 'echo last > /data/last' >/dev/null 2>&1
+docker rm -f portal-smoke-peer >/dev/null 2>&1
+check "the last one to leave takes that VM along" 0 "$($P ls | grep -c minimal)"
+check "everything written is on the disk afterwards" "last shared" "$(docker run --rm -v portal-smoke-own:/v $img sh -c 'echo $(cat /v/last) $(cat /v/moved)' 2>/dev/null)"
+# A container that restarts while its old VM still serves the volume.
+docker run -d --name portal-smoke-hold -v portal-smoke-own:/v $img sh -c 'echo run >> /root/runs; sleep 300' >/dev/null 2>&1
+docker run -d --name portal-smoke-peer -v portal-smoke-own:/data $img sleep 300 >/dev/null 2>&1
+docker restart -t 1 portal-smoke-hold >/dev/null 2>&1
+check "the first container restarts beside its old VM" "2 9p" "$(docker exec portal-smoke-hold sh -c 'echo $(wc -l < /root/runs) $(grep " /v " /proc/mounts | cut -d" " -f3)' 2>/dev/null)"
+docker rm -f portal-smoke-hold portal-smoke-peer >/dev/null 2>&1
+check "no VM is left behind" 0 "$($P ls | grep -c minimal)"
+docker volume rm portal-smoke-own >/dev/null 2>&1
 check "tmpfs" 1 "$(docker run --rm --tmpfs /scratch $img sh -c 'mount | grep -c "on /scratch type tmpfs"' 2>/dev/null)"
 check "--add-host and host.docker.internal" 2 "$(docker run --rm --add-host legacy:10.1.2.3 $img sh -c 'grep -cE "^10.1.2.3 legacy$|host.docker.internal" /etc/hosts' 2>/dev/null)"
 docker run -d --name portal-smoke-health --health-cmd 'test -f /ok' --health-interval 1s --health-retries 2 $img sh -c 'sleep 6; touch /ok; sleep 60' >/dev/null 2>&1

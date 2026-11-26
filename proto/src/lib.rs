@@ -15,6 +15,13 @@
 //! Or with CONNECT, whose payload names a socket inside the guest
 //! (`unix:/path` or `tcp:host:port`). After the EXIT 0 reply the stream is a
 //! raw byte tunnel to that socket, with no further framing.
+//!
+//! Two more CONNECT targets pass a volume from the VM that holds its disk
+//! to another: `volume:/path` makes the stream a 9P2000.L connection to a
+//! file server for that folder, and `mount:ro|rw:/path` has the guest mount
+//! at that path whatever file server the stream leads to. The host joins
+//! one stream of each kind. `mounted\n<path>` (CONTROL) then waits for the
+//! mount and reports how it went.
 
 use std::io::{self, Read, Write};
 
@@ -31,6 +38,10 @@ pub const PROXY_PORT: u32 = 1026;
 pub const MEMORY_PORT: u32 = 1027;
 /// Where the guest agent offers that proxy to programs, on 127.0.0.1.
 pub const GUEST_PROXY_PORT: u16 = 3128;
+
+/// Where the guest first mounts volume disk number N: this, then N. A
+/// read-only volume stays mounted here, writable, to be served from.
+pub const VOLUME_STAGE: &str = "/run/portal-volume-";
 
 pub const EXEC: u8 = 1;
 pub const STDIN: u8 = 2;
