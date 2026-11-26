@@ -456,8 +456,39 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
         let _ = std::fs::create_dir_all("/etc");
         return std::fs::write("/etc/hosts", content).map(|()| Vec::new()).map_err(|e| format!("hosts: {e}"));
     }
+    // stat\n<path>: what is at a path, for `docker cp`: "<size> <mode,
+    // octal> <modified, seconds> <link target>", or nothing if it is absent.
+    if let Some(path) = command.strip_prefix("stat\n") {
+        use std::os::unix::fs::MetadataExt;
+        return Ok(match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let target = std::fs::read_link(path).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
+                format!("{} {:o} {} {target}", meta.size(), meta.mode(), meta.mtime()).into_bytes()
+            }
+            Err(_) => Vec::new(),
+        });
+    }
     let mut words = command.split_whitespace();
     match words.next() {
+        // Make the root filesystem read-only. The files Portal keeps
+        // current for the container move to memory first and are bound
+        // back into place, so they stay writable.
+        Some("readonly") => {
+            let _ = std::fs::create_dir_all("/run/portal-etc");
+            for name in ["hosts", "resolv.conf"] {
+                let (file, kept) = (format!("/etc/{name}"), format!("/run/portal-etc/{name}"));
+                let _ = std::fs::write(&kept, std::fs::read(&file).unwrap_or_default());
+                if !std::path::Path::new(&file).exists() {
+                    let _ = File::create(&file);
+                }
+                unsafe { libc::mount(cstr(&kept).as_ptr(), cstr(&file).as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+            }
+            let flags = libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME;
+            match unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), flags, std::ptr::null()) } {
+                0 => Ok(Vec::new()),
+                _ => Err(format!("readonly: {}", std::io::Error::last_os_error())),
+            }
+        }
         Some("address") => Ok(std::fs::read("/run/portal-address").unwrap_or_default()),
         Some("gateway") => Ok(gateway().unwrap_or_default().into_bytes()),
         // ifaddr <interface> <ipv4> <netmask>: give an interface a static address.

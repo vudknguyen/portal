@@ -22,8 +22,8 @@
 //! image, once per image, cached under `$PORTAL_HOME/oci/<image id>/`. Each
 //! container gets a copy-on-write clone of that disk on its first start.
 //!
-//! Not done yet: a read-only root filesystem, copying files in and out,
-//! `top`, `pause` and `stats`, and joining a network while running.
+//! Not done yet: `top`, `pause` and `stats`, copying files to or from a
+//! stopped container, and joining a network while running.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -1231,6 +1231,9 @@ impl Api {
         }
 
         self.refresh_hosts_with(Some((&id, &sandbox, &gateway)));
+        if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
+            client::control(&sandbox, "readonly").map_err(|e| abandon(e))?;
+        }
 
         // The container's main process.
         let request = proto::ExecRequest {
@@ -1775,6 +1778,51 @@ fn respond(mut out: &UnixStream, status: u16, content_type: &str, body: &[u8], h
     out.write_all(&reply).is_ok()
 }
 
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            match i <= chunk.len() {
+                true => out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
+/// The body of a request, whichever way its length was given, up to `limit`.
+fn read_body(req: &Request, reader: &mut BufReader<UnixStream>, limit: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    if req.header("Transfer-Encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            let size = usize::from_str_radix(line.trim().split(';').next()?, 16).ok()?;
+            if body.len() + size > limit {
+                return None;
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            reader.read_exact(&mut body[start..]).ok()?;
+            let mut end = [0u8; 2];
+            reader.read_exact(&mut end).ok()?;
+            if size == 0 {
+                return Some(body);
+            }
+        }
+    }
+    let length = req.header("Content-Length").and_then(|l| l.parse::<usize>().ok()).unwrap_or(0);
+    if length > limit {
+        return None;
+    }
+    body.resize(length, 0);
+    reader.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
 /// Head of a response whose body is a stream that ends when we close.
 fn respond_stream(mut out: &UnixStream, upgrade: bool, content_type: &str) -> bool {
     let head = if upgrade {
@@ -1978,6 +2026,97 @@ impl Api {
         Done::Closed
     }
 
+    /// `docker cp`: describe a path in a running container (HEAD), send it
+    /// as a tar archive (GET), or unpack one into a folder (PUT). The
+    /// archive is made and unpacked by the container's own `tar`, run as
+    /// root, so an image without one cannot be copied to or from.
+    fn archive(&self, req: &Request, key: &str, mut reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+        let fail = |status: u16, why: String, reader| (Done::Reply(status, json!({ "message": why })), Some(reader));
+        let path = req.query.get("path").cloned().unwrap_or_default();
+        // The body of a PUT has to be taken off the connection whatever happens next.
+        let sent = match req.method.as_str() {
+            "PUT" => match read_body(req, &mut reader, 512 << 20) {
+                Some(body) => body,
+                None => return (Done::Closed, None),
+            },
+            _ => Vec::new(),
+        };
+        let found = {
+            let inner = self.inner.lock().unwrap();
+            inner.resolve(key).map(|id| inner.containers[&id].sandbox.clone())
+        };
+        let sandbox = match found {
+            None => return fail(404, format!("No such container: {key}"), reader),
+            Some(None) => return fail(409, "Portal copies files to and from a container only while it is running".into(), reader),
+            Some(Some(sandbox)) => sandbox,
+        };
+        if !path.starts_with('/') || path.contains('\n') {
+            return fail(400, format!("invalid path: {path}"), reader);
+        }
+        let stat = |path: &str| client::control_reply(&sandbox, &format!("stat\n{path}")).map(|reply| String::from_utf8_lossy(&reply).into_owned());
+        let described = match stat(&path) {
+            Ok(text) if !text.is_empty() => text,
+            Ok(_) => return fail(404, format!("Could not find the file {path} in container {key}"), reader),
+            Err(e) => return fail(500, e, reader),
+        };
+        if !["/bin/tar", "/usr/bin/tar", "/usr/local/bin/tar", "/sbin/tar"].iter().any(|tar| stat(tar).is_ok_and(|t| !t.is_empty())) {
+            return fail(501, "this container's image has no tar program, which Portal needs to copy files".into(), reader);
+        }
+        let run = |argv: &[&str], input: Option<Vec<u8>>, mut output: &UnixStream| {
+            let request = proto::ExecRequest { argv: argv.iter().map(|word| word.to_string()).collect(), ..Default::default() };
+            let input = input.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Box<dyn Read + Send>);
+            let mut errors = Vec::new();
+            let code = client::exec(&sandbox, &request, input, Some(Duration::from_secs(600)), |kind, data| match kind {
+                proto::STDOUT => drop(output.write_all(data)),
+                _ => errors.extend_from_slice(&data[..data.len().min(4096usize.saturating_sub(errors.len()))]),
+            });
+            (code, String::from_utf8_lossy(&errors).trim().to_string())
+        };
+        if req.method == "PUT" {
+            return match run(&["tar", "-xf", "-", "-C", &path], Some(sent), reader.get_ref()) {
+                (Ok(0), _) => (Done::Reply(200, Value::Null), Some(reader)),
+                (Ok(_), why) => fail(400, format!("cannot unpack into {path}: {why}"), reader),
+                (Err(e), _) => fail(500, e, reader),
+            };
+        }
+        // Docker's description of the path: Go's file mode, which keeps the
+        // permission bits and flags folders and links in its top bits.
+        let mut fields = described.splitn(4, ' ');
+        let mut number = |radix| fields.next().and_then(|field| u64::from_str_radix(field, radix).ok()).unwrap_or(0);
+        let (size, unix_mode, modified) = (number(10), number(8), number(10));
+        let link = fields.next().unwrap_or("");
+        let trimmed = path.trim_end_matches('/');
+        let (parent, name) = match trimmed.rsplit_once('/') {
+            Some((parent, name)) if !name.is_empty() => (if parent.is_empty() { "/" } else { parent }, name),
+            _ => ("/", "."),
+        };
+        let kind = match unix_mode & 0o170000 {
+            0o040000 => 1u64 << 31,
+            0o120000 => 1 << 27,
+            _ => 0,
+        };
+        let description = json!({
+            "name": if name == "." { "/" } else { name }, "size": size, "mode": (unix_mode & 0o777) | kind,
+            "mtime": rfc3339(UNIX_EPOCH + Duration::from_secs(modified)), "linkTarget": link,
+        });
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\nContent-Type: application/x-tar\r\nX-Docker-Container-Path-Stat: {}\r\n{}\r\n",
+            base64(description.to_string().as_bytes()),
+            if req.method == "HEAD" { "Content-Length: 0\r\n" } else { "Connection: close\r\n" },
+        );
+        if reader.get_ref().write_all(head.as_bytes()).is_err() {
+            return (Done::Closed, None);
+        }
+        if req.method == "HEAD" {
+            return (Done::Reply(0, Value::Null), Some(reader));
+        }
+        let (code, why) = run(&["tar", "-cf", "-", "-C", parent, name], None, reader.get_ref());
+        if code != Ok(0) {
+            eprintln!("[docker] archive of {path}: {code:?} {why}");
+        }
+        (Done::Closed, None)
+    }
+
     fn route(self: &Arc<Self>, req: &Request, body: Value, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
         let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
         let method = req.method.as_str();
@@ -2046,6 +2185,7 @@ impl Api {
                 self.refresh_hosts();
                 Ok((204, Value::Null))
             }),
+            ("HEAD" | "GET" | "PUT", ["containers", key, "archive"]) => return self.archive(req, key, reader),
             ("POST", ["containers", key, "kill"]) => {
                 self.signal(key, req.query.get("signal").map_or(libc::SIGKILL, |s| signal_number(s)))
             }
@@ -2238,7 +2378,7 @@ fn connection(api: Arc<Api>, stream: UnixStream) {
         // passed through is streamed, body and all, without being read.
         let local = !matches!(req.path.trim_matches('/').split('/').next(), Some("images" | "build" | "session" | "grpc" | "auth" | "distribution" | "commit" | "system" | "plugins" | "swarm" | "nodes" | "services" | "tasks" | "secrets" | "configs"));
         let mut body = Value::Null;
-        if local {
+        if local && !req.path.ends_with("/archive") {
             let length = req.header("Content-Length").and_then(|l| l.parse::<usize>().ok()).unwrap_or(0);
             if length > 16 << 20 {
                 return;

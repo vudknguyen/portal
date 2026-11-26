@@ -125,6 +125,21 @@ check "restart policy: a stopped container stays stopped" "exited" "$(docker ins
 docker rm -f portal-smoke-always >/dev/null 2>&1
 check "a failed start of a --rm container ends, and removes it" "125 0" "$(docker run --rm --name portal-smoke-bad -v /etc/hosts:relative $img true >/dev/null 2>&1; echo "$? $(docker ps -aq --filter name=portal-smoke-bad | wc -l | tr -d ' ')")"
 
+# A read-only root, and copying files in and out.
+check "read-only root: the root refuses writes, tmpfs takes them" "tmpfs" "$(docker run --rm --read-only --tmpfs /scratch $img sh -c 'touch /x 2>/dev/null && echo root; touch /scratch/x && echo tmpfs' 2>/dev/null)"
+docker run -d --name portal-smoke-ro --read-only $img sleep 60 >/dev/null 2>&1
+docker run -d --name portal-smoke-cp $img sleep 60 >/dev/null 2>&1
+sleep 1
+check "read-only root: other containers' names still arrive" 1 "$(docker exec portal-smoke-ro grep -c portal-smoke-cp /etc/hosts 2>/dev/null)"
+mkdir -p "$work/tree/sub"; echo top > "$work/tree/a"; echo deep > "$work/tree/sub/b"; ln -s a "$work/tree/link"
+docker cp "$work/tree" portal-smoke-cp:/tmp/ >/dev/null 2>&1
+check "docker cp into a container: files, folders and links" "top deep a" "$(docker exec portal-smoke-cp sh -c 'cat /tmp/tree/a /tmp/tree/sub/b; readlink /tmp/tree/link' 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+docker exec portal-smoke-cp sh -c 'echo changed > /tmp/tree/sub/b' >/dev/null 2>&1
+docker cp portal-smoke-cp:/tmp/tree "$work/back" >/dev/null 2>&1
+check "docker cp out of a container" "changed a" "$(cat "$work/back/sub/b" 2>/dev/null) $(readlink "$work/back/link" 2>/dev/null)"
+check "docker cp of a missing path says so" 1 "$(docker cp portal-smoke-cp:/no/such "$work/x" 2>&1 | grep -c 'Could not find the file')"
+docker rm -f portal-smoke-ro portal-smoke-cp >/dev/null 2>&1
+
 $P docker down
 check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^docker.sock$')"
 check "docker down leaves no VM running" 0 "$($P ls | grep -c running)"
