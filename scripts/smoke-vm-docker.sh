@@ -159,7 +159,7 @@ check "a failed start of a --rm container ends, and removes it" "125 0" "$(docke
 check "read-only root: the root refuses writes, tmpfs takes them" "tmpfs" "$(docker run --rm --read-only --tmpfs /scratch $img sh -c 'touch /x 2>/dev/null && echo root; touch /scratch/x && echo tmpfs' 2>/dev/null)"
 check "read-only root: no remount, no write to the disk as a device, no kernel hook" "held" "$(docker run --rm --read-only $img sh -c 'mount -o remount,rw /; touch /x && echo remounted; mknod /tmp/disk b 254 0; echo x | dd of=/tmp/disk conv=notrunc && echo raw; echo x | dd of=/dev/vda conv=notrunc && echo device; echo "|/bin/sh" > /proc/sys/kernel/core_pattern && echo hook; echo held' 2>/dev/null)"
 docker volume create portal-smoke-rov >/dev/null 2>&1
-check "read-only volume: no writable way around" "0 held" "$(docker run --rm -v portal-smoke-rov:/data:ro $img sh -c 'touch /data/x && echo written; mount -o remount,rw /data && echo remounted; echo "$(grep -c portal-volume /proc/mounts) held"' 2>/dev/null)"
+check "read-only volume: no writable way around" "0 held" "$(docker run --rm -v portal-smoke-rov:/data:ro $img sh -c 'touch /data/x && echo written; mount -o remount,rw /data && echo remounted; echo x | dd of=/dev/vdb conv=notrunc && echo device; mknod /tmp/disk b 254 16 && echo x | dd of=/tmp/disk conv=notrunc && echo raw; dd if=/dev/vdb of=/dev/null count=1 && echo read; echo "$(grep -c portal-volume /proc/mounts) held"' 2>/dev/null)"
 docker volume rm portal-smoke-rov >/dev/null 2>&1
 
 # Capabilities: Docker's default set, changed by --cap-add and --cap-drop.

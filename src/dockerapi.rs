@@ -1364,12 +1364,13 @@ impl Api {
         }
 
         self.refresh_hosts_with(Some((&id, &sandbox, &gateway)));
+        if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
+            client::control(&sandbox, "readonly").map_err(|e| abandon(e))?;
+        }
+        // Last of the setup: after it the VM's disks cannot be opened.
         let caps = capabilities(host_config).map_err(|e| abandon(e))?;
         if caps.is_some() {
             client::control(&sandbox, "confine").map_err(|e| abandon(e))?;
-        }
-        if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
-            client::control(&sandbox, "readonly").map_err(|e| abandon(e))?;
         }
 
         // The container's main process.
@@ -2229,12 +2230,12 @@ impl Api {
         };
         let found = {
             let inner = self.inner.lock().unwrap();
-            inner.resolve(key).map(|id| inner.containers[&id].sandbox.clone())
+            inner.resolve(key).map(|id| inner.containers[&id].sandbox.clone().map(|sandbox| (sandbox, caps_of(&inner.containers[&id]))))
         };
-        let sandbox = match found {
+        let (sandbox, caps) = match found {
             None => return fail(404, format!("No such container: {key}"), reader),
             Some(None) => return fail(409, "Portal copies files to and from a container only while it is running".into(), reader),
-            Some(Some(sandbox)) => sandbox,
+            Some(Some(found)) => found,
         };
         if !path.starts_with('/') || path.contains('\n') {
             return fail(400, format!("invalid path: {path}"), reader);
@@ -2249,7 +2250,8 @@ impl Api {
             return fail(501, "this container's image has no tar program, which Portal needs to copy files".into(), reader);
         }
         let run = |argv: &[&str], input: Option<Vec<u8>>, mut output: &UnixStream| {
-            let request = proto::ExecRequest { argv: argv.iter().map(|word| word.to_string()).collect(), ..Default::default() };
+            // The container's own tar, with no more rights than the container has.
+            let request = proto::ExecRequest { argv: argv.iter().map(|word| word.to_string()).collect(), caps, ..Default::default() };
             let input = input.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Box<dyn Read + Send>);
             let mut errors = Vec::new();
             let code = client::exec(&sandbox, &request, input, Some(Duration::from_secs(600)), |kind, data| match kind {

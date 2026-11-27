@@ -594,7 +594,7 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
                     return Err(format!("confine {}: {}", path.to_string_lossy(), std::io::Error::last_os_error()));
                 }
             }
-            Ok(Vec::new())
+            deny_disks().map(|()| Vec::new())
         }
         Some("address") => Ok(std::fs::read("/run/portal-address").unwrap_or_default()),
         Some("gateway") => Ok(gateway().unwrap_or_default().into_bytes()),
@@ -637,6 +637,60 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             }
         }
         _ => Err(format!("unknown control command: {command}")),
+    }
+}
+
+/// From here on no program in the VM can open a disk, whatever its user:
+/// a container must not write to its read-only root or volume as a device.
+/// Device files can still be made (as Docker allows); those for disks open
+/// nothing. Lifting this takes a capability containers are not given.
+///
+/// It is a filter on device access for every process, which the kernel
+/// takes as a small program: allow unless a block device is being opened.
+fn deny_disks() -> Result<(), String> {
+    // struct bpf_insn: code, registers (source in the high half), offset, value.
+    const fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+        let (o, i) = (off.to_le_bytes(), imm.to_le_bytes());
+        [code, src << 4 | dst, o[0], o[1], i[0], i[1], i[2], i[3]]
+    }
+    let program = [
+        insn(0x61, 2, 1, 0, 0),      // r2 = access_type: access << 16 | device type
+        insn(0xbf, 3, 2, 0, 0),      // r3 = r2
+        insn(0x57, 3, 0, 0, 0xffff), // r3 = device type
+        insn(0x55, 3, 0, 5, 1),      // not a block device: allow
+        insn(0x77, 2, 0, 0, 16),     // r2 = access
+        insn(0x57, 2, 0, 0, 2 | 4),  // reading or writing?
+        insn(0x15, 2, 0, 2, 0),      // neither (making the file): allow
+        insn(0xb7, 0, 0, 0, 0),      // deny
+        insn(0x95, 0, 0, 0, 0),
+        insn(0xb7, 0, 0, 0, 1),      // allow
+        insn(0x95, 0, 0, 0, 0),
+    ];
+    const BPF_PROG_LOAD: libc::c_long = 5;
+    const BPF_PROG_ATTACH: libc::c_long = 8;
+    const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+    const BPF_CGROUP_DEVICE: u32 = 6;
+    let os_err = |what: &str| format!("confine: {what}: {}", std::io::Error::last_os_error());
+    // union bpf_attr, as far as each command reads it.
+    let mut attr = [0u8; 128];
+    attr[0..4].copy_from_slice(&BPF_PROG_TYPE_CGROUP_DEVICE.to_le_bytes());
+    attr[4..8].copy_from_slice(&(program.len() as u32).to_le_bytes());
+    attr[8..16].copy_from_slice(&(program.as_ptr() as u64).to_le_bytes());
+    attr[16..24].copy_from_slice(&(c"GPL".as_ptr() as u64).to_le_bytes());
+    attr[68..72].copy_from_slice(&BPF_CGROUP_DEVICE.to_le_bytes());
+    let loaded = unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_LOAD, attr.as_ptr(), attr.len()) };
+    if loaded < 0 {
+        return Err(os_err("device filter"));
+    }
+    let loaded = unsafe { File::from_raw_fd(loaded as RawFd) };
+    let everyone = File::open("/sys/fs/cgroup").map_err(|e| format!("confine: {e}"))?;
+    let mut attr = [0u8; 16];
+    attr[0..4].copy_from_slice(&(everyone.as_raw_fd() as u32).to_le_bytes());
+    attr[4..8].copy_from_slice(&(loaded.as_raw_fd() as u32).to_le_bytes());
+    attr[8..12].copy_from_slice(&BPF_CGROUP_DEVICE.to_le_bytes());
+    match unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_ATTACH, attr.as_ptr(), attr.len()) } {
+        0 => Ok(()),
+        _ => Err(os_err("attach device filter")),
     }
 }
 
