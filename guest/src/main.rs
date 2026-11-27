@@ -596,6 +596,8 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             }
             deny_disks().map(|()| Vec::new())
         }
+        Some("stats") => Ok(usage().into_bytes()),
+        Some("top") => Ok(processes().into_iter().map(|p| p.line()).collect::<String>().into_bytes()),
         Some("address") => Ok(std::fs::read("/run/portal-address").unwrap_or_default()),
         Some("gateway") => Ok(gateway().unwrap_or_default().into_bytes()),
         // ifaddr <interface> <ipv4> <netmask>: give an interface a static address.
@@ -638,6 +640,127 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
         }
         _ => Err(format!("unknown control command: {command}")),
     }
+}
+
+/// A process as `docker top` lists it.
+struct Process {
+    user: String,
+    pid: u32,
+    parent: u32,
+    /// Share of one CPU used over its life, in percent.
+    cpu: u64,
+    /// When it started, in seconds since 1970.
+    started: u64,
+    /// The terminal's device number, 0 for none.
+    terminal: u64,
+    cpu_secs: u64,
+    command: String,
+}
+
+impl Process {
+    fn line(&self) -> String {
+        let Process { user, pid, parent, cpu, started, terminal, cpu_secs, command } = self;
+        format!("{user}\t{pid}\t{parent}\t{cpu}\t{started}\t{terminal}\t{cpu_secs}\t{command}\n")
+    }
+}
+
+/// The container's processes: every one in the VM but the kernel's own
+/// threads and this agent.
+fn processes() -> Vec<Process> {
+    use std::os::unix::fs::MetadataExt;
+    const KERNEL_THREAD: u64 = 0x0020_0000;
+    const TICKS: u64 = 100;
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let booted = read("/proc/stat").lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok()).unwrap_or(0);
+    let up = read("/proc/uptime").split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let passwd = read("/etc/passwd");
+    let agent = std::fs::metadata("/proc/self/exe").ok();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+        // The agent, and its copies that serve one request each.
+        if std::fs::metadata(format!("/proc/{pid}/exe")).is_ok_and(|exe| agent.as_ref().is_some_and(|a| (a.dev(), a.ino()) == (exe.dev(), exe.ino()))) {
+            continue;
+        }
+        // "pid (name) state parent ...": the name may hold anything, so the
+        // numbers are counted from the last bracket.
+        let stat = read(&format!("/proc/{pid}/stat"));
+        let Some((head, rest)) = stat.rsplit_once(") ") else { continue };
+        let fields: Vec<u64> = rest.split(' ').skip(1).map(|f| f.trim().parse().unwrap_or(0)).collect();
+        if fields.len() < 19 || fields[5] & KERNEL_THREAD != 0 {
+            continue;
+        }
+        let (ticks, since_boot) = (fields[10] + fields[11], fields[18] / TICKS);
+        let uid = entry.metadata().map(|m| m.uid()).unwrap_or(0);
+        let user = passwd
+            .lines()
+            .map(|l| l.split(':').collect::<Vec<_>>())
+            .find(|f| f.len() >= 3 && f[2].parse() == Ok(uid))
+            .map_or(uid.to_string(), |f| f[0].to_string());
+        let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let mut command: String = String::from_utf8_lossy(&words).trim_end_matches('\0').chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if command.is_empty() {
+            command = format!("[{}]", head.split_once('(').map_or("", |(_, name)| name));
+        }
+        found.push(Process {
+            user,
+            pid,
+            parent: fields[0] as u32,
+            cpu: ticks / up.saturating_sub(since_boot).max(1),
+            started: booted + since_boot,
+            terminal: fields[3],
+            cpu_secs: ticks / TICKS,
+            command,
+        });
+    }
+    found.sort_by_key(|p| p.pid);
+    found
+}
+
+/// What the VM is using, for `docker stats`, a line per kind:
+///   cpu <busy> <all> <user> <kernel> <cpus>     times in nanoseconds
+///   mem <total> <in use> <file cache>           bytes
+///   pids <count>
+///   net <interface> <received: bytes packets errors dropped> <sent: the same>
+///   disk <major> <minor> <bytes read> <bytes written>
+fn usage() -> String {
+    const TICK_NANOS: u64 = 10_000_000;
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let numbers = |text: &str| text.split_whitespace().map(|f| f.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let mut out = String::new();
+    let stat = read("/proc/stat");
+    if let Some(line) = stat.lines().next() {
+        let mut t = numbers(line.trim_start_matches("cpu"));
+        t.resize(8, 0);
+        // user, nice, system, idle, waiting, interrupts (two kinds), stolen.
+        let (user, kernel) = (t[0] + t[1], t[2] + t[5] + t[6]);
+        let busy = user + kernel + t[7];
+        let cpus = stat.lines().filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit)).count();
+        out += &format!("cpu {} {} {} {} {cpus}\n", busy * TICK_NANOS, (busy + t[3] + t[4]) * TICK_NANOS, user * TICK_NANOS, kernel * TICK_NANOS);
+    }
+    let memory = read("/proc/meminfo");
+    let kb = |name: &str| memory.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+    let total = kb("MemTotal");
+    // Memory handed back to the Mac (the balloon) is neither free nor in use.
+    let used = total.saturating_sub(kb("MemAvailable") + kb("Balloon"));
+    out += &format!("mem {} {} {}\n", total << 10, used << 10, kb("Cached") << 10);
+    out += &format!("pids {}\n", processes().len());
+    for line in read("/proc/net/dev").lines().skip(2) {
+        let Some((name, rest)) = line.split_once(':') else { continue };
+        let n = numbers(rest);
+        if name.trim() != "lo" && n.len() >= 12 {
+            out += &format!("net {} {} {} {} {} {} {} {} {}\n", name.trim(), n[0], n[1], n[2], n[3], n[8], n[9], n[10], n[11]);
+        }
+    }
+    for line in read("/proc/diskstats").lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // Whole virtual disks: vda, not vda1.
+        if f.len() >= 10 && f[2].starts_with("vd") && !f[2].ends_with(|c: char| c.is_ascii_digit()) {
+            let sectors = |i: usize| f[i].parse::<u64>().unwrap_or(0) * 512;
+            out += &format!("disk {} {} {} {}\n", f[0], f[1], sectors(5), sectors(9));
+        }
+    }
+    out
 }
 
 /// From here on no program in the VM can open a disk, whatever its user:

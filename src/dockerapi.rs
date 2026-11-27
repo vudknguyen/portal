@@ -1938,6 +1938,73 @@ fn forget(id: &str) {
     }
 }
 
+/// Docker's statistics for a container, from what its VM's agent reported
+/// (see `usage` in the guest); all zeros for an empty report.
+fn usage(report: &str) -> Value {
+    let (mut cpu, mut memory, mut pids) = ([0u64; 5], [0u64; 3], 0);
+    let (mut networks, mut disks) = (serde_json::Map::new(), Vec::new());
+    for line in report.lines() {
+        let mut words = line.split(' ');
+        let kind = words.next().unwrap_or("");
+        let name = if kind == "net" { words.next().unwrap_or("") } else { "" };
+        let n: Vec<u64> = words.map(|w| w.parse().unwrap_or(0)).collect();
+        match (kind, n.len()) {
+            ("cpu", 5) => cpu.copy_from_slice(&n),
+            ("mem", 3) => memory.copy_from_slice(&n),
+            ("pids", 1) => pids = n[0],
+            ("net", 8) => drop(networks.insert(name.to_string(), json!({
+                "rx_bytes": n[0], "rx_packets": n[1], "rx_errors": n[2], "rx_dropped": n[3],
+                "tx_bytes": n[4], "tx_packets": n[5], "tx_errors": n[6], "tx_dropped": n[7],
+            }))),
+            ("disk", 4) => {
+                disks.push(json!({ "major": n[0], "minor": n[1], "op": "read", "value": n[2] }));
+                disks.push(json!({ "major": n[0], "minor": n[1], "op": "write", "value": n[3] }));
+            }
+            _ => {}
+        }
+    }
+    json!({
+        "cpu_stats": {
+            "cpu_usage": { "total_usage": cpu[0], "usage_in_usermode": cpu[2], "usage_in_kernelmode": cpu[3] },
+            "system_cpu_usage": cpu[1], "online_cpus": cpu[4],
+            "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 },
+        },
+        // In use leaves out what the VM holds only as a cache of files.
+        "memory_stats": { "usage": memory[1], "limit": memory[0], "stats": { "file": memory[2], "inactive_file": 0 } },
+        "pids_stats": { "current": pids },
+        "blkio_stats": { "io_service_bytes_recursive": disks },
+        "networks": networks, "num_procs": 0, "storage_stats": {},
+    })
+}
+
+/// When a process started, as `ps` writes it in the Mac's time zone: the
+/// time today, the date before that.
+fn started(secs: u64) -> String {
+    let local = |secs: u64| {
+        let (at, mut parts) = (secs as libc::time_t, unsafe { std::mem::zeroed::<libc::tm>() });
+        unsafe { libc::localtime_r(&at, &mut parts) };
+        parts
+    };
+    let (then, now) = (local(secs), local(unix_secs(SystemTime::now())));
+    if (then.tm_year, then.tm_yday) == (now.tm_year, now.tm_yday) {
+        return format!("{:02}:{:02}", then.tm_hour, then.tm_min);
+    }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{}{:02}", months[then.tm_mon.clamp(0, 11) as usize], then.tm_mday)
+}
+
+/// A terminal's name from Linux's device number for it.
+fn terminal(device: u64) -> String {
+    let (major, minor) = (device >> 8 & 0xfff, device & 0xff | device >> 12 & 0xfff00);
+    match major {
+        0 => "?".into(),
+        4 => format!("tty{minor}"),
+        136..=143 => format!("pts/{}", (major - 136) * 256 + minor),
+        229 => format!("hvc{minor}"),
+        _ => format!("{major},{minor}"),
+    }
+}
+
 fn signal_number(name: &str) -> i32 {
     match name.trim_start_matches("SIG") {
         "HUP" => libc::SIGHUP,
@@ -2341,6 +2408,83 @@ impl Api {
         Done::Closed
     }
 
+    /// `docker stats`: what a container's VM is using, once or every second
+    /// until the client leaves or the container is removed. A container
+    /// that is not running reports zeros.
+    fn stats(&self, id: &str, query: &HashMap<String, String>, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+        let flag = |name: &str, default: bool| query.get(name).map_or(default, |v| v == "1" || v == "true");
+        let (stream, one_shot) = (flag("stream", true), flag("one-shot", false));
+        // (CPU use, when it was read) of the sample before, which a client
+        // needs to turn running totals into a percentage.
+        let mut before: Option<(Value, String)> = None;
+        let mut sample = || -> Option<Value> {
+            let (name, sandbox) = {
+                let inner = self.inner.lock().unwrap();
+                let c = inner.containers.get(id)?;
+                (c.name.clone(), c.sandbox.clone().filter(|_| c.status == Status::Running))
+            };
+            let used = sandbox.and_then(|sandbox| client::control_reply(&sandbox, "stats").ok()).map(|reply| String::from_utf8_lossy(&reply).into_owned());
+            let mut now = usage(used.as_deref().unwrap_or(""));
+            let read = rfc3339(SystemTime::now());
+            let (cpu, at) = before.take().unwrap_or((usage("")["cpu_stats"].clone(), "0001-01-01T00:00:00Z".into()));
+            before = used.is_some().then(|| (now["cpu_stats"].clone(), read.clone()));
+            now["precpu_stats"] = cpu;
+            now["preread"] = json!(at);
+            now["read"] = json!(read);
+            now["id"] = json!(id);
+            now["name"] = json!(format!("/{name}"));
+            Some(now)
+        };
+        if !stream {
+            // One answer; unless asked not to wait, it follows a first
+            // sample by a second so that it can carry a CPU percentage.
+            let mut first = sample();
+            if !one_shot && first.is_some() {
+                std::thread::sleep(Duration::from_secs(1));
+                first = sample();
+            }
+            return match first {
+                Some(value) => (Done::Reply(200, value), Some(reader)),
+                None => (Done::Reply(404, json!({ "message": format!("No such container: {id}") })), Some(reader)),
+            };
+        }
+        let mut out = reader.get_ref();
+        if respond_stream(out, false, "application/json") {
+            while let Some(value) = sample() {
+                if out.write_all(format!("{value}\n").as_bytes()).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        (Done::Closed, None)
+    }
+
+    /// `docker top`: the processes in a container's VM, in the columns of
+    /// `ps -ef`. Other `ps` options are not followed.
+    fn top(&self, key: &str) -> Reply {
+        let sandbox = {
+            let inner = self.inner.lock().unwrap();
+            let id = inner.resolve(key).ok_or(not_found(key))?;
+            let c = &inner.containers[&id];
+            c.sandbox.clone().filter(|_| c.status == Status::Running).ok_or((409, format!("container {key} is not running")))?
+        };
+        let listed = client::control_reply(&sandbox, "top").map_err(|e| (500, e))?;
+        let rows: Vec<Value> = String::from_utf8_lossy(&listed)
+            .lines()
+            .filter_map(|line| {
+                let f: Vec<&str> = line.splitn(8, '\t').collect();
+                let number = |i: usize| f[i].parse::<u64>().unwrap_or(0);
+                (f.len() == 8).then(|| {
+                    let spent = number(6);
+                    let time = format!("{:02}:{:02}:{:02}", spent / 3600, spent / 60 % 60, spent % 60);
+                    json!([f[0], f[1], f[2], f[3], started(number(4)), terminal(number(5)), time, f[7]])
+                })
+            })
+            .collect();
+        Ok((200, json!({ "Titles": ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"], "Processes": rows })))
+    }
+
     fn events(&self, reader: BufReader<UnixStream>) -> Done {
         let (tx, rx) = mpsc::channel::<String>();
         self.inner.lock().unwrap().events.push(tx);
@@ -2561,6 +2705,11 @@ impl Api {
                 }
                 Err(e) => Err(e),
             },
+            ("GET", ["containers", key, "stats"]) => match resolve(key) {
+                Ok(id) => return self.stats(&id, &req.query, reader),
+                Err(e) => Err(e),
+            },
+            ("GET", ["containers", key, "top"]) => self.top(key),
             ("POST", ["containers", key, "exec"]) => resolve(key).map(|container| {
                 let id = random_hex(32);
                 self.inner.lock().unwrap().execs.insert(id.clone(), ExecState { container, body, running: false, exit_code: 0, session: None });

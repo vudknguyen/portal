@@ -184,6 +184,16 @@ docker exec portal-smoke-cp sh -c 'echo changed > /tmp/tree/sub/b' >/dev/null 2>
 docker cp portal-smoke-cp:/tmp/tree "$work/back" >/dev/null 2>&1
 check "docker cp out of a container" "changed a" "$(cat "$work/back/sub/b" 2>/dev/null) $(readlink "$work/back/link" 2>/dev/null)"
 check "docker cp of a missing path says so" 1 "$(docker cp portal-smoke-cp:/no/such "$work/x" 2>&1 | grep -c 'Could not find the file')"
+
+# What a container is running and using.
+docker exec -d portal-smoke-cp sleep 77 >/dev/null 2>&1
+check "docker top lists the container's processes, and not Portal's agent" "1 0" "$(docker top portal-smoke-cp 2>/dev/null | grep -c 'sleep 77') $(docker top portal-smoke-cp 2>/dev/null | grep -c init)"
+check "docker top: who runs a process, and its parent" 1 "$(docker top portal-smoke-cp 2>/dev/null | awk '$1 == "root" && $2 > 1 && $3 > 0 && /sleep 77/' | wc -l | tr -d ' ')"
+check "docker stats: processes, and memory in use within the limit" "1 1" "$(docker stats --no-stream --format '{{.PIDs}} {{.MemPerc}}' portal-smoke-cp 2>/dev/null | awk '{ print ($1 >= 2 && $1 < 10), ($2 + 0 > 0 && $2 + 0 < 50) }')"
+check "docker stats: CPU and network counters" "1 1 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/containers/portal-smoke-cp/stats?stream=false' | python3 -c 'import json, sys; s = json.load(sys.stdin); c, p = s["cpu_stats"], s["precpu_stats"]; print(int(c["cpu_usage"]["total_usage"] >= p["cpu_usage"]["total_usage"] > 0), int(c["system_cpu_usage"] > p["system_cpu_usage"]), int(s["networks"]["eth0"]["rx_bytes"] > 0))' 2>/dev/null)"
+check "docker stats keeps reporting until the client leaves" 1 "$(curl -s -m 3.5 --unix-socket "${DOCKER_HOST#unix://}" http://d/containers/portal-smoke-cp/stats | wc -l | awk '{ print ($1 >= 3) }')"
+docker stop -t 1 portal-smoke-cp >/dev/null 2>&1
+check "a stopped container: zero stats, and top says it is not running" "0 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/containers/portal-smoke-cp/stats?stream=false&one-shot=true' | python3 -c 'import json, sys; print(json.load(sys.stdin)["memory_stats"]["usage"])' 2>/dev/null) $(docker top portal-smoke-cp 2>&1 | grep -c 'is not running')"
 docker rm -f portal-smoke-ro portal-smoke-cp >/dev/null 2>&1
 
 $P docker down
