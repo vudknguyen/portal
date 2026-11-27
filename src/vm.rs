@@ -71,14 +71,15 @@ define_class!(
         #[unsafe(method(guestDidStopVirtualMachine:))]
         fn guest_stopped(&self, _vm: &VZVirtualMachine) {
             eprintln!("[runner {}] the guest shut itself down", std::process::id());
-            println!("err guest shut down; see its console log");
+            // The daemon that started this runner may be gone by now.
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"err guest shut down; see its console log\n");
             std::process::exit(1);
         }
 
         #[unsafe(method(virtualMachine:didStopWithError:))]
         fn stopped_with_error(&self, _vm: &VZVirtualMachine, error: &NSError) {
             eprintln!("[runner {}] VM stopped with an error: {}", std::process::id(), error.localizedDescription());
-            println!("err VM stopped: {}", error.localizedDescription());
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("err VM stopped: {}\n", error.localizedDescription()).as_bytes());
             std::process::exit(1);
         }
     }

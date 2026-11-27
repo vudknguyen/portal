@@ -4,7 +4,7 @@
 //! host; the runner pipes bytes between them without parsing). Every message
 //! is a frame: `kind: u8`, `len: u32 LE`, `payload`.
 //!
-//! client -> guest: EXEC once, then STDIN (empty payload = EOF), SIGNAL and,
+//! client -> guest: EXEC once (or ATTACH, see there), then STDIN (empty payload = EOF), SIGNAL and,
 //! for a command on a terminal, RESIZE.
 //! guest -> client: STDOUT / STDERR chunks, then EXIT or ERROR.
 //!
@@ -47,6 +47,9 @@ pub const CONTROL: u8 = 4;
 pub const CONNECT: u8 = 5;
 /// New terminal size: rows then columns, each u16 LE.
 pub const RESIZE: u8 = 6;
+/// Opens a session on the command that was started with `keep`, in place
+/// of EXEC: the output held back since its last session ended comes first.
+pub const ATTACH: u8 = 7;
 pub const STDOUT: u8 = 16;
 pub const STDERR: u8 = 17;
 pub const EXIT: u8 = 18;
@@ -93,6 +96,10 @@ pub struct ExecRequest {
     /// The capabilities the command may hold, one bit per capability number.
     /// Without it the command keeps them all.
     pub caps: Option<u64>,
+    /// The command outlives its session: it runs on when the connection is
+    /// lost, and its output and exit code wait for a session that opens
+    /// with ATTACH. One command per guest can be kept.
+    pub keep: bool,
 }
 
 pub fn resize_payload(rows: u16, cols: u16) -> [u8; 4] {
@@ -139,6 +146,9 @@ impl ExecRequest {
         for n in [on, rows.into(), cols.into()] {
             b.extend_from_slice(&n.to_le_bytes());
         }
+        // Later additions: a word of flags, then what the flags announce.
+        let flags = u32::from(self.caps.is_some()) | u32::from(self.keep) << 1;
+        b.extend_from_slice(&flags.to_le_bytes());
         if let Some(caps) = self.caps {
             b.extend_from_slice(&caps.to_le_bytes());
         }
@@ -155,8 +165,12 @@ impl ExecRequest {
         let user = Some(c.string()?).filter(|s| !s.is_empty());
         let (on, rows, cols) = (c.u32()?, c.u32()? as u16, c.u32()? as u16);
         let tty = (on != 0).then_some((rows, cols));
-        let caps = c.0.first_chunk::<8>().map(|bytes| u64::from_le_bytes(*bytes));
-        (!argv.is_empty()).then_some(Self { argv, env, cwd, user, tty, caps })
+        let flags = c.u32().unwrap_or(0);
+        let caps = match flags & 1 {
+            0 => None,
+            _ => Some(u64::from_le_bytes(*c.0.first_chunk::<8>()?)),
+        };
+        (!argv.is_empty()).then_some(Self { argv, env, cwd, user, tty, caps, keep: flags & 2 != 0 })
     }
 }
 
@@ -173,6 +187,7 @@ mod tests {
             user: Some("1000:1000".into()),
             tty: Some((24, 80)),
             caps: Some(0xa80425fb),
+            keep: true,
         };
         assert_eq!(ExecRequest::decode(&req.encode()), Some(req.clone()));
         let all = ExecRequest { caps: None, ..req };

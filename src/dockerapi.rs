@@ -206,6 +206,9 @@ struct Container {
     restarts: u64,
     /// Stopped or killed on request, so its restart policy stands down.
     asked_to_stop: bool,
+    /// As an earlier daemon saved it while it ran; it may be running still
+    /// (see `Api::resume`).
+    left_running: Option<Value>,
 }
 
 fn container_dir(id: &str) -> PathBuf {
@@ -228,17 +231,27 @@ impl Container {
             "ImageConfig": self.image_config, "Created": millis(self.created), "Started": self.started.map(millis),
             "Finished": self.finished.map(millis), "ExitCode": self.exit_code,
             "Status": match self.status { Status::Created => "created", Status::Running => "running", Status::Exited => "exited" },
+            // What a later daemon needs to take a running container over.
+            "Run": match (&self.status, &self.sandbox) {
+                (Status::Running, Some(sandbox)) => json!({
+                    "Sandbox": sandbox, "Ports": self.ports, "Gateway": self.gateway, "Restarts": self.restarts,
+                    "Links": self.links.iter().map(|link| json!({
+                        "Network": link.network, "Segment": link.segment, "Address": link.address, "Aliases": link.aliases,
+                    })).collect::<Vec<_>>(),
+                }),
+                _ => Value::Null,
+            },
         });
         write_json(&container_dir(&self.id).join("config.json"), &state);
     }
 
-    /// A container as an earlier daemon left it. One it left running is no
-    /// longer: its VM went with that daemon.
+    /// A container as an earlier daemon left it. One it left running counts
+    /// as ended until `Api::resume` finds its VM still there.
     fn load(dir: &Path) -> Option<Container> {
         let state: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
         let id = state["Id"].as_str().filter(|id| dir.file_name().is_some_and(|n| n.to_string_lossy() == *id))?.to_string();
         let time = |v: &Value| v.as_u64().map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
-        let mut c = Container {
+        let c = Container {
             name: state["Name"].as_str()?.to_string(),
             body: state["Body"].clone(),
             image: state["Image"].as_str()?.to_string(),
@@ -259,15 +272,11 @@ impl Container {
             failing: 0,
             restarts: 0,
             asked_to_stop: false,
+            left_running: Some(state["Run"].clone()).filter(|_| state["Status"] == "running"),
             id,
         };
-        if c.status == Status::Exited {
+        if c.status == Status::Exited && c.left_running.is_none() {
             c.log.finish();
-        }
-        if state["Status"] == "running" {
-            c.exit_code = 255;
-            c.finished = Some(SystemTime::now());
-            c.save();
         }
         Some(c)
     }
@@ -299,12 +308,26 @@ impl Inner {
         for volume in self.attached.values_mut() {
             volume.closing |= idle.iter().any(|(sandbox, _)| *sandbox == volume.sandbox);
         }
+        self.save_volumes();
         idle
     }
 
     /// A VM is gone, and with it the volumes it had.
     fn lose_vm(&mut self, sandbox: &str) {
         self.attached.retain(|_, volume| volume.sandbox != sandbox);
+        self.save_volumes();
+    }
+
+    /// Which VM has which volume, and for whom: a later daemon that takes
+    /// running containers over needs it (see `Api::resume`).
+    fn save_volumes(&self) {
+        let volumes: serde_json::Map<String, Value> = self
+            .attached
+            .iter()
+            .filter(|(_, volume)| !volume.sandbox.is_empty())
+            .map(|(name, volume)| (name.clone(), json!({ "Sandbox": volume.sandbox, "Path": volume.path, "Users": volume.users })))
+            .collect();
+        write_json(&paths::home().join("attached.json"), &Value::Object(volumes));
     }
 
     /// Fill in the ids of the networks a container description names.
@@ -1046,6 +1069,7 @@ impl Api {
             failing: 0,
             restarts: 0,
             asked_to_stop: false,
+            left_running: None,
         };
         container.save();
         emit(&mut inner.events, "create", &container);
@@ -1299,7 +1323,7 @@ impl Api {
         let created = daemon::handle(
             &self.daemon,
             &json!({
-                "op": "create", "image": "minimal", "pool": false, "elastic_memory": true,
+                "op": "create", "image": "minimal", "pool": false, "elastic_memory": true, "keep": true,
                 "net": if network { "nat" } else { "none" }, "cpus": cpus, "mem_mb": mem_mb,
                 "boot_disk": disk, "l2": links.iter().map(|link| link.segment.as_str()).collect::<Vec<_>>(),
                 "mounts": mounts.shares, "volumes": disks, "binds": mounts.binds, "tmpfs": mounts.tmpfs,
@@ -1322,6 +1346,7 @@ impl Api {
                     volume.sandbox = sandbox.clone();
                 }
             }
+            inner.save_volumes();
             drop(inner);
             self.changed.notify_all();
         }
@@ -1381,6 +1406,8 @@ impl Api {
             user,
             tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
             caps,
+            // It runs on if this daemon goes; the next one attaches to it.
+            keep: true,
         };
         let mut session = UnixStream::connect(paths::sandbox_socket(&sandbox)).map_err(|e| abandon(e.to_string()))?;
         let mut hello = Vec::new();
@@ -1397,6 +1424,7 @@ impl Api {
                 return Err(abandon("the container was removed".into()));
             };
             c.status = Status::Running;
+            c.exit_code = 0;
             c.started = Some(SystemTime::now());
             c.finished = None;
             c.sandbox = Some(sandbox.clone());
@@ -1418,10 +1446,16 @@ impl Api {
         log.compact();
         self.clone().watch_health(id.clone());
 
-        let api = self.clone();
         let keeps_data = body["HostConfig"]["AutoRemove"].as_bool() != Some(true) || !mounts.names.is_empty();
+        self.watch(id, sandbox, reader, log, keeps_data);
+        Ok((204, Value::Null))
+    }
+
+    /// Follow a container's main process on its session: output goes to the
+    /// log, and its end is the container's.
+    fn watch(self: &Arc<Self>, id: String, sandbox: String, mut reader: UnixStream, log: Arc<Log>, keeps_data: bool) {
+        let api = self.clone();
         std::thread::spawn(move || {
-            let mut reader = reader;
             let mut payload = Vec::new();
             let mut vm_gone = false;
             let code = loop {
@@ -1447,7 +1481,102 @@ impl Api {
             }
             api.finished(&id, code, vm_gone);
         });
-        Ok((204, Value::Null))
+    }
+
+    /// Take over what an earlier daemon left running. A container's VM
+    /// outlives the daemon, and so does its main process, whose output and
+    /// exit code the guest holds back until someone attaches again.
+    fn resume(self: &Arc<Self>) {
+        let listed = daemon::handle(&self.daemon, &json!({ "op": "list" })).unwrap_or_default();
+        let mut unclaimed: Vec<String> = listed["sandboxes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|sandbox| sandbox["kept"] == true && sandbox["state"] == "running")
+            .filter_map(|sandbox| sandbox["id"].as_str().map(String::from))
+            .collect();
+        let alive = unclaimed.clone();
+        let mut watches = Vec::new();
+        let idle = {
+            let mut inner = self.inner.lock().unwrap();
+            let left: Vec<(String, Value)> = inner.containers.values_mut().filter_map(|c| Some((c.id.clone(), c.left_running.take()?))).collect();
+            for (id, run) in left {
+                let c = inner.containers.get_mut(&id).unwrap();
+                let sandbox = run["Sandbox"].as_str().unwrap_or("").to_string();
+                let session = Some(&sandbox).filter(|sandbox| alive.contains(sandbox)).and_then(|sandbox| {
+                    let mut session = UnixStream::connect(paths::sandbox_socket(sandbox)).ok()?;
+                    let mut hello = Vec::new();
+                    proto::write_frame(&mut hello, proto::ATTACH, &[]).unwrap();
+                    session.write_all(&hello).ok()?;
+                    Some((session.try_clone().ok()?, session))
+                });
+                let Some((reader, session)) = session else {
+                    // Its VM went with the daemon, or since.
+                    c.exit_code = 255;
+                    c.finished = Some(SystemTime::now());
+                    c.log.finish();
+                    c.save();
+                    continue;
+                };
+                eprintln!("[docker] container {} is still running", c.name);
+                unclaimed.retain(|other| *other != sandbox);
+                c.status = Status::Running;
+                c.sandbox = Some(sandbox.clone());
+                c.session = Some(session);
+                c.ports = run["Ports"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|port| Some((port[0].as_str()?.to_string(), port[1].as_u64()? as u16)))
+                    .collect();
+                c.gateway = run["Gateway"].as_str().unwrap_or("").to_string();
+                c.restarts = run["Restarts"].as_u64().unwrap_or(0);
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                c.links = run["Links"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|link| Link {
+                        network: text(&link["Network"]),
+                        segment: text(&link["Segment"]),
+                        address: text(&link["Address"]),
+                        aliases: link["Aliases"].as_array().into_iter().flatten().map(text).collect(),
+                    })
+                    .collect();
+                c.health = if probe_of(c).is_some() { "starting".into() } else { String::new() };
+                watches.push((id, sandbox, reader, c.log.clone()));
+            }
+            // The volumes those VMs have, for the containers still there.
+            let saved: Value = std::fs::read(paths::home().join("attached.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            for (name, volume) in saved.as_object().into_iter().flatten() {
+                let sandbox = volume["Sandbox"].as_str().unwrap_or("").to_string();
+                if !alive.contains(&sandbox) {
+                    continue;
+                }
+                let users = volume["Users"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|user| user.as_str().map(String::from))
+                    .filter(|user| inner.containers.get(user).is_some_and(|c| c.status == Status::Running))
+                    .collect();
+                unclaimed.retain(|other| *other != sandbox);
+                let path = volume["Path"].as_str().unwrap_or("").to_string();
+                inner.attached.insert(name.clone(), Attached { sandbox, path, users, closing: false });
+            }
+            // A VM that only passed volumes on, to containers now gone.
+            inner.leave_volumes("")
+        };
+        for (id, sandbox, reader, log) in watches {
+            self.watch(id.clone(), sandbox, reader, log, true);
+            self.clone().watch_health(id);
+        }
+        self.retire(idle);
+        // VMs of containers that never got as far as running.
+        for sandbox in unclaimed {
+            let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
+        }
+        self.refresh_hosts();
     }
 
     /// Destroy VMs whose volumes nothing uses any more (see `Attached`),
@@ -1578,7 +1707,7 @@ impl Api {
                 })
             };
             let Some((sandbox, env, cwd, user, caps)) = found else { return };
-            let request = proto::ExecRequest { argv: probe.argv.clone(), env, cwd: Some(cwd), user, tty: None, caps };
+            let request = proto::ExecRequest { argv: probe.argv.clone(), env, cwd: Some(cwd), user, tty: None, caps, keep: false };
             let passed = client::exec(&sandbox, &request, None, Some(probe.timeout), |_, _| {}) == Ok(0);
             let mut inner = self.inner.lock().unwrap();
             let Some(c) = inner.containers.get_mut(&id).filter(|c| this_run(c)) else { return };
@@ -1832,7 +1961,19 @@ fn remote_volume(remote: &Remote, sandbox: &str) -> Result<(), String> {
     let serving = client::tunnel(&remote.sandbox, &format!("volume:{}", remote.source)).map_err(why)?;
     let mode = if remote.read_only { "ro" } else { "rw" };
     let mounting = client::tunnel(sandbox, &format!("mount:{mode}:{}", remote.target)).map_err(why)?;
-    std::thread::spawn(move || crate::runner::pipe(File::from(OwnedFd::from(mounting)), File::from(OwnedFd::from(serving))));
+    // The two are joined by a process of their own, which a daemon that
+    // goes away leaves behind: the mount lasts as long as both VMs do.
+    use std::os::unix::process::CommandExt;
+    let mut join = std::process::Command::new(std::env::current_exe().map_err(|e| why(e.to_string()))?);
+    join.arg("pipe").stdin(OwnedFd::from(mounting)).stdout(OwnedFd::from(serving)).stderr(std::process::Stdio::null());
+    unsafe {
+        join.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    let mut join = join.spawn().map_err(|e| why(e.to_string()))?;
+    std::thread::spawn(move || join.wait());
     client::control(sandbox, &format!("mounted\n{}", remote.target))
 }
 
@@ -2153,6 +2294,7 @@ impl Api {
             tty: tty.then(|| console_size(&config["ConsoleSize"])),
             // `exec --privileged` lifts the container's limits for one command.
             caps: caps.filter(|_| config["Privileged"].as_bool() != Some(true)),
+            keep: false,
         };
         let detach = body["Detach"].as_bool() == Some(true);
         let wants_input = config["AttachStdin"].as_bool() == Some(true) && !detach;
@@ -2619,6 +2761,7 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
                 converting: Mutex::new(()),
             });
             api.inner.lock().unwrap().load();
+            api.resume();
             // Stop the image engine once nothing has used it for a while.
             let idle = api.clone();
             std::thread::spawn(move || loop {
@@ -2677,6 +2820,7 @@ pub fn stop() -> Value {
     // Normally none is left: the last container to stop takes the VM that
     // served it a volume along.
     let kept: Vec<Attached> = api.inner.lock().unwrap().attached.drain().map(|(_, volume)| volume).collect();
+    api.inner.lock().unwrap().save_volumes();
     api.retire(kept.into_iter().filter(|volume| !volume.sandbox.is_empty()).map(|volume| (volume.sandbox, vec![volume.path])).collect());
     api.engine_stop();
     // End every open event stream, after the stops above have been reported

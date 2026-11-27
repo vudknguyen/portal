@@ -144,6 +144,12 @@ fn main() {
     match command.as_str() {
         "daemon" => daemon::run(),
         "runner" => runner::run(rest),
+        // Join standard input and output, both sockets, until either ends.
+        "pipe" => {
+            use std::os::fd::FromRawFd;
+            runner::pipe(unsafe { std::fs::File::from_raw_fd(0) }, unsafe { std::fs::File::from_raw_fd(1) });
+            std::process::exit(0);
+        }
         "mcp" => mcp::run(),
         "spike" => spike::boot::run(args),
         "create" => {

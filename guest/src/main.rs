@@ -915,6 +915,10 @@ fn session(conn: File) {
             }
             return;
         }
+        Ok(proto::ATTACH) => {
+            drop(writer);
+            return attach(reader);
+        }
         Ok(proto::CONTROL) => {
             match control(&String::from_utf8_lossy(&payload)) {
                 Ok(reply) => send(&writer, proto::EXIT, &[&0i32.to_le_bytes()[..], &reply].concat()),
@@ -1023,77 +1027,50 @@ fn session(conn: File) {
     };
     drop(cmd); // closes this side's copies of the terminal
     let master = terminal.map(|(master, _)| master);
-    let pid = child.id() as libc::pid_t;
-    let done = Arc::new(AtomicBool::new(false));
+    let Ok(conn) = reader.try_clone() else { return };
+    drop(writer);
+    let run = Arc::new(Run {
+        pid: child.id() as libc::pid_t,
+        on_terminal,
+        keep: req.keep,
+        done: AtomicBool::new(false),
+        stdin: Mutex::new(None),
+        out: Mutex::new(Out { conn: Some(conn), turn: 0, held: Default::default(), held_bytes: 0, exit: None }),
+    });
+    if run.keep {
+        *KEPT.lock().unwrap() = Some(run.clone());
+    }
 
     // Each pump reports when its source reaches the end.
     let (pumped, pumps) = std::sync::mpsc::channel::<()>();
     let pump = |mut src: Box<dyn Read + Send>, kind: u8| {
-        let (w, pumped) = (writer.clone(), pumped.clone());
+        let (run, pumped) = (run.clone(), pumped.clone());
         std::thread::spawn(move || {
             let mut buf = vec![0u8; proto::CHUNK];
             while let Ok(n) = src.read(&mut buf) {
-                if n == 0 || proto::write_frame(&mut *w.lock().unwrap(), kind, &buf[..n]).is_err() {
+                if n == 0 || !run.emit(kind, &buf[..n]) {
                     break;
                 }
             }
             let _ = pumped.send(());
         });
     };
-    let mut stdin: Option<File>;
     let sources = match &master {
         Some(master) => {
             let (Ok(output), Ok(input)) = (master.try_clone(), master.try_clone()) else { return };
             pump(Box::new(output), proto::STDOUT);
-            stdin = Some(input);
+            *run.stdin.lock().unwrap() = Some(input);
             1
         }
         None => {
             pump(Box::new(child.stdout.take().unwrap()), proto::STDOUT);
             pump(Box::new(child.stderr.take().unwrap()), proto::STDERR);
-            stdin = child.stdin.take().map(|s| File::from(std::os::fd::OwnedFd::from(s)));
+            *run.stdin.lock().unwrap() = child.stdin.take().map(|s| File::from(std::os::fd::OwnedFd::from(s)));
             2
         }
     };
-
-    // Client -> child: input, signals and window sizes. A vanished client
-    // kills the child.
-    let input_done = done.clone();
-    std::thread::spawn(move || {
-        let mut payload = Vec::new();
-        loop {
-            match proto::read_frame(&mut reader, &mut payload) {
-                // A terminal has no end of input; it stays open for the command.
-                Ok(proto::STDIN) if payload.is_empty() && !on_terminal => stdin = None,
-                Ok(proto::STDIN) => {
-                    if let Some(s) = stdin.as_mut() {
-                        if s.write_all(&payload).is_err() {
-                            stdin = None;
-                        }
-                    }
-                }
-                Ok(proto::SIGNAL) if payload.len() == 1 => {
-                    if !input_done.load(Ordering::SeqCst) {
-                        unsafe { libc::kill(pid, payload[0] as i32) };
-                    }
-                }
-                Ok(proto::RESIZE) if payload.len() == 4 => {
-                    if let (true, Some(s)) = (on_terminal, stdin.as_ref()) {
-                        let rows = u16::from_le_bytes([payload[0], payload[1]]);
-                        let cols = u16::from_le_bytes([payload[2], payload[3]]);
-                        set_window(s.as_raw_fd(), rows, cols);
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    if !input_done.load(Ordering::SeqCst) {
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
-                    }
-                    return;
-                }
-            }
-        }
-    });
+    let input = run.clone();
+    std::thread::spawn(move || input.take_input(reader, 0));
 
     let code = match child.wait() {
         Ok(status) => {
@@ -1102,7 +1079,7 @@ fn session(conn: File) {
         }
         Err(_) => -1,
     };
-    done.store(true, Ordering::SeqCst);
+    run.done.store(true, Ordering::SeqCst);
     // Drain remaining output. A background process the command left behind
     // can hold the pipes open indefinitely, so do not wait for it for long.
     let grace = std::time::Instant::now() + std::time::Duration::from_millis(100);
@@ -1112,8 +1089,148 @@ fn session(conn: File) {
             break;
         }
     }
-    send(&writer, proto::EXIT, &code.to_le_bytes());
-    unsafe { libc::shutdown(writer.lock().unwrap().as_raw_fd(), libc::SHUT_RDWR) };
+    let mut out = run.out.lock().unwrap();
+    out.exit = Some(code);
+    out.report_exit();
+}
+
+/// A command the agent runs, and the session its output goes to.
+struct Run {
+    pid: libc::pid_t,
+    on_terminal: bool,
+    /// It outlives its session: output is held back until one attaches.
+    keep: bool,
+    done: AtomicBool,
+    stdin: Mutex<Option<File>>,
+    out: Mutex<Out>,
+}
+
+struct Out {
+    conn: Option<File>,
+    /// Which session `conn` is: one more with every attach.
+    turn: u64,
+    /// Output nobody was there to take, oldest first.
+    held: std::collections::VecDeque<(u8, Vec<u8>)>,
+    held_bytes: usize,
+    exit: Option<i32>,
+}
+
+/// The command started with `keep`, also after it has ended: its exit code
+/// is still owed to whoever attaches.
+static KEPT: Mutex<Option<Arc<Run>>> = Mutex::new(None);
+
+/// How much output is held back with no session. Past it the oldest goes:
+/// a container must not stall, nor fill the VM's memory, because nobody is
+/// reading its log.
+const HELD_MAX: usize = 4 << 20;
+
+impl Out {
+    /// Tell the session, if there is one, how the command ended.
+    fn report_exit(&mut self) {
+        if let (Some(code), Some(conn)) = (self.exit, self.conn.as_mut()) {
+            let _ = proto::write_frame(conn, proto::EXIT, &code.to_le_bytes());
+            unsafe { libc::shutdown(conn.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+    }
+}
+
+impl Run {
+    /// Pass output on. False once nobody will ever take it.
+    fn emit(&self, kind: u8, payload: &[u8]) -> bool {
+        let mut out = self.out.lock().unwrap();
+        if let Some(conn) = out.conn.as_mut() {
+            if proto::write_frame(conn, kind, payload).is_ok() {
+                return true;
+            }
+            out.conn = None;
+        }
+        if !self.keep {
+            return false;
+        }
+        out.held_bytes += payload.len();
+        out.held.push_back((kind, payload.to_vec()));
+        while out.held_bytes > HELD_MAX {
+            let Some((_, oldest)) = out.held.pop_front() else { break };
+            out.held_bytes -= oldest.len();
+        }
+        true
+    }
+
+    /// Client -> command: input, signals and window sizes, for as long as
+    /// the session lasts. A client that vanishes takes the command with it,
+    /// unless the command is kept.
+    fn take_input(&self, mut reader: File, turn: u64) {
+        let mut payload = Vec::new();
+        loop {
+            match proto::read_frame(&mut reader, &mut payload) {
+                // A terminal has no end of input; it stays open for the command.
+                Ok(proto::STDIN) if payload.is_empty() && !self.on_terminal => *self.stdin.lock().unwrap() = None,
+                Ok(proto::STDIN) => {
+                    let mut stdin = self.stdin.lock().unwrap();
+                    if stdin.as_mut().is_some_and(|s| s.write_all(&payload).is_err()) {
+                        *stdin = None;
+                    }
+                }
+                Ok(proto::SIGNAL) if payload.len() == 1 => {
+                    if !self.done.load(Ordering::SeqCst) {
+                        unsafe { libc::kill(self.pid, payload[0] as i32) };
+                    }
+                }
+                Ok(proto::RESIZE) if payload.len() == 4 => {
+                    if let (true, Some(s)) = (self.on_terminal, self.stdin.lock().unwrap().as_ref()) {
+                        let rows = u16::from_le_bytes([payload[0], payload[1]]);
+                        let cols = u16::from_le_bytes([payload[2], payload[3]]);
+                        set_window(s.as_raw_fd(), rows, cols);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if self.keep {
+                        // Output is held back from here on, not written
+                        // into a connection nobody reads.
+                        let mut out = self.out.lock().unwrap();
+                        if out.turn == turn {
+                            out.conn = None;
+                        }
+                    } else if !self.done.load(Ordering::SeqCst) {
+                        unsafe { libc::kill(self.pid, libc::SIGKILL) };
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A session that opened with ATTACH: it takes over the kept command.
+fn attach(reader: File) {
+    let Some(run) = KEPT.lock().unwrap().clone() else {
+        let mut reader = reader;
+        let _ = proto::write_frame(&mut reader, proto::ERROR, b"no command to attach to");
+        return;
+    };
+    let turn = {
+        let mut out = run.out.lock().unwrap();
+        let Ok(mut conn) = reader.try_clone() else { return };
+        if let Some(old) = out.conn.take() {
+            unsafe { libc::shutdown(old.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        // What was held back goes first, in order: nothing new is written
+        // while this holds the lock.
+        while let Some((kind, bytes)) = out.held.pop_front() {
+            out.held_bytes -= bytes.len();
+            if proto::write_frame(&mut conn, kind, &bytes).is_err() {
+                out.held_bytes += bytes.len();
+                out.held.push_front((kind, bytes));
+                return;
+            }
+        }
+        out.turn += 1;
+        out.conn = Some(conn);
+        out.report_exit();
+        out.turn
+    };
+    run.take_input(reader, turn);
 }
 
 /// Filtered networking: offer an HTTP proxy on loopback and hand every

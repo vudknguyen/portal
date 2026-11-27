@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,10 +69,16 @@ struct Spec {
 struct Sandbox {
     id: String,
     spec: Spec,
-    child: Child,
-    /// Runner command channel. EOF on its stdin stops the runner.
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// The runner, when this daemon started it; one taken over from an
+    /// earlier daemon is known by its process id alone.
+    child: Option<Child>,
+    pid: libc::pid_t,
+    /// Runner command channel. Closing it stops a runner that is not kept.
+    control: BufReader<UnixStream>,
+    /// The request it was created for, and whether it outlives the daemon
+    /// (see `keep`).
+    req: Value,
+    kept: bool,
     /// This sandbox's own root disk clone, deleted with it.
     disk: Option<PathBuf>,
     /// Host addresses forwarded into the guest; socket files are removed with it.
@@ -98,6 +104,12 @@ struct Mac(u16);
 static MACS_IN_USE: Mutex<std::collections::BTreeSet<u16>> = Mutex::new(std::collections::BTreeSet::new());
 
 impl Mac {
+    /// The address a sandbox taken over from an earlier daemon already has.
+    fn claim(number: u16) -> Mac {
+        MACS_IN_USE.lock().unwrap().insert(number);
+        Mac(number)
+    }
+
     fn take() -> Option<Mac> {
         let mut in_use = MACS_IN_USE.lock().unwrap();
         let free = (0..=u16::MAX).find(|n| !in_use.contains(n))?;
@@ -142,9 +154,9 @@ impl Drop for Mac {
 impl Sandbox {
     /// Send "pause" or "resume" to the runner and wait for its verdict.
     fn command(&mut self, cmd: &str) -> Result<(), String> {
-        writeln!(self.stdin, "{cmd}").map_err(|e| e.to_string())?;
+        writeln!(self.control.get_mut(), "{cmd}").map_err(|e| e.to_string())?;
         let mut line = String::new();
-        self.stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+        self.control.read_line(&mut line).map_err(|e| e.to_string())?;
         match line.trim() {
             "ok" => Ok(()),
             other => Err(format!("{cmd}: {}", other.strip_prefix("err ").unwrap_or("runner died"))),
@@ -164,17 +176,100 @@ impl Sandbox {
         cloned
     }
 
+    fn running(&mut self) -> bool {
+        match &mut self.child {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => unsafe { libc::kill(self.pid, 0) == 0 },
+        }
+    }
+
+    /// Have the VM outlive this daemon: its runner stays when the daemon's
+    /// connection ends, and what the next daemon needs to take it over is
+    /// written down.
+    fn keep(&mut self) -> Result<(), String> {
+        self.command("keep")?;
+        self.kept = true;
+        self.record();
+        Ok(())
+    }
+
+    fn record(&self) {
+        if !self.kept {
+            return;
+        }
+        let record = json!({
+            "id": self.id, "req": self.req, "disk": self.disk, "forwards": self.forwards,
+            "boot_ms": self.boot_ms, "created": self.created, "mac": self._mac.as_ref().map(|mac| mac.0),
+        });
+        let path = paths::sandbox_record(&self.id);
+        let tmp = path.with_extension("tmp");
+        if let Err(e) = std::fs::write(&tmp, record.to_string()).and_then(|()| std::fs::rename(&tmp, &path)) {
+            eprintln!("[portald] cannot record sandbox {}: {e}", self.id);
+        }
+    }
+
+    /// A sandbox an earlier daemon kept, if its runner still answers.
+    fn adopt(record: &Value) -> Result<Sandbox, String> {
+        let id = record["id"].as_str().filter(|id| paths::is_safe_name(id)).ok_or("no id")?.to_string();
+        let spec = parse_spec(&record["req"])?;
+        let control = UnixStream::connect(paths::sandbox_control(&id)).map_err(|e| e.to_string())?;
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::getsockopt(control.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, &mut pid as *mut _ as *mut _, &mut len) } != 0 || pid <= 0 {
+            return Err("cannot tell which process the runner is".into());
+        }
+        // Its private network devices: the runner hands over their switch ends.
+        (&control).write_all(b"l2\n").map_err(|e| e.to_string())?;
+        let (reply, ends) = crate::runner::receive_with_files(&control)?;
+        if reply != "ok" || ends.len() != spec.l2.len() {
+            return Err(format!("runner answered {reply:?} with {} network devices for {}", ends.len(), spec.l2.len()));
+        }
+        for (segment, end) in spec.l2.iter().zip(ends) {
+            crate::switch::plug(segment, &id, end);
+        }
+        Ok(Sandbox {
+            spec,
+            child: None,
+            pid,
+            control: BufReader::new(control),
+            req: record["req"].clone(),
+            kept: true,
+            disk: record["disk"].as_str().map(PathBuf::from),
+            forwards: record["forwards"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect(),
+            boot_ms: record["boot_ms"].as_u64().unwrap_or(0),
+            created: record["created"].as_u64().unwrap_or(0),
+            _mac: record["mac"].as_u64().map(|number| Mac::claim(number as u16)),
+            id,
+        })
+    }
+
     fn stop(mut self) {
         crate::switch::unplug(&self.id);
         // A VM that stopped by itself leaves its console log behind as
         // evidence; one we stop does not.
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
+        if !self.running() {
             let log = paths::console_log(&self.id);
             let _ = std::fs::rename(&log, log.with_extension("exited"));
             eprintln!("[portald] sandbox {} had stopped on its own; console kept at {}", self.id, log.with_extension("exited").display());
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.child {
+            Some(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            None => unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+                // Not a child of this daemon: wait for it to be gone, so
+                // that its disks are free when this returns.
+                for _ in 0..2000 {
+                    if libc::kill(self.pid, 0) != 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            },
+        }
         cleanup_files(&self.id);
         for path in self.forwards.iter().filter(|f| f.starts_with('/')) {
             let _ = std::fs::remove_file(path);
@@ -245,6 +340,8 @@ pub(crate) fn clone_file(src: &Path, dst: &Path) -> Result<(), String> {
 
 fn cleanup_files(id: &str) {
     let _ = std::fs::remove_file(paths::sandbox_socket(id));
+    let _ = std::fs::remove_file(paths::sandbox_control(id));
+    let _ = std::fs::remove_file(paths::sandbox_record(id));
     let _ = std::fs::remove_file(paths::console_log(id));
     let _ = std::fs::remove_file(paths::sandbox_disk(id));
 }
@@ -366,6 +463,7 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         // PORTAL_DHCP=off skips DHCP and uses the fallback address at once.
         .args(std::env::var("PORTAL_DHCP").ok().filter(|v| v == "off").map(|_| "dhcp=off"))
         .arg(format!("socket={}", paths::sandbox_socket(&id).display()))
+        .arg(format!("control={}", paths::sandbox_control(&id).display()))
         .arg(format!("console={}", paths::console_log(&id).display()));
 
     if spec.net == "filtered" {
@@ -408,25 +506,33 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         disk = Some(clone);
     }
 
-    // Private segments: for each, the runner inherits one end of a socket
-    // pair and the switch keeps the other.
+    // Private segments: for each, the runner gets both ends of a socket
+    // pair, one for the VM and one to hand to a later daemon; the switch
+    // has the second end as well.
     let mut segments = Vec::new();
+    let mut inherited = Vec::new();
     for name in &spec.l2 {
         use std::os::fd::AsRawFd;
-        use std::os::unix::process::CommandExt;
         let (vm_end, switch_end) = crate::switch::pair()?;
-        let fd = vm_end.as_raw_fd();
-        cmd.arg(format!("l2={fd}"));
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::fcntl(fd, libc::F_SETFD, 0);
-                Ok(())
-            })
-        };
+        cmd.arg(format!("l2={},{}", vm_end.as_raw_fd(), switch_end.as_raw_fd()));
+        inherited.extend([vm_end.as_raw_fd(), switch_end.as_raw_fd()]);
         segments.push((name.clone(), vm_end, switch_end));
     }
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(move || {
+            // Its own session: a signal meant for the daemon (Ctrl-C in its
+            // terminal) is not one for the VMs.
+            libc::setsid();
+            for fd in &inherited {
+                libc::fcntl(*fd, libc::F_SETFD, 0);
+            }
+            Ok(())
+        })
+    };
 
     let mut child = cmd
+        // Open until this daemon has the control connection (see the runner).
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -435,22 +541,39 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         drop(vm_end); // the runner has its own copy now
         crate::switch::plug(&name, &id, switch_end);
     }
-    let stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
     let mut line = String::new();
     let _ = stdout.read_line(&mut line);
-    let Some(boot_ms) = line.trim().strip_prefix("ready ").and_then(|ms| ms.parse().ok()) else {
+    let ready = line.trim().strip_prefix("ready ").and_then(|ms| ms.parse().ok());
+    let control = ready.and_then(|_| UnixStream::connect(paths::sandbox_control(&id)).ok());
+    let (Some(boot_ms), Some(control)) = (ready, control) else {
         let _ = child.kill();
         let _ = child.wait();
         crate::switch::unplug(&id);
         // Keep the console log: it usually says why the guest died.
         let _ = std::fs::remove_file(paths::sandbox_socket(&id));
+        let _ = std::fs::remove_file(paths::sandbox_control(&id));
         let _ = std::fs::remove_file(paths::sandbox_disk(&id));
         let why = line.trim().strip_prefix("err ").unwrap_or("runner exited before the guest was ready");
         return Err(format!("{why} ({})", paths::console_log(&id).display()));
     };
-    Ok(Sandbox { id, spec: spec.clone(), child, stdin, stdout, disk, forwards: Vec::new(), boot_ms, created: now(), _mac: mac })
+    drop(child.stdin.take());
+    let pid = child.id() as libc::pid_t;
+    Ok(Sandbox {
+        id,
+        spec: spec.clone(),
+        child: Some(child),
+        pid,
+        control: BufReader::new(control),
+        req: Value::Null,
+        kept: false,
+        disk,
+        forwards: Vec::new(),
+        boot_ms,
+        created: now(),
+        _mac: mac,
+    })
 }
 
 /// Top the pool for `spec` back up, off the request path.
@@ -506,7 +629,7 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
         s.recent.truncate(16);
         s.pool.get_mut(&spec).and_then(Vec::pop)
     };
-    let (sandbox, from_pool) = match pooled {
+    let (mut sandbox, from_pool) = match pooled {
         Some(mut sandbox) => match wake(&mut sandbox) {
             Ok(()) => {
                 sandbox.created = now();
@@ -520,6 +643,14 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
         },
         None => (boot(&spec, None)?, false),
     };
+    // keep: true has the sandbox outlive this daemon.
+    sandbox.req = req.clone();
+    if req["keep"].as_bool() == Some(true) {
+        if let Err(e) = sandbox.keep() {
+            sandbox.stop();
+            return Err(e);
+        }
+    }
     let reply = json!({
         "id": sandbox.id,
         "pooled": from_pool,
@@ -621,6 +752,7 @@ fn forward(state: &Shared, req: &Value) -> Result<Value, String> {
     let sandbox = s.active.get_mut(id).ok_or(format!("no such sandbox: {id}"))?;
     sandbox.command(&format!("forward {host} {guest}"))?;
     sandbox.forwards.push(host.to_string());
+    sandbox.record();
     Ok(json!({}))
 }
 
@@ -795,7 +927,7 @@ fn list(state: &Shared) -> Value {
         .active
         .values_mut()
         .map(|sb| {
-            let running = matches!(sb.child.try_wait(), Ok(None));
+            let running = sb.running();
             json!({
                 "id": sb.id,
                 "image": sb.spec.image,
@@ -805,6 +937,7 @@ fn list(state: &Shared) -> Value {
                 "allow": sb.spec.allow,
                 "boot_ms": sb.boot_ms,
                 "created": sb.created,
+                "kept": sb.kept,
                 "state": if running { "running" } else { "exited" },
             })
         })
@@ -876,11 +1009,33 @@ pub fn run() -> ! {
         eprintln!("{}: {e}", socket.display());
         std::process::exit(1);
     });
-    // Nothing from a previous daemon survives it; clear its leftovers.
-    for entry in std::fs::read_dir(paths::run_dir()).into_iter().flatten().flatten() {
-        let _ = std::fs::remove_file(entry.path());
-    }
+    // Sandboxes an earlier daemon kept are taken over; everything else it
+    // left is cleared away.
     let state: Shared = Arc::default();
+    let left: Vec<PathBuf> = std::fs::read_dir(paths::run_dir()).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    for path in left.iter().filter(|path| path.extension().is_some_and(|e| e == "json")) {
+        let record: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        match Sandbox::adopt(&record) {
+            Ok(sandbox) => {
+                eprintln!("[portald] sandbox {} is still running; taken over", sandbox.id);
+                state.lock().unwrap().active.insert(sandbox.id.clone(), sandbox);
+            }
+            Err(e) => eprintln!("[portald] {} is no longer running: {e}", path.display()),
+        }
+    }
+    let adopted: Vec<String> = state.lock().unwrap().active.keys().map(|id| format!("{id}.")).collect();
+    for path in left {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !adopted.iter().any(|id| name.starts_with(id.as_str())) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    // They were the Docker API's, so it serves again without being asked.
+    if !adopted.is_empty() {
+        if let Err(e) = crate::dockerapi::serve(&state) {
+            eprintln!("[portald] docker api: {e}");
+        }
+    }
     // Warm the default spec right away if its image is installed.
     if let Ok(spec) = parse_spec(&json!({})) {
         if paths::image_dir(&spec.image).join("kernel").exists() {

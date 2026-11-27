@@ -6,6 +6,8 @@
 //!   run/<id>.disk         one sandbox's copy-on-write clone of rootfs.img
 //!   run/<id>.sock         one sandbox's session socket
 //!   run/<id>.console.log  that sandbox's guest console
+//!   run/<id>.ctl          the socket its runner takes commands on
+//!   run/<id>.json         a sandbox that outlives the daemon, for the next one
 //!
 //! The Docker API (dockerapi.rs) adds:
 //!
@@ -39,6 +41,16 @@ pub fn run_dir() -> PathBuf {
 
 pub fn sandbox_socket(id: &str) -> PathBuf {
     run_dir().join(format!("{id}.sock"))
+}
+
+/// Where the daemon drives a sandbox's runner.
+pub fn sandbox_control(id: &str) -> PathBuf {
+    run_dir().join(format!("{id}.ctl"))
+}
+
+/// What the next daemon needs to know about a sandbox that outlives this one.
+pub fn sandbox_record(id: &str) -> PathBuf {
+    run_dir().join(format!("{id}.json"))
 }
 
 pub fn console_log(id: &str) -> PathBuf {

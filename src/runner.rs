@@ -12,12 +12,20 @@
 //! becomes one vsock connection to the agent, with bytes piped both ways and
 //! never parsed.
 //!
-//! The daemon drives the runner over its standard streams. stdout carries
-//! "ready <ms>", then "ok" or "err ..." per command. stdin takes "pause",
+//! The daemon drives the runner over <control>, a socket: one line per
+//! command, answered with "ok" or "err ...". The commands are "pause",
 //! "resume", "forward <host-address> <guest-address>" (a host Unix socket
 //! path or tcp:127.0.0.1:PORT whose connections tunnel to a socket inside
-//! the guest) and "unforward <host-address>". EOF on stdin (daemon gone or
-//! sandbox destroyed) ends the process and the VM.
+//! the guest), "unforward <host-address>", "keep" and "l2". Standard output
+//! carries one line, "ready <ms>" or "err ...", once the guest is up.
+//!
+//! When the daemon's connection ends (daemon gone or sandbox destroyed), so
+//! do the process and the VM, unless "keep" was sent: then the VM runs on
+//! and the next daemon connects to the same socket. Each private network
+//! device is a socket pair with one end at the daemon's switch; the runner
+//! holds that end too (l2=VM_FD,SWITCH_FD) and "l2" hands a daemon a copy,
+//! attached to the "ok". Standard input closing before a daemon has
+//! connected at all also ends the runner.
 
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
@@ -40,8 +48,70 @@ use objc2_virtualization::{VZVirtioSocketConnection, VZVirtioSocketDevice, VZVir
 use crate::vm::{self, MainOnly};
 
 fn die(msg: &str) -> ! {
-    println!("err {msg}");
+    // Nobody may be listening any more.
+    let _ = writeln!(std::io::stdout(), "err {msg}");
     std::process::exit(1);
+}
+
+/// Set by "keep": the VM outlives the daemon.
+static KEEP: AtomicBool = AtomicBool::new(false);
+
+/// Write `text` to a socket with open files attached to it.
+fn send_with_files(to: &UnixStream, text: &[u8], files: &[RawFd]) -> Result<(), String> {
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(files) as u32) } as usize;
+    let mut control = vec![0u8; space];
+    let mut part = libc::iovec { iov_base: text.as_ptr() as *mut _, iov_len: text.len() };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut part;
+    message.msg_iovlen = 1;
+    if !files.is_empty() {
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = space as _;
+        unsafe {
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(files) as u32) as _;
+            std::ptr::copy_nonoverlapping(files.as_ptr().cast::<u8>(), libc::CMSG_DATA(header), std::mem::size_of_val(files));
+        }
+    }
+    match unsafe { libc::sendmsg(to.as_raw_fd(), &message, 0) } {
+        n if n == text.len() as isize => Ok(()),
+        _ => Err(std::io::Error::last_os_error().to_string()),
+    }
+}
+
+/// The other side of `send_with_files`: one line, and the files that came
+/// with it.
+pub fn receive_with_files(from: &UnixStream) -> Result<(String, Vec<OwnedFd>), String> {
+    let mut text = [0u8; 256];
+    let mut control = [0u8; 1024];
+    let mut part = libc::iovec { iov_base: text.as_mut_ptr().cast(), iov_len: text.len() };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = control.len() as _;
+    let n = unsafe { libc::recvmsg(from.as_raw_fd(), &mut message, 0) };
+    if n <= 0 {
+        return Err("the runner closed the connection".into());
+    }
+    let mut files = Vec::new();
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&message);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                for i in 0..count {
+                    let fd = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<RawFd>().add(i));
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    files.push(OwnedFd::from_raw_fd(fd));
+                }
+            }
+            header = libc::CMSG_NXTHDR(&message, header);
+        }
+    }
+    Ok((String::from_utf8_lossy(&text[..n as usize]).trim().to_string(), files))
 }
 
 fn describe(err: *mut NSError) -> Option<String> {
@@ -95,12 +165,14 @@ fn serve(
     ready: Receiver<RawFd>,
     path: String,
     t0: Instant,
+    control: std::sync::mpsc::Sender<()>,
 ) {
     // Keep the ready connection open for the VM's lifetime.
     let _ready = ready.recv().unwrap_or_else(|_| die("guest agent never connected"));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
-    println!("ready {}", t0.elapsed().as_millis());
+    let _ = control.send(());
+    let _ = writeln!(std::io::stdout(), "ready {}", t0.elapsed().as_millis());
     for client in listener.incoming().flatten() {
         let socket = socket.clone();
         std::thread::spawn(move || match connect_guest(&socket) {
@@ -229,7 +301,14 @@ pub fn run(args: &[String]) -> ! {
     if filtered {
         cmdline.push_str("portal.proxy=1 ");
     }
-    let l2: Vec<RawFd> = args.iter().filter_map(|a| a.strip_prefix("l2=")?.parse().ok()).collect();
+    // l2=VM_FD,SWITCH_FD: the two ends of one private network device.
+    let ends: Vec<(RawFd, RawFd)> = args
+        .iter()
+        .filter_map(|a| a.strip_prefix("l2=")?.split_once(','))
+        .filter_map(|(vm, switch)| Some((vm.parse().ok()?, switch.parse().ok()?)))
+        .collect();
+    let l2: Vec<RawFd> = ends.iter().map(|(vm, _)| *vm).collect();
+    let switch_ends: Vec<RawFd> = ends.iter().map(|(_, switch)| *switch).collect();
     if !l2.is_empty() {
         cmdline.push_str("portal.l2=1 ");
     }
@@ -333,30 +412,68 @@ pub fn run(args: &[String]) -> ! {
     let socket = Arc::new(MainOnly(machine.socket.clone()));
     let path = socket_path.clone();
     let serve_socket = socket.clone();
-    std::thread::spawn(move || serve(serve_socket, rx, path, t0));
+    // The control socket is there before the daemon hears "ready".
+    let control_path = need("control").to_string();
+    let _ = std::fs::remove_file(&control_path);
+    let control = UnixListener::bind(&control_path).unwrap_or_else(|e| die(&format!("{control_path}: {e}")));
+    let (listening, bound) = channel();
+    std::thread::spawn(move || serve(serve_socket, rx, path, t0, listening));
 
     let vm = Arc::new(MainOnly(machine.vm.clone()));
     let forward_socket = socket;
     let path = socket_path.clone();
+    // Standard input is open for as long as the daemon that started this
+    // runner is on its way to the control socket. A daemon that goes away
+    // before it gets there must not leave a VM nobody knows of.
+    static CONNECTED: AtomicBool = AtomicBool::new(false);
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().lock().read_to_end(&mut Vec::new());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if !CONNECTED.load(Ordering::SeqCst) {
+            std::process::exit(0);
+        }
+    });
     std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            let result = match line.trim() {
-                "pause" => transition(&vm, true),
-                "resume" => transition(&vm, false),
-                line if line.starts_with("forward ") => match line.split(' ').collect::<Vec<_>>()[..] {
-                    [_, host_path, target] => forward(&forward_socket, host_path, target),
-                    _ => Err("forward <host-address> <guest-address>".into()),
-                },
-                line if line.starts_with("unforward ") => unforward(&line["unforward ".len()..]),
-                other => Err(format!("unknown command: {other}")),
-            };
-            match result {
-                Ok(()) => println!("ok"),
-                Err(e) => println!("err {e}"),
+        let _ = bound.recv();
+        for daemon in control.incoming().flatten() {
+            CONNECTED.store(true, Ordering::SeqCst);
+            let Ok(reader) = daemon.try_clone() else { continue };
+            for line in std::io::BufReader::new(reader).lines() {
+                let Ok(line) = line else { break };
+                let mut files: &[RawFd] = &[];
+                let result = match line.trim() {
+                    "pause" => transition(&vm, true),
+                    "resume" => transition(&vm, false),
+                    "keep" => {
+                        KEEP.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    "l2" => {
+                        files = &switch_ends;
+                        Ok(())
+                    }
+                    line if line.starts_with("forward ") => match line.split(' ').collect::<Vec<_>>()[..] {
+                        [_, host_path, target] => forward(&forward_socket, host_path, target),
+                        _ => Err("forward <host-address> <guest-address>".into()),
+                    },
+                    line if line.starts_with("unforward ") => unforward(&line["unforward ".len()..]),
+                    other => Err(format!("unknown command: {other}")),
+                };
+                let reply = match result {
+                    Ok(()) => "ok\n".to_string(),
+                    Err(e) => format!("err {e}\n"),
+                };
+                if send_with_files(&daemon, reply.as_bytes(), files).is_err() {
+                    break;
+                }
+            }
+            // The daemon is gone, or done with this VM.
+            if !KEEP.load(Ordering::SeqCst) {
+                break;
             }
         }
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&control_path);
         std::process::exit(0);
     });
 
