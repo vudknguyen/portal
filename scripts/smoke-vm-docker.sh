@@ -75,7 +75,7 @@ check "compose: service reaches another by name" "served-by-web" "$(cd "$work" &
 check "compose: published port reachable on localhost" "served-by-web" "$(curl -s -m 5 http://127.0.0.1:18473/)"
 check "compose: a second up leaves running services alone" 0 "$(cd "$work" && docker compose up -d 2>&1 | grep -c Recreate)"
 (cd "$work" && docker compose down >/dev/null 2>&1)
-check "compose down removes its containers" 0 "$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')"
+check "compose down removes its containers" 0 "$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$work" 2>/dev/null | wc -l | tr -d ' ')"
 
 # A container on two networks reaches both; the networks stay apart.
 docker network create portal-smoke-front >/dev/null 2>&1; docker network create portal-smoke-back >/dev/null 2>&1
@@ -192,7 +192,18 @@ check "docker top: who runs a process, and its parent" 1 "$(docker top portal-sm
 check "docker stats: processes, and memory in use within the limit" "1 1" "$(docker stats --no-stream --format '{{.PIDs}} {{.MemPerc}}' portal-smoke-cp 2>/dev/null | awk '{ print ($1 >= 2 && $1 < 10), ($2 + 0 > 0 && $2 + 0 < 50) }')"
 check "docker stats: CPU and network counters" "1 1 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/containers/portal-smoke-cp/stats?stream=false' | python3 -c 'import json, sys; s = json.load(sys.stdin); c, p = s["cpu_stats"], s["precpu_stats"]; print(int(c["cpu_usage"]["total_usage"] >= p["cpu_usage"]["total_usage"] > 0), int(c["system_cpu_usage"] > p["system_cpu_usage"]), int(s["networks"]["eth0"]["rx_bytes"] > 0))' 2>/dev/null)"
 check "docker stats keeps reporting until the client leaves" 1 "$(curl -s -m 3.5 --unix-socket "${DOCKER_HOST#unix://}" http://d/containers/portal-smoke-cp/stats | wc -l | awk '{ print ($1 >= 3) }')"
+
+# Pause: the VM stands still, and goes on with the right time.
+docker pause portal-smoke-cp >/dev/null 2>&1
+check "docker pause: the container counts as paused" "paused true 1" "$(docker inspect portal-smoke-cp --format '{{.State.Status}} {{.State.Paused}}' 2>/dev/null) $(docker ps --filter name=portal-smoke-cp --format '{{.Status}}' 2>/dev/null | grep -c '(Paused)')"
+check "exec in a paused container is refused, with the reason" 1 "$(docker exec portal-smoke-cp true 2>&1 | grep -c 'is paused')"
+check "pausing it again is refused" 1 "$(docker pause portal-smoke-cp 2>&1 | grep -c 'already paused')"
+sleep 3
+docker unpause portal-smoke-cp >/dev/null 2>&1
+check "docker unpause: it runs again, with the right time" "running 1" "$(docker inspect portal-smoke-cp --format '{{.State.Status}}' 2>/dev/null) $(docker exec portal-smoke-cp date +%s 2>/dev/null | awk -v now="$(date +%s)" '{ d = $1 - now; print (d > -3 && d < 3) }')"
+docker pause portal-smoke-cp >/dev/null 2>&1
 docker stop -t 1 portal-smoke-cp >/dev/null 2>&1
+check "a paused container can be stopped" "exited" "$(docker inspect portal-smoke-cp --format '{{.State.Status}}' 2>/dev/null)"
 check "a stopped container: zero stats, and top says it is not running" "0 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/containers/portal-smoke-cp/stats?stream=false&one-shot=true' | python3 -c 'import json, sys; print(json.load(sys.stdin)["memory_stats"]["usage"])' 2>/dev/null) $(docker top portal-smoke-cp 2>&1 | grep -c 'is not running')"
 docker rm -f portal-smoke-ro portal-smoke-cp >/dev/null 2>&1
 

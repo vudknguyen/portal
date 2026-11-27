@@ -612,7 +612,7 @@ fn replenish(state: &Shared, spec: &Spec) {
     });
 }
 
-/// Resume a pooled VM and correct its clock, which stood still while paused.
+/// Resume a paused VM and correct its clock, which stood still meanwhile.
 fn wake(sandbox: &mut Sandbox) -> Result<(), String> {
     sandbox.command("resume")?;
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
@@ -955,6 +955,12 @@ pub(crate) fn handle(state: &Shared, req: &Value) -> Result<Value, String> {
         Some("destroy") => destroy(state, req),
         Some("list") => Ok(list(state)),
         Some("forward") => forward(state, req),
+        // Stop a sandbox's VM where it stands, and let it go on. Nothing
+        // in it runs meanwhile, and its clock is set right afterwards.
+        Some(op @ ("pause" | "resume")) => {
+            let id = req["id"].as_str().ok_or("missing id")?;
+            with_sandbox(state, id, |sandbox| if op == "pause" { sandbox.command("pause") } else { wake(sandbox) }).map(|()| json!({}))
+        }
         Some("watch_ports") => watch_ports(state, req),
         Some("images") => Ok(images()),
         Some("remove_image") => remove_image(state, req),

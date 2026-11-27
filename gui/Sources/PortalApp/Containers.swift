@@ -101,7 +101,7 @@ struct StatusDot: View {
 
     var body: some View {
         Circle()
-            .fill(container.running ? Color.green : container.failed ? Color.red : Color.secondary.opacity(0.4))
+            .fill(container.paused ? Color.orange : container.running ? Color.green : container.failed ? Color.red : Color.secondary.opacity(0.4))
             .frame(width: 9, height: 9)
             .help(container.status)
     }
@@ -596,7 +596,8 @@ struct ContainerRow: View {
         .contextMenu {
             Button(container.running ? "Stop" : "Start") { store.perform(container.running ? "stop" : "start", on: container) }
             Button("Restart") { store.perform("restart", on: container) }.disabled(!container.running)
-            Button("Terminal") { store.openTerminal(container) }.disabled(!container.running)
+            Button(container.paused ? "Resume" : "Pause") { store.perform(container.paused ? "unpause" : "pause", on: container) }.disabled(!container.running)
+            Button("Terminal") { store.openTerminal(container) }.disabled(!container.running || container.paused)
             Button("Copy ID") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(container.id, forType: .string)

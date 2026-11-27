@@ -31,7 +31,9 @@ struct ContainerItem: Identifiable, Hashable {
     let dependsOn: [String]
     let networks: [Attachment]
 
-    var running: Bool { state == "running" }
+    /// Its VM exists: running, or standing still while paused.
+    var running: Bool { state == "running" || paused }
+    var paused: Bool { state == "paused" }
     var failed: Bool { state == "exited" && !status.hasPrefix("Exited (0)") }
     var shortID: String { String(id.prefix(12)) }
 }

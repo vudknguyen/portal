@@ -206,6 +206,8 @@ struct Container {
     restarts: u64,
     /// Stopped or killed on request, so its restart policy stands down.
     asked_to_stop: bool,
+    /// Its VM stands still (`docker pause`); it still counts as running.
+    paused: bool,
     /// As an earlier daemon saved it while it ran; it may be running still
     /// (see `Api::resume`).
     left_running: Option<Value>,
@@ -234,7 +236,7 @@ impl Container {
             // What a later daemon needs to take a running container over.
             "Run": match (&self.status, &self.sandbox) {
                 (Status::Running, Some(sandbox)) => json!({
-                    "Sandbox": sandbox, "Ports": self.ports, "Gateway": self.gateway, "Restarts": self.restarts,
+                    "Sandbox": sandbox, "Ports": self.ports, "Gateway": self.gateway, "Restarts": self.restarts, "Paused": self.paused,
                     "Links": self.links.iter().map(|link| json!({
                         "Network": link.network, "Segment": link.segment, "Address": link.address, "Aliases": link.aliases,
                     })).collect::<Vec<_>>(),
@@ -272,6 +274,7 @@ impl Container {
             failing: 0,
             restarts: 0,
             asked_to_stop: false,
+            paused: false,
             left_running: Some(state["Run"].clone()).filter(|_| state["Status"] == "running"),
             id,
         };
@@ -756,6 +759,7 @@ fn port_map(c: &Container) -> Value {
 fn state_name(c: &Container) -> &'static str {
     match c.status {
         Status::Created => "created",
+        Status::Running if c.paused => "paused",
         Status::Running => "running",
         Status::Exited => "exited",
     }
@@ -902,7 +906,7 @@ fn inspect(c: &Container) -> Value {
         "Path": argv.first(),
         "Args": argv.get(1..),
         "State": {
-            "Status": state_name(c), "Running": c.status == Status::Running, "Paused": false, "Restarting": false,
+            "Status": state_name(c), "Running": c.status == Status::Running, "Paused": c.paused, "Restarting": false,
             "OOMKilled": false, "Dead": false, "Pid": if c.status == Status::Running { 1 } else { 0 },
             "ExitCode": c.exit_code, "Error": "",
             "StartedAt": c.started.map_or(zero.clone(), rfc3339), "FinishedAt": c.finished.map_or(zero, rfc3339),
@@ -971,6 +975,7 @@ fn summary(c: &Container) -> Value {
     let (argv, _, _) = process_of(c);
     let status = match c.status {
         Status::Created => "Created".to_string(),
+        Status::Running if c.paused => format!("Up {} (Paused)", ago(c.started.unwrap_or(c.created))),
         Status::Running if c.health.is_empty() => format!("Up {}", ago(c.started.unwrap_or(c.created))),
         Status::Running => format!("Up {} ({})", ago(c.started.unwrap_or(c.created)), if c.health == "starting" { "health: starting" } else { &c.health }),
         Status::Exited => format!("Exited ({}) {} ago", c.exit_code, ago(c.finished.unwrap_or(c.created))),
@@ -1069,6 +1074,7 @@ impl Api {
             failing: 0,
             restarts: 0,
             asked_to_stop: false,
+            paused: false,
             left_running: None,
         };
         container.save();
@@ -1497,12 +1503,19 @@ impl Api {
             .collect();
         let alive = unclaimed.clone();
         let mut watches = Vec::new();
+        let mut repause = Vec::new();
         let idle = {
             let mut inner = self.inner.lock().unwrap();
             let left: Vec<(String, Value)> = inner.containers.values_mut().filter_map(|c| Some((c.id.clone(), c.left_running.take()?))).collect();
             for (id, run) in left {
                 let c = inner.containers.get_mut(&id).unwrap();
                 let sandbox = run["Sandbox"].as_str().unwrap_or("").to_string();
+                // A paused VM cannot be attached to: it goes on for the
+                // moment that takes, and is paused again below.
+                if run["Paused"] == true && alive.contains(&sandbox) {
+                    let _ = daemon::handle(&self.daemon, &json!({ "op": "resume", "id": sandbox }));
+                    repause.push(id.clone());
+                }
                 let session = Some(&sandbox).filter(|sandbox| alive.contains(sandbox)).and_then(|sandbox| {
                     let mut session = UnixStream::connect(paths::sandbox_socket(sandbox)).ok()?;
                     let mut hello = Vec::new();
@@ -1577,6 +1590,15 @@ impl Api {
             let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
         }
         self.refresh_hosts();
+        // Once their agents have heard all of the above.
+        if !repause.is_empty() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for id in repause {
+            if let Err((_, why)) = self.pause(&id, true) {
+                eprintln!("[docker] container {id} could not be paused again: {why}");
+            }
+        }
     }
 
     /// Destroy VMs whose volumes nothing uses any more (see `Attached`),
@@ -1601,6 +1623,7 @@ impl Api {
             let mut inner = self.inner.lock().unwrap();
             let Some(c) = inner.containers.get_mut(id) else { return };
             c.status = Status::Exited;
+            c.paused = false;
             c.exit_code = code;
             c.finished = Some(SystemTime::now());
             c.session = None;
@@ -1699,6 +1722,10 @@ impl Api {
             let early = starting && started.elapsed().is_ok_and(|run| run < probe.start_period);
             std::thread::sleep(if early { probe.start_interval.min(probe.interval) } else { probe.interval });
             let this_run = |c: &Container| c.status == Status::Running && c.started == Some(started);
+            // A paused container cannot answer; its health stays as it was.
+            if self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| this_run(c) && c.paused) {
+                continue;
+            }
             let found = {
                 let inner = self.inner.lock().unwrap();
                 inner.containers.get(&id).filter(|c| this_run(c)).and_then(|c| {
@@ -1794,6 +1821,31 @@ impl Api {
     }
 
     /// Send a signal to the main process; KILL takes the whole VM down.
+    /// `docker pause` and `unpause`: the container's VM stops where it
+    /// stands, using no CPU, and later goes on from there.
+    fn pause(&self, key: &str, on: bool) -> Reply {
+        let (id, sandbox) = {
+            let inner = self.inner.lock().unwrap();
+            let id = inner.resolve(key).ok_or(not_found(key))?;
+            let c = &inner.containers[&id];
+            let sandbox = c.sandbox.clone().filter(|_| c.status == Status::Running).ok_or((409, format!("Container {id} is not running")))?;
+            if c.paused == on {
+                return Err((409, format!("Container {id} is {}", if on { "already paused" } else { "not paused" })));
+            }
+            (id, sandbox)
+        };
+        daemon::handle(&self.daemon, &json!({ "op": if on { "pause" } else { "resume" }, "id": sandbox })).map_err(|e| (500, e))?;
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        if let Some(c) = inner.containers.get_mut(&id).filter(|c| c.status == Status::Running) {
+            c.paused = on;
+            c.save();
+            emit(&mut inner.events, if on { "pause" } else { "unpause" }, c);
+        }
+        self.changed.notify_all();
+        Ok((204, Value::Null))
+    }
+
     fn signal(&self, key: &str, signal: i32) -> Reply {
         let (id, sandbox, session) = {
             let mut inner = self.inner.lock().unwrap();
@@ -1805,6 +1857,8 @@ impl Api {
             }
             (id.clone(), c.sandbox.clone(), c.session.as_ref().and_then(|s| s.try_clone().ok()))
         };
+        // A paused container has to run again to take a signal.
+        let _ = self.pause(&id, false);
         if let Some(mut session) = session {
             let _ = proto::write_frame(&mut session, proto::SIGNAL, &[signal as u8]);
         }
@@ -2421,7 +2475,7 @@ impl Api {
             let (name, sandbox) = {
                 let inner = self.inner.lock().unwrap();
                 let c = inner.containers.get(id)?;
-                (c.name.clone(), c.sandbox.clone().filter(|_| c.status == Status::Running))
+                (c.name.clone(), c.sandbox.clone().filter(|_| c.status == Status::Running && !c.paused))
             };
             let used = sandbox.and_then(|sandbox| client::control_reply(&sandbox, "stats").ok()).map(|reply| String::from_utf8_lossy(&reply).into_owned());
             let mut now = usage(used.as_deref().unwrap_or(""));
@@ -2467,6 +2521,9 @@ impl Api {
             let inner = self.inner.lock().unwrap();
             let id = inner.resolve(key).ok_or(not_found(key))?;
             let c = &inner.containers[&id];
+            if c.paused {
+                return Err((409, format!("container {key} is paused")));
+            }
             c.sandbox.clone().filter(|_| c.status == Status::Running).ok_or((409, format!("container {key} is not running")))?
         };
         let listed = client::control_reply(&sandbox, "top").map_err(|e| (500, e))?;
@@ -2516,7 +2573,7 @@ impl Api {
         };
         let found = {
             let inner = self.inner.lock().unwrap();
-            inner.resolve(key).map(|id| inner.containers[&id].sandbox.clone().map(|sandbox| (sandbox, caps_of(&inner.containers[&id]))))
+            inner.resolve(key).map(|id| inner.containers[&id].sandbox.clone().filter(|_| !inner.containers[&id].paused).map(|sandbox| (sandbox, caps_of(&inner.containers[&id]))))
         };
         let (sandbox, caps) = match found {
             None => return fail(404, format!("No such container: {key}"), reader),
@@ -2611,7 +2668,7 @@ impl Api {
                 let running = inner.containers.values().filter(|c| c.status == Status::Running).count();
                 Ok((200, json!({
                     "ID": "portal", "Name": "portal", "Containers": inner.containers.len(), "ContainersRunning": running,
-                    "ContainersPaused": 0, "ContainersStopped": inner.containers.len() - running, "Images": 0,
+                    "ContainersPaused": inner.containers.values().filter(|c| c.paused).count(), "ContainersStopped": inner.containers.len() - running, "Images": 0,
                     "Driver": "portal-vm", "DriverStatus": [["Isolation", "one VM per container"]],
                     "OperatingSystem": "Portal", "OSType": "linux", "Architecture": "aarch64", "KernelVersion": "6.18",
                     "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": 0,
@@ -2710,6 +2767,10 @@ impl Api {
                 Err(e) => Err(e),
             },
             ("GET", ["containers", key, "top"]) => self.top(key),
+            ("POST", ["containers", key, action @ ("pause" | "unpause")]) => self.pause(key, *action == "pause"),
+            ("POST", ["containers", key, "exec"]) if resolve(key).is_ok_and(|id| self.inner.lock().unwrap().containers[&id].paused) => {
+                Err((409, format!("Container {key} is paused, unpause the container before exec")))
+            }
             ("POST", ["containers", key, "exec"]) => resolve(key).map(|container| {
                 let id = random_hex(32);
                 self.inner.lock().unwrap().execs.insert(id.clone(), ExecState { container, body, running: false, exit_code: 0, session: None });

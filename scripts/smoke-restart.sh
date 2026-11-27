@@ -17,7 +17,7 @@ started() { docker inspect "$1" --format '{{.State.StartedAt}}' 2>/dev/null | cu
 count() { pgrep -f "$P $1" | wc -l | tr -d ' '; }
 sandbox() { sed 's/.*"Sandbox":"\([^"]*\)".*/\1/' "$home/containers/$(docker inspect "$1" --format '{{.Id}}')/config.json"; }
 die() { pkill -9 -f "$P daemon" 2>/dev/null; sleep 2; }
-names="portal-live-count portal-live-web portal-live-short portal-live-lost"
+names="portal-live-count portal-live-web portal-live-short portal-live-lost portal-live-paused"
 
 eval "$($P docker up)"
 docker rm -f $names >/dev/null 2>&1
@@ -29,13 +29,15 @@ docker run -d --name portal-live-web --network portal-live-net -v portal-live-vo
   --health-cmd 'wget -q -O /dev/null http://localhost/n' --health-interval 1s $img httpd -f -p 80 -h /www >/dev/null 2>&1
 docker run -d --name portal-live-short $img sh -c 'sleep 5; echo last words; exit 7' >/dev/null 2>&1
 docker run -d --name portal-live-lost $img sleep 300 >/dev/null 2>&1
+docker run -d --name portal-live-paused $img sh -c 'i=0; while true; do i=$((i+1)); echo $i; sleep 0.2; done' >/dev/null 2>&1
 sleep 2
+docker pause portal-live-paused >/dev/null 2>&1
 before=$(started portal-live-count)
 lost=$(sandbox portal-live-lost)
 
 # The daemon dies.
 die
-check "the containers' VMs outlive the daemon, and only they" 4 "$(count runner)"
+check "the containers' VMs outlive the daemon, and only they" 5 "$(count runner)"
 check "a published port answers without a daemon" 1 "$(curl -s -m 3 http://localhost:18476/n | grep -c '^[0-9]')"
 # Meanwhile one container ends, and another's VM is lost.
 pkill -9 -f "$P runner.*$lost" 2>/dev/null
@@ -55,6 +57,10 @@ check "a shared volume still passes writes on" 1 "$(docker exec portal-live-web 
 check "the published port is still listed" "18476" "$(docker port portal-live-web 80 2>/dev/null | sed 's/.*://')"
 sleep 2
 check "health checks resume" "healthy" "$(docker inspect portal-live-web --format '{{.State.Health.Status}}' 2>/dev/null)"
+seen=$(docker logs portal-live-paused 2>/dev/null | wc -l); sleep 1
+check "a paused container is still paused, and has done nothing since" "paused 0 0" "$(state portal-live-paused) $(($(docker logs portal-live-paused 2>/dev/null | wc -l) - seen))"
+docker unpause portal-live-paused >/dev/null 2>&1; sleep 1
+check "and goes on when unpaused" "running 0 1" "$(state portal-live-paused) $(docker logs portal-live-paused 2>/dev/null | wc -l | awk -v seen="$seen" '{ print ($1 > seen) }')"
 
 # And once more, from a daemon that itself took them over.
 die
