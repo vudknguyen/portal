@@ -10,6 +10,12 @@ struct PortBinding: Hashable {
     let container: Int
 }
 
+/// A container's place on one network.
+struct Attachment: Hashable {
+    let network: String
+    let address: String
+}
+
 struct ContainerItem: Identifiable, Hashable {
     let id: String
     let name: String
@@ -19,6 +25,11 @@ struct ContainerItem: Identifiable, Hashable {
     let ports: [PortBinding]
     let project: String?
     let command: String
+    /// Its Compose service, which is also a name others reach it by.
+    let service: String?
+    /// The services Compose starts before this one.
+    let dependsOn: [String]
+    let networks: [Attachment]
 
     var running: Bool { state == "running" }
     var failed: Bool { state == "exited" && !status.hasPrefix("Exited (0)") }
@@ -130,6 +141,7 @@ final class Store {
             guard let host = p["PublicPort"] as? Int, let inside = p["PrivatePort"] as? Int, host > 0 else { return nil }
             return PortBinding(host: host, container: inside)
         }
+        let attached = (c["NetworkSettings"] as? [String: Any])?["Networks"] as? [String: [String: Any]] ?? [:]
         let name = (c["Names"] as? [String])?.first.map { String($0.drop(while: { $0 == "/" })) } ?? ""
         return ContainerItem(
             id: c["Id"] as? String ?? "",
@@ -139,7 +151,10 @@ final class Store {
             status: c["Status"] as? String ?? "",
             ports: Array(Set(ports)).sorted { $0.host < $1.host },
             project: labels["com.docker.compose.project"],
-            command: c["Command"] as? String ?? ""
+            command: c["Command"] as? String ?? "",
+            service: labels["com.docker.compose.service"],
+            dependsOn: (labels["com.docker.compose.depends_on"] ?? "").split(separator: ",").compactMap { $0.split(separator: ":").first.map(String.init) },
+            networks: attached.map { Attachment(network: $0.key, address: $0.value["IPAddress"] as? String ?? "") }.sorted { $0.network < $1.network }
         )
     }
 
@@ -207,6 +222,45 @@ final class Store {
         })
     }
 
+    /// Start or stop a Compose stack, one container after another: started
+    /// in the order of what depends on what, stopped in the reverse.
+    func perform(_ verb: String, onStack members: [ContainerItem]) {
+        var ordered: [ContainerItem] = []
+        var left = members.filter { $0.running != (verb == "start") }
+        while !left.isEmpty {
+            let waiting = Set(left.compactMap(\.service))
+            // Whatever waits on nothing still to come; all of it, should the
+            // services depend on each other in a circle.
+            let ready = left.filter { $0.dependsOn.allSatisfy { !waiting.contains($0) } }
+            let next = ready.isEmpty ? left : ready
+            ordered += next
+            left.removeAll { next.contains($0) }
+        }
+        if verb == "stop" { ordered.reverse() }
+        busy.formUnion(ordered.map(\.id))
+        let query = verb == "start" ? "" : "?t=5"
+        work.async {
+            var failure: String?
+            for container in ordered {
+                do {
+                    try self.docker.call("POST", "/containers/\(container.id)/\(verb)\(query)")
+                } catch {
+                    failure = failure ?? "\(container.name): \(error.localizedDescription)"
+                }
+                DispatchQueue.main.async {
+                    self.busy.remove(container.id)
+                    self.refresh()
+                }
+            }
+            if let failure { DispatchQueue.main.async { self.problem = failure } }
+        }
+    }
+
+    /// The other containers on a network.
+    func peers(of container: ContainerItem, on network: String) -> [ContainerItem] {
+        containers.filter { $0.id != container.id && $0.networks.contains { $0.network == network } }
+    }
+
     func remove(_ container: ContainerItem) {
         busy.insert(container.id)
         run({ try self.docker.call("DELETE", "/containers/\(container.id)?force=1") }, then: { _ in
@@ -237,6 +291,21 @@ final class Store {
             let pretty = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             return String(decoding: pretty, as: UTF8.self)
         }, then: { then($0 ?? "") })
+    }
+
+    /// The container's processes as a table, the way `docker top` prints it.
+    func processes(_ container: ContainerItem, then: @escaping (String) -> Void) {
+        work.async {
+            let top = try? self.docker.object("/containers/\(container.id)/top")
+            let rows = [top?["Titles"] as? [String] ?? []] + (top?["Processes"] as? [[String]] ?? [])
+            let columns = rows.map(\.count).max() ?? 0
+            let widths = (0..<columns).map { column in rows.map { $0.count > column ? $0[column].count : 0 }.max() ?? 0 }
+            let text = rows.map { row in
+                // The last column, the command, is as long as it is.
+                row.enumerated().map { $0.offset == columns - 1 ? $0.element : $0.element.padding(toLength: widths[$0.offset] + 2, withPad: " ", startingAt: 0) }.joined()
+            }.joined(separator: "\n")
+            DispatchQueue.main.async { then(top == nil ? "" : text) }
+        }
     }
 
     // MARK: Portal itself
@@ -364,5 +433,61 @@ final class LogStream {
         connection = nil
         lock.unlock()
         onText = nil
+    }
+}
+
+/// What a running container is using, as Portal reports it each second.
+/// It is followed only while something shows it.
+final class UsageStream {
+    private var connection: Connection?
+    private let lock = NSLock()
+    private var stopped = false
+    var onUsage: ((String) -> Void)?
+
+    func start(_ docker: Docker, container: String) {
+        Thread { [self] in
+            guard let stream = try? docker.open("/containers/\(container)/stats") else { return }
+            lock.lock()
+            connection = stream
+            let late = stopped
+            lock.unlock()
+            if late { return }
+            var pending = Data()
+            while let data = stream.next() {
+                pending.append(data)
+                while let end = pending.firstIndex(of: 10) {
+                    let line = pending[pending.startIndex..<end]
+                    pending.removeSubrange(pending.startIndex...end)
+                    guard let sample = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+                    let text = UsageStream.describe(sample)
+                    DispatchQueue.main.async { self.onUsage?(text) }
+                }
+            }
+        }.start()
+    }
+
+    /// "CPU 1.5% · 84 MB of 2 GB", or nothing for a container that is not running.
+    static func describe(_ sample: [String: Any]) -> String {
+        func number(_ path: String...) -> Double {
+            var value: Any? = sample
+            for key in path { value = (value as? [String: Any])?[key] }
+            return (value as? NSNumber)?.doubleValue ?? 0
+        }
+        let limit = number("memory_stats", "limit")
+        guard limit > 0 else { return "" }
+        let busy = number("cpu_stats", "cpu_usage", "total_usage") - number("precpu_stats", "cpu_usage", "total_usage")
+        let all = number("cpu_stats", "system_cpu_usage") - number("precpu_stats", "system_cpu_usage")
+        let memory = { (bytes: Double) in ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory) }
+        let cpu = all > 0 && number("precpu_stats", "system_cpu_usage") > 0 ? String(format: "CPU %.1f%% · ", busy / all * number("cpu_stats", "online_cpus") * 100) : ""
+        return "\(cpu)\(memory(number("memory_stats", "usage"))) of \(memory(limit))"
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        connection?.cancel()
+        connection = nil
+        lock.unlock()
+        onUsage = nil
     }
 }

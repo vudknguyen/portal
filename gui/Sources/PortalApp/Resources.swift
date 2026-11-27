@@ -110,6 +110,10 @@ struct NetworksView: View {
             TableColumn("Network") { Text($0.name).lineLimit(1) }
             TableColumn("Driver") { Text($0.driver).foregroundStyle(.secondary) }.width(80)
             TableColumn("Address range") { Text($0.subnet).monospacedDigit() }.width(140)
+            TableColumn("Containers") { network in
+                let names = store.containers.filter { $0.networks.contains { $0.network == network.name } }.map(\.name)
+                Text(names.joined(separator: ", ")).lineLimit(1).help(names.joined(separator: "\n"))
+            }
         }
         .contextMenu(forSelectionType: NetworkItem.ID.self) { ids in
             if let network = store.networks.first(where: { ids.contains($0.id) }), !network.builtin {

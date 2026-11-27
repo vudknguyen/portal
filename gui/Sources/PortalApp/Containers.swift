@@ -6,6 +6,8 @@ struct ContainersView: View {
     @State private var selection: String?
     @State private var search = ""
     @State private var runningOnly = false
+    /// Stacks whose containers are folded away.
+    @State private var collapsed: Set<String> = []
 
     private var shown: [ContainerItem] {
         store.containers.filter { c in
@@ -14,20 +16,26 @@ struct ContainersView: View {
         }
     }
 
-    /// Compose projects first, each as a group; the rest under one heading.
-    private var groups: [(title: String, items: [ContainerItem])] {
+    /// Compose stacks first, each as a group; the rest under one heading.
+    private var groups: [(stack: String?, items: [ContainerItem])] {
         let byProject = Dictionary(grouping: shown) { $0.project ?? "" }
         return byProject.keys.sorted { ($0.isEmpty ? 1 : 0, $0) < ($1.isEmpty ? 1 : 0, $1) }.map { key in
-            (key.isEmpty ? "Containers" : key, byProject[key]!)
+            (key.isEmpty ? nil : key, byProject[key]!)
         }
     }
+
+    /// A stack is selected under this name, a container under its ID.
+    static func key(stack: String) -> String { "stack:" + stack }
 
     var body: some View {
         HSplitView {
             list.frame(minWidth: 340, idealWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
             if let selected = store.containers.first(where: { $0.id == selection }) {
-                ContainerDetail(container: selected)
+                ContainerDetail(container: selected, select: { selection = $0 })
                     .id(selected.id)
+                    .frame(minWidth: 380, idealWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+            } else if let stack = store.containers.compactMap(\.project).first(where: { ContainersView.key(stack: $0) == selection }) {
+                StackDetail(stack: stack, select: { selection = $0 })
                     .frame(minWidth: 380, idealWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -41,7 +49,7 @@ struct ContainersView: View {
         .onChange(of: store.containers.count) {
             // Debugging aid, with PORTAL_SNAPSHOT: open this container.
             if let name = ProcessInfo.processInfo.environment["PORTAL_SELECT"], selection == nil {
-                selection = store.containers.first { $0.name == name }?.id
+                selection = store.containers.first { $0.name == name }?.id ?? (store.containers.contains { $0.project == name } ? ContainersView.key(stack: name) : nil)
             }
         }
         .navigationTitle("Containers")
@@ -62,10 +70,23 @@ struct ContainersView: View {
             ContentUnavailableView.search(text: search)
         } else {
             List(selection: $selection) {
-                ForEach(groups, id: \.title) { group in
-                    SwiftUI.Section(group.title) {
-                        ForEach(group.items) { container in
-                            ContainerRow(container: container).tag(container.id)
+                ForEach(groups, id: \.stack) { group in
+                    if let stack = group.stack {
+                        // The stack's own row: select it for its network map.
+                        StackRow(stack: stack, members: store.containers.filter { $0.project == stack }, collapsed: collapsed.contains(stack)) {
+                            collapsed.formSymmetricDifference([stack])
+                        }
+                        .tag(ContainersView.key(stack: stack))
+                        if !collapsed.contains(stack) {
+                            ForEach(group.items) { container in
+                                ContainerRow(container: container).padding(.leading, 18).tag(container.id)
+                            }
+                        }
+                    } else {
+                        SwiftUI.Section(groups.count > 1 ? "Other containers" : "Containers") {
+                            ForEach(group.items) { container in
+                                ContainerRow(container: container).tag(container.id)
+                            }
                         }
                     }
                 }
@@ -83,6 +104,451 @@ struct StatusDot: View {
             .fill(container.running ? Color.green : container.failed ? Color.red : Color.secondary.opacity(0.4))
             .frame(width: 9, height: 9)
             .help(container.status)
+    }
+}
+
+/// A Compose stack in the list: how much of it runs, and all of it started
+/// or stopped at once.
+struct StackRow: View {
+    @Environment(Store.self) private var store
+    let stack: String
+    let members: [ContainerItem]
+    let collapsed: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        let running = members.filter(\.running).count
+        HStack(spacing: 8) {
+            Button(action: toggle) {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down").font(.caption.weight(.semibold)).frame(width: 12)
+            }
+            .buttonStyle(.borderless)
+            .help(collapsed ? "Show its containers" : "Hide its containers")
+            Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
+            Text(stack).fontWeight(.semibold).lineLimit(1)
+            Spacer(minLength: 8)
+            Text("\(running) of \(members.count) running").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if members.contains(where: { store.busy.contains($0.id) }) {
+                ProgressView().controlSize(.small).frame(width: 44)
+            } else {
+                HStack(spacing: 6) {
+                    Button { store.perform("start", onStack: members) } label: { Image(systemName: "play.fill") }
+                        .help("Start the stack")
+                        .disabled(running == members.count)
+                    Button { store.perform("stop", onStack: members) } label: { Image(systemName: "stop.fill") }
+                        .help("Stop the stack")
+                        .disabled(running == 0)
+                }
+                .buttonStyle(.borderless)
+                .frame(width: 44)
+            }
+        }
+        .padding(.vertical, 4)
+        .contextMenu {
+            Button("Start All") { store.perform("start", onStack: members) }.disabled(running == members.count)
+            Button("Stop All") { store.perform("stop", onStack: members) }.disabled(running == 0)
+        }
+    }
+}
+
+/// A heading in a detail pane.
+struct Heading: View {
+    let title: String
+    var note = ""
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.headline)
+            Text(note).font(.callout.monospacedDigit()).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+}
+
+/// Another container, as a line that opens it.
+struct PeerRow: View {
+    let peer: ContainerItem
+    let address: String
+    let select: (String) -> Void
+
+    var body: some View {
+        Button { select(peer.id) } label: {
+            HStack(spacing: 8) {
+                StatusDot(container: peer)
+                Text(peer.service ?? peer.name).lineLimit(1)
+                if peer.service != nil {
+                    Text(peer.name).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Text(address).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(peer.running ? 1 : 0.55)
+        .help(peer.running ? "Show \(peer.name)" : "\(peer.name) is not running")
+    }
+}
+
+/// Who a container can talk to: the containers that share a network with
+/// it, by the names they answer to there, and the ports open on this Mac.
+struct ConnectionsView: View {
+    @Environment(Store.self) private var store
+    let container: ContainerItem
+    let select: (String) -> Void
+
+    var body: some View {
+        let reachable = Set(container.networks.flatMap { store.peers(of: container, on: $0.network) }.map(\.id))
+        let apart = store.containers.filter { $0.id != container.id && $0.project != nil && $0.project == container.project && !reachable.contains($0.id) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if !container.ports.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Heading(title: "From this Mac")
+                        ForEach(container.ports, id: \.self) { port in
+                            HStack(spacing: 6) {
+                                Link("localhost:\(String(port.host))", destination: URL(string: "http://localhost:\(port.host)")!)
+                                Text("→ port \(String(port.container)) in the container").foregroundStyle(.secondary)
+                            }
+                            .font(.callout.monospacedDigit())
+                        }
+                    }
+                }
+                if container.networks.isEmpty {
+                    Text("This container is on no network.").foregroundStyle(.secondary)
+                }
+                ForEach(container.networks, id: \.self) { attachment in
+                    let peers = store.peers(of: container, on: attachment.network)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Heading(title: attachment.network, note: attachment.address)
+                        if peers.isEmpty {
+                            Text("No other container is on this network.").font(.callout).foregroundStyle(.secondary)
+                        }
+                        ForEach(peers) { peer in
+                            PeerRow(peer: peer, address: peer.networks.first { $0.network == attachment.network }?.address ?? "", select: select)
+                        }
+                    }
+                }
+                if !apart.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Heading(title: "Out of reach")
+                        ForEach(apart) { peer in
+                            PeerRow(peer: peer, address: peer.networks.map(\.network).joined(separator: ", "), select: select)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+/// Lays views out in a row, moving on to a new row when one is full.
+struct Flow: Layout {
+    var spacing: CGFloat = 6
+
+    private func rows(_ subviews: Subviews, width: CGFloat) -> (size: CGSize, origins: [CGPoint]) {
+        var (x, y, height, widest): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        var origins: [CGPoint] = []
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width {
+                (x, y, height) = (0, y + height + spacing, 0)
+            }
+            origins.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            (height, widest) = (max(height, size.height), max(widest, x - spacing))
+        }
+        return (CGSize(width: widest, height: y + height), origins)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        rows(subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, origin) in zip(subviews, rows(subviews, width: bounds.width).origins) {
+            view.place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
+        }
+    }
+}
+
+/// The colours networks are told apart by, in the order of their names.
+enum NetworkColor {
+    static let all: [Color] = [.blue, .orange, .green, .purple, .pink, .teal, .yellow, .red]
+    static func of(_ network: String, in networks: [String]) -> Color {
+        all[(networks.firstIndex(of: network) ?? 0) % all.count]
+    }
+}
+
+/// A container as a small label: its service name inside its own stack,
+/// its full name, in italics, outside it.
+struct Chip: View {
+    let node: ContainerItem
+    let stack: String
+    var chosen = false
+    /// Networks to mark it with, as dots.
+    var dots: [Color] = []
+    let action: () -> Void
+    /// Text on the chosen chip, which is filled with the text colour.
+    private let ink = Color(nsColor: .textBackgroundColor)
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if node.project == stack {
+                    Text(node.service ?? node.name)
+                } else {
+                    Text(node.name).italic()
+                }
+                if let port = node.ports.first {
+                    Text(":\(String(port.host))").font(.caption.monospacedDigit()).foregroundStyle(chosen ? ink : Color.secondary)
+                }
+                ForEach(Array(dots.enumerated()), id: \.offset) { Circle().fill($0.element).frame(width: 7, height: 7) }
+            }
+            .fontWeight(chosen ? .semibold : .regular)
+            .foregroundStyle(chosen ? ink : Color.primary)
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(chosen ? Color.primary : Color.secondary.opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(node.running || chosen ? 1 : 0.55)
+        .help(([node.name + (node.running ? "" : " (not running)")] + node.networks.map { "\($0.network)  \($0.address)" }).joined(separator: "\n"))
+    }
+}
+
+/// By network: a card for each network with the containers on it. A dot on
+/// a container marks another network it is also on.
+struct NetworkCards: View {
+    @Environment(Store.self) private var store
+    let nodes: [ContainerItem]
+    let networks: [String]
+    let stack: String
+    let short: (String) -> String
+    let pick: (ContainerItem) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 12, alignment: .top)], alignment: .leading, spacing: 12) {
+            ForEach(networks, id: \.self) { network in
+                let color = NetworkColor.of(network, in: networks)
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(short(network)).fontWeight(.semibold).foregroundStyle(color).lineLimit(1).help(network)
+                        Text(store.networks.first { $0.name == network }?.subnet ?? "").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Flow {
+                        ForEach(nodes.filter { $0.networks.contains { $0.network == network } }) { node in
+                            let others = node.networks.map(\.network).filter { $0 != network && networks.contains($0) }
+                            Chip(node: node, stack: stack, dots: others.map { NetworkColor.of($0, in: networks) }) { pick(node) }
+                        }
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(alignment: .top) {
+                    UnevenRoundedRectangle(topLeadingRadius: 8, topTrailingRadius: 8).fill(color).frame(height: 3)
+                }
+            }
+        }
+    }
+}
+
+/// Where the lines in `ServiceReach` join: the card (under ""), each
+/// network's name (under the network), and its containers (under "to " and the network).
+struct Joints: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// By service: one container, and for each network it is on the containers
+/// it reaches there; then its ports on this Mac.
+struct ServiceReach: View {
+    let nodes: [ContainerItem]
+    let networks: [String]
+    let stack: String
+    let short: (String) -> String
+    @Binding var focus: String?
+    let open: (String) -> Void
+
+    var body: some View {
+        let chosen = nodes.first { $0.id == focus } ?? nodes.first
+        VStack(alignment: .leading, spacing: 16) {
+            Flow {
+                ForEach(nodes) { node in
+                    Chip(node: node, stack: stack, chosen: node.id == chosen?.id) { focus = node.id }
+                }
+            }
+            if let chosen {
+                let mine = chosen.networks.map(\.network).filter { networks.contains($0) }
+                HStack(alignment: .center, spacing: 0) {
+                    Button { open(chosen.id) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 7) {
+                                StatusDot(container: chosen)
+                                Text(chosen.project == stack ? chosen.service ?? chosen.name : chosen.name).font(.headline).lineLimit(1)
+                            }
+                            Text(chosen.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        .padding(12)
+                        .frame(width: 150, alignment: .leading)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.secondary.opacity(0.5)))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show \(chosen.name)")
+                    .anchorPreference(key: Joints.self, value: .bounds) { ["": $0] }
+                    // Room for the curves from the card to each network.
+                    Color.clear.frame(width: 56, height: 1)
+                    Grid(alignment: .leading, horizontalSpacing: 26, verticalSpacing: 12) {
+                        ForEach(mine, id: \.self) { network in
+                            let color = NetworkColor.of(network, in: networks)
+                            let peers = nodes.filter { node in node.id != chosen.id && node.networks.contains { $0.network == network } }
+                            GridRow(alignment: .center) {
+                                Text(short(network))
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(color)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(color.opacity(0.2), in: Capsule())
+                                    .help(network)
+                                    .anchorPreference(key: Joints.self, value: .bounds) { [network: $0] }
+                                if peers.isEmpty {
+                                    Text("nobody else").foregroundStyle(.secondary)
+                                } else {
+                                    Flow {
+                                        ForEach(peers) { peer in
+                                            Chip(node: peer, stack: stack) { focus = peer.id }
+                                        }
+                                    }
+                                    .anchorPreference(key: Joints.self, value: .bounds) { ["to " + network: $0] }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        if mine.isEmpty {
+                            Text("On no network.").foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                // A curve from the card to each network's name, fanning out from the card's edge.
+                .backgroundPreferenceValue(Joints.self) { joints in
+                    GeometryReader { proxy in
+                        if let card = joints[""].map({ proxy[$0] }) {
+                            ForEach(Array(mine.enumerated()), id: \.element) { n, network in
+                                if let name = joints[network].map({ proxy[$0] }) {
+                                    let from = CGPoint(x: card.maxX, y: card.midY + (CGFloat(n) - CGFloat(mine.count - 1) / 2) * min(9, (card.height - 24) / CGFloat(max(mine.count, 1))))
+                                    let to = CGPoint(x: name.minX, y: name.midY)
+                                    Path { path in
+                                        path.move(to: from)
+                                        path.addCurve(to: to, control1: CGPoint(x: from.x + (to.x - from.x) * 0.55, y: from.y), control2: CGPoint(x: to.x - (to.x - from.x) * 0.55, y: to.y))
+                                    }
+                                    .stroke(NetworkColor.of(network, in: networks), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                    Circle().fill(NetworkColor.of(network, in: networks)).frame(width: 7, height: 7).position(from)
+                                    // On from the name to its containers; a bar gathers them when they fill several rows.
+                                    if let group = joints["to " + network].map({ proxy[$0] }) {
+                                        Path { path in
+                                            path.move(to: CGPoint(x: name.maxX, y: name.midY))
+                                            if group.height > name.height * 1.5 {
+                                                path.addLine(to: CGPoint(x: group.minX - 8, y: name.midY))
+                                                path.move(to: CGPoint(x: group.minX - 8, y: group.minY + 6))
+                                                path.addLine(to: CGPoint(x: group.minX - 8, y: group.maxY - 6))
+                                            } else {
+                                                path.addLine(to: CGPoint(x: group.minX - 3, y: name.midY))
+                                            }
+                                        }
+                                        .stroke(NetworkColor.of(network, in: networks), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("From this Mac").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                    if chosen.ports.isEmpty {
+                        Text("No port is published.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(chosen.ports, id: \.self) { port in
+                        HStack(spacing: 6) {
+                            Link("localhost:\(String(port.host))", destination: URL(string: "http://localhost:\(port.host)")!)
+                            Text("→ port \(String(port.container))").foregroundStyle(.secondary)
+                        }
+                        .font(.callout.monospacedDigit())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A Compose stack: how much of it runs, and its network map.
+struct StackDetail: View {
+    @Environment(Store.self) private var store
+    let stack: String
+    let select: (String) -> Void
+    /// PORTAL_TAB=service opens the other view first, for snapshots.
+    @State private var view = ProcessInfo.processInfo.environment["PORTAL_TAB"] == "service" ? "service" : "network"
+    /// The container "By service" is about.
+    @State private var focus: String?
+
+    var body: some View {
+        let members = store.containers.filter { $0.project == stack }
+        let networks = Array(Set(members.flatMap { $0.networks.map(\.network) })).sorted()
+        // Compose names a stack's networks <stack>_<name>; the short name reads better.
+        let short = { (network: String) in network.hasPrefix(stack + "_") ? String(network.dropFirst(stack.count + 1)) : network }
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
+                Text(stack).font(.headline).lineLimit(1)
+                Text("\(members.filter(\.running).count) of \(members.count) running · \(counted(networks.count, "network"))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Picker("", selection: $view) {
+                    Text("By network").tag("network")
+                    Text("By service").tag("service")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Containers from outside the stack that sit on its networks belong in the picture.
+                    let nodes = members + store.containers.filter { c in c.project != stack && c.networks.contains { networks.contains($0.network) } }
+                    if view == "network" {
+                        NetworkCards(nodes: nodes, networks: networks, stack: stack, short: short) { node in
+                            focus = node.id
+                            view = "service"
+                        }
+                    } else {
+                        ServiceReach(nodes: nodes, networks: networks, stack: stack, short: short, focus: $focus, open: select)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        // For the networks' address ranges.
+        .onAppear { store.loadNetworks() }
     }
 }
 
@@ -149,28 +615,21 @@ struct ContainerRow: View {
 struct ContainerDetail: View {
     @Environment(Store.self) private var store
     let container: ContainerItem
-    @State private var tab = "Logs"
+    /// Shows another container in place of this one.
+    var select: (String) -> Void = { _ in }
+    /// PORTAL_TAB opens another tab first, for snapshots (see PORTAL_SNAPSHOT).
+    @State private var tab = ProcessInfo.processInfo.environment["PORTAL_TAB"] ?? "Logs"
     @State private var details = ""
+    @State private var processes = ""
+    @State private var usage = ""
+    @State private var usageStream: UsageStream?
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 StatusDot(container: container)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(container.name).font(.headline).lineLimit(1)
-                    Text("\(container.image) · \(container.shortID) · \(container.status)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .textSelection(.enabled)
-                }
+                Text(container.name).font(.headline).lineLimit(1)
                 Spacer()
-                Picker("", selection: $tab) {
-                    Text("Logs").tag("Logs")
-                    Text("Details").tag("Details")
-                }
-                .pickerStyle(.segmented)
-                .fixedSize()
                 Button { store.perform("restart", on: container) } label: { Image(systemName: "arrow.clockwise") }
                     .help("Restart")
                     .disabled(!container.running)
@@ -179,15 +638,65 @@ struct ContainerDetail: View {
                     .disabled(!container.running)
             }
             .padding(.horizontal, 12)
+            .padding(.top, 8)
+            // A line of its own: beside the buttons it had no room.
+            HStack(spacing: 0) {
+                Text("\(container.image) · \(container.shortID) · \(container.status)")
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+                Spacer(minLength: 12)
+                Text(usage).monospacedDigit().lineLimit(1).layoutPriority(1)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+            Picker("", selection: $tab) {
+                Text("Logs").tag("Logs")
+                Text("Processes").tag("Processes")
+                Text("Network").tag("Network")
+                Text("Details").tag("Details")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
             Divider()
             if tab == "Logs" {
                 LogView(docker: store.docker, container: container.id)
+            } else if tab == "Network" {
+                ConnectionsView(container: container, select: select)
+            } else if tab == "Processes" {
+                TextPane(text: container.running ? processes : "The container is not running.")
+                    .task(id: container.running) {
+                        // Current while it is looked at.
+                        while container.running && !Task.isCancelled {
+                            store.processes(container) { processes = $0 }
+                            try? await Task.sleep(for: .seconds(3))
+                        }
+                    }
             } else {
                 TextPane(text: details)
                     .onAppear { store.inspect(container) { details = $0 } }
             }
         }
+        .onAppear { follow(container.running) }
+        .onChange(of: container.running) { follow(container.running) }
+        .onDisappear { follow(false) }
+    }
+
+    /// CPU and memory in the heading, while the container runs and is shown.
+    private func follow(_ on: Bool) {
+        usageStream?.stop()
+        usageStream = nil
+        usage = ""
+        guard on else { return }
+        let stream = UsageStream()
+        stream.onUsage = { usage = $0 }
+        stream.start(store.docker, container: container.id)
+        usageStream = stream
     }
 }
 
