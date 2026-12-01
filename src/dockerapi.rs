@@ -1333,7 +1333,7 @@ impl Api {
         let host_config = &body["HostConfig"];
         let network = host_config["NetworkMode"].as_str() != Some("none");
         let cpus = host_config["NanoCpus"].as_u64().filter(|&n| n > 0).map_or(2, |n| n.div_ceil(1_000_000_000));
-        let mem_mb = host_config["Memory"].as_u64().filter(|&m| m > 0).map_or(2048, |m| (m >> 20).max(128));
+        let mem_mb = host_config["Memory"].as_u64().filter(|&m| m > 0).map_or(default_memory(), |m| (m >> 20).max(128));
         // Its own root disk: a clone of the image's on the first start, the
         // same disk with whatever it wrote on every later one.
         let disk = container_dir(&id).join("rootfs.img");
@@ -2039,6 +2039,14 @@ fn forget(id: &str) {
     if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
         let _ = std::fs::remove_dir_all(container_dir(id));
     }
+}
+
+/// The memory, in MB, of the VM of a container that names no limit
+/// (`docker run -m`). A VM cannot grow past the size it starts with, and a
+/// larger one costs the Mac more even while idle: about 22 MB for each GB.
+/// PORTAL_MEMORY, set where the daemon starts, changes it.
+fn default_memory() -> u64 {
+    std::env::var("PORTAL_MEMORY").ok().and_then(|mb| mb.parse().ok()).unwrap_or(1024).max(128)
 }
 
 /// Docker's statistics for a container, from what its VM's agent reported

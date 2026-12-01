@@ -289,8 +289,12 @@ pub(crate) struct State {
 
 pub(crate) type Shared = Arc<Mutex<State>>;
 
+/// Spare VMs kept booted and paused for the next `create` of the same kind
+/// (`PORTAL_POOL`). None by default: a VM boots in about 0.3 seconds, and a
+/// spare saves only some 40 ms of that while holding 55 MB of the Mac's
+/// memory. Docker containers never use one.
 fn pool_size() -> usize {
-    std::env::var("PORTAL_POOL").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
+    std::env::var("PORTAL_POOL").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 /// Most warm VMs kept across all specs (`PORTAL_POOL_MAX`, default 3). Each
@@ -1042,12 +1046,8 @@ pub fn run() -> ! {
             eprintln!("[portald] docker api: {e}");
         }
     }
-    // Warm the default spec right away if its image is installed.
-    if let Ok(spec) = parse_spec(&json!({})) {
-        if paths::image_dir(&spec.image).join("kernel").exists() {
-            replenish(&state, &spec);
-        }
-    }
+    // No spare VM is booted in advance: Docker containers never use one.
+    // With PORTAL_POOL set, the first `create` of a kind starts one for the next.
     for stream in listener.incoming().flatten() {
         let state = state.clone();
         std::thread::spawn(move || client(state, stream));
