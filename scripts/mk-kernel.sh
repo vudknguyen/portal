@@ -2,7 +2,8 @@
 # Build Portal's own guest kernel: the Alpine `virt` configuration with the
 # drivers a sandbox needs compiled in and every other module dropped, so
 # boot does not spend time loading modules or probing hardware that a
-# Portal VM never has. Output: assets/kernel/Image and assets/kernel/config.
+# Portal VM never has; then made smaller, quieter when idle, and harder to
+# attack (see the three groups of options below). Output: assets/kernel/Image and assets/kernel/config.
 #
 # The build runs inside a Portal sandbox (a native Linux arm64 machine):
 #
@@ -167,6 +168,29 @@ for off in DEBUG_INFO DEBUG_INFO_BTF DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT KVM VIRT
   scripts/config -d $off
 done
 scripts/config -e DEBUG_INFO_NONE
+# Smaller: a Portal VM has a few CPUs on one memory node, boots from a
+# device tree with no firmware tables, never sleeps, has no screen or
+# keyboard, runs no 32-bit programs (Apple CPUs cannot) and loads no
+# modules, since everything it needs is compiled in. Fewer CPUs to plan for
+# shrinks the tables the kernel keeps by megabytes in every VM.
+for off in NUMA MODULES HIBERNATION SUSPEND ACPI EFI VT INPUT HYPERV COMPAT KSM ZSWAP MPTCP KPROBES; do
+  scripts/config -d $off
+done
+scripts/config --set-val NR_CPUS 64
+# Quieter: an idle VM should cost the Mac next to nothing. Fewer timer
+# ticks, none while idle; huge pages only for programs that ask.
+scripts/config -d HZ_1000 -e HZ_250 --set-val HZ 250 -d NO_HZ_FULL -e NO_HZ_IDLE
+scripts/config -d TRANSPARENT_HUGEPAGE_ALWAYS -e TRANSPARENT_HUGEPAGE_MADVISE
+# Harder to attack from inside a container, which shares this kernel with
+# the agent of Portal: the kernel sits at a random address (the VM is given a
+# seed), copies are bounds-checked, the lists of the allocator are protected,
+# and the ways to read or replace the running kernel are gone.
+for on in RANDOMIZE_BASE FORTIFY_SOURCE SLAB_FREELIST_HARDENED; do
+  scripts/config -e $on
+done
+for off in KEXEC KEXEC_FILE CRASH_DUMP DEVMEM MAGIC_SYSRQ DEBUG_FS; do
+  scripts/config -d $off
+done
 make olddefconfig >> /build/config.log 2>&1
 for on in BPF_SYSCALL CGROUP_BPF CGROUP_PIDS CGROUP_DEVICE CGROUP_FREEZER CPUSETS MEMCG CFS_BANDWIDTH BLK_CGROUP \
           NET_CLS_CGROUP CGROUP_NET_PRIO SECCOMP SECCOMP_FILTER USER_NS NETFILTER_ADVANCED BRIDGE_VLAN_FILTERING \
@@ -180,6 +204,12 @@ for need in VIRTIO_BLK EXT4_FS VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS PACKET FUSE_F
             NETFILTER_XT_MATCH_STATISTIC NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_MARK IP_SET IP_VS CGROUP_BPF CGROUP_PIDS MEMCG CPUSETS \
             NET_9P NET_9P_FD 9P_FS; do
   grep -q "^CONFIG_$need=y" .config || { echo "CONFIG_$need is not built in"; exit 1; }
+done
+for want in NR_CPUS=64 HZ=250 RANDOMIZE_BASE=y FORTIFY_SOURCE=y SLAB_FREELIST_HARDENED=y; do
+  grep -q "^CONFIG_$want$" .config || { echo "CONFIG_$want did not take"; exit 1; }
+done
+for gone in NUMA MODULES ACPI EFI COMPAT KEXEC DEVMEM; do
+  grep -q "^CONFIG_$gone=" .config && { echo "CONFIG_$gone is still on"; exit 1; }
 done
 echo "modules left: $(grep -c "=m$" .config), built in: $(grep -c "=y$" .config)"
 '

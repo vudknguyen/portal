@@ -586,6 +586,10 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
         Some("confine") => {
             let ro = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
             for (path, bind) in [(c"/proc/sys", true), (c"/proc/sysrq-trigger", true), (c"/sys/fs/cgroup", false), (c"/sys", false)] {
+                // A kernel built without a control has nothing to protect there.
+                if !std::path::Path::new(&*path.to_string_lossy()).exists() {
+                    continue;
+                }
                 let ok = unsafe {
                     (!bind || libc::mount(path.as_ptr(), path.as_ptr(), std::ptr::null(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) == 0)
                         && libc::mount(std::ptr::null(), path.as_ptr(), std::ptr::null(), ro, std::ptr::null()) == 0
