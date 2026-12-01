@@ -65,7 +65,8 @@ enum Section: String, CaseIterable, Identifiable {
 
 struct MainView: View {
     @Environment(Store.self) private var store
-    @State private var section: Section? = .containers
+    /// PORTAL_SECTION opens another page first, for snapshots (see PORTAL_SNAPSHOT).
+    @State private var section: Section? = ProcessInfo.processInfo.environment["PORTAL_SECTION"].flatMap(Section.init(rawValue:)) ?? .containers
 
     var body: some View {
         @Bindable var store = store
@@ -73,6 +74,8 @@ struct MainView: View {
             List(Section.allCases, selection: $section) { section in
                 Label(section.rawValue, systemImage: section.symbol)
                     .badge(section == .containers ? store.containers.filter(\.running).count : 0)
+                    // The list selects by this, not by the row's own ID, which is a string.
+                    .tag(section)
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 240)
             .safeAreaInset(edge: .bottom) { PowerBar() }

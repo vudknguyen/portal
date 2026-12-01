@@ -25,7 +25,7 @@ id=$(docker inspect portal-keep --format '{{.Id}}' 2>/dev/null)
 check "the container has its own disk on the Mac" "yes" "$([ -f "$home/containers/$id/rootfs.img" ] && echo yes)"
 
 # A killed container keeps what it wrote.
-docker run -d --name portal-run $img sh -c 'echo before-kill > /f; sleep 300' >/dev/null 2>&1
+docker run -d --name portal-run --label portal-smoke=persist $img sh -c 'echo before-kill > /f; sleep 300' >/dev/null 2>&1
 sleep 1
 docker kill portal-run >/dev/null 2>&1
 check "kill ends the container" "exited 137" "$(state portal-run)"
@@ -57,11 +57,16 @@ check "the container is still running" "running 0" "$(state portal-crash)"
 check "with its files" "saved" "$(docker exec portal-crash cat /f 2>/dev/null)"
 
 # Removal deletes the files; prune removes what is stopped.
+crashed=$(docker inspect portal-crash --format '{{.Id}}' 2>/dev/null)
 docker rm -f portal-crash >/dev/null 2>&1
 docker stop -t 1 portal-run >/dev/null 2>&1
-docker container prune -f >/dev/null 2>&1
-check "prune removes stopped containers" 0 "$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')"
-check "removed containers leave nothing on disk" 0 "$(ls "$home/containers" 2>/dev/null | wc -l | tr -d ' ')"
+# Only this script's own: other containers on this Mac are not its to remove.
+mine=$(docker ps -aq --no-trunc --filter label=portal-smoke=persist 2>/dev/null)
+docker container prune -f --filter label=portal-smoke=persist >/dev/null 2>&1
+check "prune removes stopped containers" "1 0" "$(echo "$mine" | grep -c .) $(docker ps -aq --filter label=portal-smoke=persist 2>/dev/null | wc -l | tr -d ' ')"
+check "removed containers leave nothing on disk" 0 "$(for id in $mine $crashed; do ls -d "$home/containers/$id" 2>/dev/null; done | wc -l | tr -d ' ')"
+check "a prune with a filter Portal does not know is refused" 1 "$(docker container prune -f --filter until=1h 2>&1 | grep -c 'by label only')"
+docker rm -f portal-keep >/dev/null 2>&1
 docker network rm portal-keep-net >/dev/null 2>&1
 $P docker down >/dev/null 2>&1
 

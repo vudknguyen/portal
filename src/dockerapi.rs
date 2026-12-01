@@ -595,6 +595,42 @@ impl Api {
     }
 
     /// One request to the image engine's own Docker API.
+    /// A container made from an image, named as on the command line or by its ID.
+    fn image_user(&self, reference: &str) -> Option<String> {
+        let reference = percent_decode(reference);
+        let tagged = if reference.rsplit('/').next().is_some_and(|last| last.contains(':')) { reference.clone() } else { format!("{reference}:latest") };
+        let hex = reference.trim_start_matches("sha256:");
+        let by_id = hex.len() >= 12 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        let inner = self.inner.lock().unwrap();
+        inner
+            .containers
+            .values()
+            .find(|c| c.image == reference || c.image == tagged || (by_id && c.image_id.trim_start_matches("sha256:").starts_with(hex)))
+            .map(|c| c.name.clone())
+    }
+
+    /// `docker image prune`: remove images no container was made from;
+    /// only untagged ones, unless the filter dangling=false asks for all.
+    fn prune_images(&self, filters: &Value) -> Reply {
+        let untagged_only = !filters["dangling"].as_array().is_some_and(|values| values.iter().any(|v| v == "false" || v == "0"));
+        let (status, body) = self.engine_request("GET", "/images/json").map_err(|e| (500, e))?;
+        let images: Vec<Value> = serde_json::from_slice(&body).ok().filter(|_| status == 200).ok_or((500, "the image engine did not list its images".to_string()))?;
+        let used: Vec<String> = self.inner.lock().unwrap().containers.values().map(|c| c.image_id.clone()).collect();
+        let (mut deleted, mut reclaimed) = (Vec::new(), 0);
+        for image in images {
+            let id = image["Id"].as_str().unwrap_or("");
+            let tagged = image["RepoTags"].as_array().is_some_and(|tags| tags.iter().any(|t| t != "<none>:<none>"));
+            if id.is_empty() || used.iter().any(|u| u == id) || (untagged_only && tagged) {
+                continue;
+            }
+            if let Ok((200, said)) = self.engine_request("DELETE", &format!("/images/{id}?force=1")) {
+                deleted.extend(serde_json::from_slice::<Vec<Value>>(&said).unwrap_or_default());
+                reclaimed += image["Size"].as_u64().unwrap_or(0);
+            }
+        }
+        Ok((200, json!({ "ImagesDeleted": deleted, "SpaceReclaimed": reclaimed })))
+    }
+
     fn engine_request(&self, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
         let id = self.engine_acquire()?;
         let result = (|| {
@@ -1017,6 +1053,19 @@ fn passes(filters: &Value, check: impl Fn(&str, &str) -> bool) -> bool {
             _ => values.is_empty() || values.iter().any(|v| check(key, v)),
         }
     })
+}
+
+/// Docker's name filter: part of the name, or with ^ and $ its start, its
+/// end or all of it. Other pattern characters are taken as they are.
+fn name_matches(name: &str, pattern: &str) -> bool {
+    let (from_start, to_end) = (pattern.starts_with('^'), pattern.ends_with('$'));
+    let part = pattern.trim_start_matches('^').trim_end_matches('$').trim_start_matches('/');
+    match (from_start, to_end) {
+        (true, true) => name == part,
+        (true, false) => name.starts_with(part),
+        (false, true) => name.ends_with(part),
+        (false, false) => name.contains(part),
+    }
 }
 
 fn label_matches(labels: &Value, wanted: &str) -> bool {
@@ -1971,7 +2020,7 @@ impl Api {
             .filter(|c| {
                 passes(&filters, |key, value| match key {
                     "label" => label_matches(&c.body["Labels"], value),
-                    "name" => c.name.contains(value.trim_start_matches('/')),
+                    "name" => name_matches(&c.name, value),
                     "id" => c.id.starts_with(value),
                     "status" => state_name(c) == value,
                     "network" => networks_of(c).contains_key(value),
@@ -2109,10 +2158,20 @@ fn volume(name: &str) -> Option<Value> {
     }
     let meta: Value = std::fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
     let created = dir.metadata().and_then(|m| m.created()).unwrap_or(UNIX_EPOCH);
+    // What its files take on the Mac's disk, which is what they hold: the
+    // volume's disk is as large as it may ever grow, but mostly holes.
+    use std::os::unix::fs::MetadataExt;
+    let size: u64 = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.blocks() * 512).sum();
     Some(json!({
         "Name": name, "Driver": "local", "Mountpoint": dir, "Scope": "local",
         "Labels": meta["Labels"].as_object().cloned().unwrap_or_default(), "Options": null, "CreatedAt": rfc3339(created),
+        "UsageData": { "Size": size, "RefCount": -1 },
     }))
+}
+
+/// The named volumes a container mounts, whether it runs or not.
+fn volumes_of(c: &Container) -> Vec<String> {
+    mount_list(&c.body).iter().filter_map(|m| m["Name"].as_str().map(String::from)).collect()
 }
 
 fn builtin_network(name: &str) -> Value {
@@ -2682,10 +2741,21 @@ impl Api {
 
             ("POST", ["containers", "create"]) => self.create(&req.query, body),
             ("GET", ["containers", "json"]) => self.list(&req.query),
+            // A filter this does not know is refused, never ignored: ignoring
+            // one would delete containers the caller meant to keep.
+            ("POST", ["containers", "prune"]) if filters().as_object().is_some_and(|f| f.keys().any(|key| key != "label")) => {
+                Err((400, "Portal prunes containers by label only; other filters are not supported".into()))
+            }
             ("POST", ["containers", "prune"]) => {
+                let wanted = filters();
                 let stopped: Vec<String> = {
                     let inner = self.inner.lock().unwrap();
-                    inner.containers.values().filter(|c| c.status != Status::Running).map(|c| c.id.clone()).collect()
+                    inner
+                        .containers
+                        .values()
+                        .filter(|c| c.status != Status::Running && passes(&wanted, |_, value| label_matches(&c.body["Labels"], value)))
+                        .map(|c| c.id.clone())
+                        .collect()
                 };
                 let deleted: Vec<&String> = stopped.iter().filter(|id| self.remove(id, &HashMap::new()).is_ok()).collect();
                 Ok((200, json!({ "ContainersDeleted": deleted, "SpaceReclaimed": 0 })))
@@ -2816,11 +2886,30 @@ impl Api {
                     }
                 }
             }
-            ("POST", ["networks", "prune"]) => Ok((200, json!({ "NetworksDeleted": [] }))),
+            // Networks made by the user that no container is on.
+            ("POST", ["networks", "prune"]) => {
+                let mut inner = self.inner.lock().unwrap();
+                let used: Vec<String> = inner.containers.values().flat_map(|c| networks_of(c).into_iter().map(|(name, _)| name)).collect();
+                let idle: Vec<(String, String)> = inner
+                    .networks
+                    .iter()
+                    .map(|(id, n)| (id.clone(), n["Name"].as_str().unwrap_or("").to_string()))
+                    .filter(|(id, name)| !used.contains(id) && !used.contains(name))
+                    .collect();
+                for (id, _) in &idle {
+                    inner.networks.remove(id);
+                }
+                inner.save_networks();
+                Ok((200, json!({ "NetworksDeleted": idle.into_iter().map(|(_, name)| name).collect::<Vec<_>>() })))
+            }
             ("GET", ["networks", key]) => self.network(key).map(|n| (200, n)).ok_or((404, format!("network {key} not found"))),
             ("DELETE", ["networks", key]) => match self.network(key) {
                 Some(n) => {
                     let mut inner = self.inner.lock().unwrap();
+                    let on_it = |c: &Container| networks_of(c).keys().any(|name| n["Name"] == name.as_str() || n["Id"] == name.as_str());
+                    if let Some(c) = inner.containers.values().find(|c| c.status == Status::Running && on_it(c)) {
+                        return (Done::Reply(409, json!({ "message": format!("network {key} is in use by container {}", c.name) })), Some(reader));
+                    }
                     inner.networks.remove(n["Id"].as_str().unwrap_or(""));
                     inner.save_networks();
                     Ok((204, Value::Null))
@@ -2857,11 +2946,16 @@ impl Api {
 
             ("GET", ["volumes"]) => {
                 let wanted = filters();
+                let used: Vec<String> = self.inner.lock().unwrap().containers.values().flat_map(volumes_of).collect();
                 let volumes: Vec<Value> = std::fs::read_dir(paths::home().join("volumes"))
                     .into_iter()
                     .flatten()
                     .flatten()
                     .filter_map(|e| volume(&e.file_name().to_string_lossy()))
+                    .map(|mut v| {
+                        v["UsageData"]["RefCount"] = json!(used.iter().filter(|name| v["Name"] == name.as_str()).count());
+                        v
+                    })
                     .filter(|v| {
                         passes(&wanted, |key, value| match key {
                             "name" => v["Name"].as_str().is_some_and(|n| n.contains(value)),
@@ -2890,7 +2984,23 @@ impl Api {
                     }
                 }
             }
-            ("POST", ["volumes", "prune"]) => Ok((200, json!({ "VolumesDeleted": [], "SpaceReclaimed": 0 }))),
+            // Volumes no container mounts: those Docker named itself, or
+            // with the filter all=true the named ones too.
+            ("POST", ["volumes", "prune"]) => {
+                let all = filters()["all"].as_array().is_some_and(|values| values.iter().any(|v| v == "true" || v == "1"));
+                let used: Vec<String> = self.inner.lock().unwrap().containers.values().flat_map(volumes_of).collect();
+                let (mut deleted, mut reclaimed) = (Vec::new(), 0);
+                for entry in std::fs::read_dir(paths::home().join("volumes")).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let anonymous = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
+                    let Some(v) = volume(&name).filter(|_| (all || anonymous) && !used.contains(&name)) else { continue };
+                    if std::fs::remove_dir_all(volume_dir(&name)).is_ok() {
+                        reclaimed += v["UsageData"]["Size"].as_u64().unwrap_or(0);
+                        deleted.push(name);
+                    }
+                }
+                Ok((200, json!({ "VolumesDeleted": deleted, "SpaceReclaimed": reclaimed })))
+            }
             ("GET", ["volumes", name]) => volume(name).map(|v| (200, v)).ok_or((404, format!("get {name}: no such volume"))),
             ("DELETE", ["volumes", name]) if self.inner.lock().unwrap().attached.contains_key(*name) => {
                 Err((409, format!("remove {name}: volume is in use")))
@@ -2900,6 +3010,13 @@ impl Api {
                 None => Err((404, format!("get {name}: no such volume"))),
             },
 
+            // The image engine knows of no containers, so what is in use
+            // is decided here: by its own lights every image is unused.
+            ("POST", ["images", "prune"]) => self.prune_images(&filters()),
+            ("DELETE", ["images", reference @ ..]) if !req.query.get("force").is_some_and(|v| v == "1" || v == "true") && self.image_user(&reference.join("/")).is_some() => {
+                let reference = reference.join("/");
+                Err((409, format!("conflict: unable to remove {reference}: image is being used by container {}", self.image_user(&reference).unwrap_or_default())))
+            }
             ("GET" | "POST" | "DELETE" | "PUT", ["containers", ..]) | (_, ["exec", ..]) => {
                 Err((501, format!("{method} {} is not supported by Portal yet", req.path)))
             }

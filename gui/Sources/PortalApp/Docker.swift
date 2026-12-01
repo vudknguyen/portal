@@ -181,9 +181,9 @@ struct Docker {
 
     /// A response that keeps coming (events, followed logs). Read it with
     /// `next()`; end it from another thread with `cancel()`.
-    func open(_ path: String) throws -> Connection {
+    func open(_ path: String, method: String = "GET") throws -> Connection {
         let connection = try Connection(socketPath: socketPath)
-        try connection.send("GET", path)
+        try connection.send(method, path)
         guard connection.status == 200 else { throw DockerError(message: "Portal returned HTTP status \(connection.status)") }
         return connection
     }

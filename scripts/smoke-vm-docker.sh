@@ -207,6 +207,17 @@ check "a paused container can be stopped" "exited" "$(docker inspect portal-smok
 check "a stopped container: zero stats, and top says it is not running" "0 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/containers/portal-smoke-cp/stats?stream=false&one-shot=true' | python3 -c 'import json, sys; print(json.load(sys.stdin)["memory_stats"]["usage"])' 2>/dev/null) $(docker top portal-smoke-cp 2>&1 | grep -c 'is not running')"
 docker rm -f portal-smoke-ro portal-smoke-cp >/dev/null 2>&1
 
+# What is in use is kept: an image, a network, a volume.
+docker network create portal-smoke-used >/dev/null 2>&1
+docker run -d --name portal-smoke-user --network portal-smoke-used -v portal-smoke-kept:/data $img sh -c 'dd if=/dev/urandom of=/data/blob bs=1M count=8 2>/dev/null; sync; sleep 60' >/dev/null 2>&1
+sleep 3
+check "an image a container was made from is not removed" 1 "$(docker rmi $img 2>&1 | grep -c 'image is being used by container')"
+check "a network a running container is on is not removed" 1 "$(docker network rm portal-smoke-used 2>&1 | grep -c 'in use by container portal-smoke-user')"
+check "a volume reports what it holds, and how many containers mount it" "1 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" http://d/volumes | python3 -c 'import json, sys; v = [v for v in json.load(sys.stdin)["Volumes"] if v["Name"] == "portal-smoke-kept"][0]["UsageData"]; print(int(v["Size"] > 4 << 20), v["RefCount"])' 2>/dev/null)"
+docker rm -f portal-smoke-user >/dev/null 2>&1
+check "once nothing is on it the network goes" 0 "$(docker network rm portal-smoke-used >/dev/null 2>&1; docker network ls --format '{{.Name}}' | grep -c portal-smoke-used)"
+docker volume rm portal-smoke-kept >/dev/null 2>&1
+
 $P docker down
 check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^docker.sock$')"
 check "docker down leaves no VM running" 0 "$($P ls | grep -c running)"

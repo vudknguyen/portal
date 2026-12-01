@@ -30,6 +30,10 @@ struct ContainerItem: Identifiable, Hashable {
     /// The services Compose starts before this one.
     let dependsOn: [String]
     let networks: [Attachment]
+    /// The ID of the image it was made from.
+    let imageID: String
+    /// The named volumes it mounts.
+    let volumes: [String]
 
     /// Its VM exists: running, or standing still while paused.
     var running: Bool { state == "running" || paused }
@@ -41,8 +45,12 @@ struct ContainerItem: Identifiable, Hashable {
 struct ImageItem: Identifiable, Hashable {
     let id: String
     let name: String
+    /// The image itself; several names may share one.
+    let imageID: String
     let size: Int64
     let created: Date
+
+    var shortID: String { String(imageID.replacingOccurrences(of: "sha256:", with: "").prefix(12)) }
 }
 
 struct VolumeItem: Identifiable, Hashable {
@@ -50,6 +58,8 @@ struct VolumeItem: Identifiable, Hashable {
     let name: String
     let created: String
     let path: String
+    /// What it takes on the Mac's disk.
+    let size: Int64
 }
 
 struct NetworkItem: Identifiable, Hashable {
@@ -69,6 +79,8 @@ final class Store {
     /// nil until asked for: listing images wakes the image engine's VM.
     private(set) var images: [ImageItem]?
     private(set) var loadingImages = false
+    /// The latest word on an image being pulled; nil when none is.
+    private(set) var pulling: String?
     private(set) var volumes: [VolumeItem] = []
     private(set) var networks: [NetworkItem] = []
     /// Containers with an action in flight.
@@ -156,7 +168,9 @@ final class Store {
             command: c["Command"] as? String ?? "",
             service: labels["com.docker.compose.service"],
             dependsOn: (labels["com.docker.compose.depends_on"] ?? "").split(separator: ",").compactMap { $0.split(separator: ":").first.map(String.init) },
-            networks: attached.map { Attachment(network: $0.key, address: $0.value["IPAddress"] as? String ?? "") }.sorted { $0.network < $1.network }
+            networks: attached.map { Attachment(network: $0.key, address: $0.value["IPAddress"] as? String ?? "") }.sorted { $0.network < $1.network },
+            imageID: c["ImageID"] as? String ?? "",
+            volumes: (c["Mounts"] as? [[String: Any]] ?? []).filter { $0["Type"] as? String == "volume" }.compactMap { $0["Name"] as? String }
         )
     }
 
@@ -169,7 +183,7 @@ final class Store {
                 let tags = (image["RepoTags"] as? [String] ?? []).filter { $0 != "<none>:<none>" }
                 let size = (image["Size"] as? NSNumber)?.int64Value ?? 0
                 let created = Date(timeIntervalSince1970: (image["Created"] as? NSNumber)?.doubleValue ?? 0)
-                return (tags.isEmpty ? ["<untagged>"] : tags).map { ImageItem(id: id + $0, name: $0, size: size, created: created) }
+                return (tags.isEmpty ? ["<untagged>"] : tags).map { ImageItem(id: id + $0, name: $0, imageID: id, size: size, created: created) }
             }
         }, then: { images in
             self.loadingImages = false
@@ -181,7 +195,10 @@ final class Store {
         run({
             let volumes = try self.docker.object("/volumes")["Volumes"] as? [[String: Any]] ?? []
             return volumes.map {
-                VolumeItem(name: $0["Name"] as? String ?? "", created: String(($0["CreatedAt"] as? String ?? "").prefix(10)), path: $0["Mountpoint"] as? String ?? "")
+                VolumeItem(
+                    name: $0["Name"] as? String ?? "", created: String(($0["CreatedAt"] as? String ?? "").prefix(10)), path: $0["Mountpoint"] as? String ?? "",
+                    size: (($0["UsageData"] as? [String: Any])?["Size"] as? NSNumber)?.int64Value ?? 0
+                )
             }
         }, then: { if let volumes = $0 { self.volumes = volumes.sorted { $0.name < $1.name } } })
     }
@@ -272,11 +289,83 @@ final class Store {
     }
 
     func remove(_ image: ImageItem) {
-        let name = image.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? image.name
+        // An image without a name goes by its ID.
+        let named = image.name == "<untagged>" ? image.imageID : image.name
+        let name = named.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? named
         run({ try self.docker.call("DELETE", "/images/\(name)") }, then: { _ in
             self.loadingImages = false
             self.loadImages()
         })
+    }
+
+    /// Pull an image by name, reporting progress in `pulling`.
+    func pull(_ reference: String) {
+        guard pulling == nil else { return }
+        let name = reference.trimmingCharacters(in: .whitespaces)
+        // Without a tag Docker would fetch every tag of the image.
+        let tagged = name.split(separator: "/").last?.contains(":") == true || name.contains("@") ? name : name + ":latest"
+        pulling = "Pulling \(tagged)…"
+        work.async {
+            var failure: String?
+            do {
+                let query = tagged.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? tagged
+                let stream = try self.docker.open("/images/create?fromImage=\(query)", method: "POST")
+                var pending = Data()
+                while let data = stream.next() {
+                    pending.append(data)
+                    while let end = pending.firstIndex(of: 10) {
+                        let line = pending[pending.startIndex..<end]
+                        pending.removeSubrange(pending.startIndex...end)
+                        guard let said = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+                        if let error = said["error"] as? String { failure = error }
+                        if let status = said["status"] as? String {
+                            let progress = (said["progress"] as? String).map { " " + $0 } ?? ""
+                            DispatchQueue.main.async { self.pulling = "\(tagged): \(status)\(progress)" }
+                        }
+                    }
+                }
+            } catch {
+                failure = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                self.pulling = nil
+                if let failure { self.problem = "Could not pull \(tagged): \(failure)" }
+                self.loadingImages = false
+                self.loadImages()
+            }
+        }
+    }
+
+    /// A new container from an image, started with the image's own command.
+    func run(_ image: ImageItem) {
+        run({
+            let made = try JSONSerialization.jsonObject(with: self.docker.call("POST", "/containers/create", body: ["Image": image.name, "Tty": true, "OpenStdin": true])) as? [String: Any]
+            guard let id = made?["Id"] as? String else { throw DockerError(message: "Portal did not create the container") }
+            try self.docker.call("POST", "/containers/\(id)/start")
+        }, then: { _ in self.refresh() })
+    }
+
+    /// Remove what nothing uses: "images", "volumes" or "networks".
+    func prune(_ kind: String) {
+        let filters = ["images": "{\"dangling\":[\"false\"]}", "volumes": "{\"all\":[\"true\"]}"][kind]
+        let query = filters.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) }.map { "?filters=" + $0 } ?? ""
+        run({ try self.docker.call("POST", "/\(kind)/prune\(query)") }, then: { _ in
+            switch kind {
+            case "images":
+                self.loadingImages = false
+                self.loadImages()
+            case "volumes": self.loadVolumes()
+            default: self.loadNetworks()
+            }
+        })
+    }
+
+    func createVolume(_ name: String) {
+        run({ try self.docker.call("POST", "/volumes/create", body: ["Name": name]) }, then: { _ in self.loadVolumes() })
+    }
+
+    func createNetwork(_ name: String) {
+        run({ try self.docker.call("POST", "/networks/create", body: ["Name": name]) }, then: { _ in self.loadNetworks() })
     }
 
     func remove(_ volume: VolumeItem) {
