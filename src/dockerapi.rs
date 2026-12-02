@@ -22,8 +22,8 @@
 //! image, once per image, cached under `$PORTAL_HOME/oci/<image id>/`. Each
 //! container gets a copy-on-write clone of that disk on its first start.
 //!
-//! Not done yet: `top`, `pause` and `stats`, copying files to or from a
-//! stopped container, and joining a network while running.
+//! Not done yet: copying files to or from a stopped container, and joining
+//! a network while running.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use portal_proto as proto;
 use serde_json::{json, Value};
 
+use crate::origin::{self, Origin};
 use crate::{client, daemon, paths};
 
 const API_VERSION: &str = "1.47";
@@ -211,6 +212,9 @@ struct Container {
     /// As an earlier daemon saved it while it ran; it may be running still
     /// (see `Api::resume`).
     left_running: Option<Value>,
+    /// Who last created or started it: the command, and the agent and app
+    /// it ran under (see `origin`).
+    origin: Option<Origin>,
 }
 
 fn container_dir(id: &str) -> PathBuf {
@@ -233,6 +237,7 @@ impl Container {
             "ImageConfig": self.image_config, "Created": millis(self.created), "Started": self.started.map(millis),
             "Finished": self.finished.map(millis), "ExitCode": self.exit_code,
             "Status": match self.status { Status::Created => "created", Status::Running => "running", Status::Exited => "exited" },
+            "Origin": self.origin.as_ref().map(Origin::to_json),
             // What a later daemon needs to take a running container over.
             "Run": match (&self.status, &self.sandbox) {
                 (Status::Running, Some(sandbox)) => json!({
@@ -276,6 +281,7 @@ impl Container {
             asked_to_stop: false,
             paused: false,
             left_running: Some(state["Run"].clone()).filter(|_| state["Status"] == "running"),
+            origin: Origin::from_json(&state["Origin"]),
             id,
         };
         if c.status == Status::Exited && c.left_running.is_none() {
@@ -300,7 +306,8 @@ impl Inner {
         for volume in self.attached.values().filter(|volume| !volume.closing) {
             let sandbox = &volume.sandbox;
             let in_use = self.attached.values().any(|other| other.sandbox == *sandbox && !other.users.is_empty())
-                || self.containers.values().any(|c| c.sandbox.as_ref() == Some(sandbox));
+                || self.containers.values().any(|c| c.sandbox.as_deref().map(client::vm_of) == Some(sandbox.as_str()))
+                || self.pods.values().any(|pod| pod.vm == *sandbox && !pod.cells.is_empty());
             if !in_use && !sandbox.is_empty() {
                 match idle.iter_mut().find(|(found, _)| found == sandbox) {
                     Some((_, paths)) => paths.push(volume.path.clone()),
@@ -319,6 +326,52 @@ impl Inner {
     fn lose_vm(&mut self, sandbox: &str) {
         self.attached.retain(|_, volume| volume.sandbox != sandbox);
         self.save_volumes();
+        let gone: Vec<String> = self.pods.iter().filter(|(_, pod)| pod.vm == sandbox).map(|(project, _)| project.clone()).collect();
+        for project in gone {
+            self.forget_pod(&project);
+        }
+        self.save_pods();
+    }
+
+    /// A stack no longer has a VM: drop it, and the links to volume disks it
+    /// had, which would otherwise keep a removed volume's disk on the Mac.
+    /// The disks themselves stay where they are.
+    fn forget_pod(&mut self, project: &str) {
+        self.pods.remove(project);
+        let dir = stack_dir(project);
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("vol-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // Only once nothing else is in it.
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A container leaves its stack's VM. True when nothing needs the VM any
+    /// more: it was the last one, and the VM passes no volume on to others.
+    fn leave_pod(&mut self, id: &str, vm: &str) -> bool {
+        let Some((project, pod)) = self.pods.iter_mut().find(|(_, pod)| pod.vm == vm) else { return false };
+        pod.cells.retain(|(cell, _)| cell != id);
+        let serving = self.attached.values().any(|volume| volume.sandbox == vm && volume.users.iter().any(|user| user != id));
+        let unneeded = pod.cells.is_empty() && !serving;
+        if unneeded {
+            let project = project.clone();
+            self.forget_pod(&project);
+        }
+        self.save_pods();
+        unneeded
+    }
+
+    /// The stacks' VMs, for a later daemon (see `Api::resume`).
+    fn save_pods(&self) {
+        let pods: serde_json::Map<String, Value> = self
+            .pods
+            .iter()
+            .filter(|(_, pod)| !pod.vm.is_empty())
+            .map(|(project, pod)| (project.clone(), json!({ "Vm": pod.vm, "Segments": pod.segments, "Shares": pod.shares, "Cells": pod.cells })))
+            .collect();
+        write_json(&paths::home().join("pods.json"), &Value::Object(pods));
     }
 
     /// Which VM has which volume, and for whom: a later daemon that takes
@@ -422,6 +475,90 @@ struct Inner {
     generation: u64,
     /// The volumes in use, by name.
     attached: HashMap<String, Attached>,
+    /// The VMs Compose stacks share, by project.
+    pods: HashMap<String, Pod>,
+    /// Containers whose cell is being ended (see `Api::close_cell`): a new
+    /// start of one waits for that.
+    closing: Vec<String>,
+}
+
+/// The VM the containers of one Compose stack share. Each container is a
+/// cell in it (see the guest's `cell` module): its own root disk, network
+/// namespace, host name and cgroup, under one kernel. Most of what a
+/// container costs the Mac is its VM, so a stack of ten costs about what
+/// one container does, plus what its programs use.
+///
+/// A VM's devices are fixed when it boots, so it gets a device for every
+/// network, and a share for every Mac folder, that the project's
+/// containers name at that point (Compose creates them all before it
+/// starts any). A container that names others later gets a VM of its own.
+struct Pod {
+    /// Empty while it boots.
+    vm: String,
+    /// The Docker networks it is on, by segment: VLAN 1 on its trunk on.
+    segments: Vec<String>,
+    /// Mac folders shared into it, the n-th at /run/portal-share/<n>.
+    shares: Vec<PathBuf>,
+    /// Its containers, each with its index in it.
+    cells: Vec<(String, u32)>,
+    /// When someone last used one of its containers through Docker (exec,
+    /// attach, copying files): with traffic on its ports, what keeps it
+    /// awake (see `Api::watch_sleep`).
+    last_used: Instant,
+    /// It slept while /etc/hosts changed for its containers.
+    hosts_stale: bool,
+}
+
+/// Whether a container's VM sleeps (see the runner's `sleep`).
+fn asleep(target: &str) -> bool {
+    paths::run_dir().join(format!("{}.asleep", client::vm_of(target))).exists()
+}
+
+/// A place in a stack's VM: what `Api::join_stack` hands a container.
+struct Joined {
+    vm: String,
+    index: u32,
+    segments: Vec<String>,
+    shares: Vec<PathBuf>,
+}
+
+/// Where a stack's folder (disk images and files, as hard links) is, on
+/// the Mac and in its VM.
+fn stack_dir(project: &str) -> PathBuf {
+    paths::home().join("stacks").join(project)
+}
+const STACK_IN_VM: &str = "/run/portal-stack";
+
+/// The Compose project whose VM a container shares, when it can share one.
+/// `PORTAL_STACK_VM=0` gives every container a VM of its own. A container
+/// with privileges or devices gets one too: it could reach the others.
+fn stack_of(c: &Container) -> Option<String> {
+    if std::env::var("PORTAL_STACK_VM").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let project = c.body["Labels"]["com.docker.compose.project"].as_str()?;
+    let host_config = &c.body["HostConfig"];
+    let mode = host_config["NetworkMode"].as_str().unwrap_or("");
+    let shareable = host_config["Privileged"].as_bool() != Some(true)
+        && !matches!(mode, "none" | "host")
+        && !mode.starts_with("container:")
+        && host_config["Devices"].as_array().is_none_or(|d| d.is_empty())
+        && capabilities(host_config).is_ok_and(|caps| caps.is_some());
+    (shareable && paths::is_safe_name(project)).then(|| project.to_string())
+}
+
+/// The Mac folders a container description binds, as `Api::mounts` shares
+/// them (single files go through the stack's folder instead).
+fn bind_dirs(body: &Value) -> Vec<PathBuf> {
+    let host_config = &body["HostConfig"];
+    let mut sources: Vec<String> =
+        host_config["Binds"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|b| b.split(':').next()).map(String::from).collect();
+    sources.extend(host_config["Mounts"].as_array().into_iter().flatten().filter(|m| m["Type"] == "bind").filter_map(|m| m["Source"].as_str().map(String::from)));
+    sources
+        .into_iter()
+        .filter(|source| source.starts_with('/') && !Path::new(source).is_file())
+        .filter_map(|source| std::fs::create_dir_all(&source).ok().and_then(|()| std::fs::canonicalize(&source).ok()))
+        .collect()
 }
 
 /// A volume in use. Its disk is attached to one VM: that of the first
@@ -462,6 +599,8 @@ struct Api {
     engine: Mutex<Engine>,
     /// One image conversion at a time.
     converting: Mutex<()>,
+    /// One stack VM boots at a time.
+    pod_boot: Mutex<()>,
 }
 
 static API: OnceLock<Arc<Api>> = OnceLock::new();
@@ -507,6 +646,40 @@ fn ago(t: SystemTime) -> String {
         3600..=86399 => format!("{} hours", s / 3600),
         _ => format!("{} days", s / 86400),
     }
+}
+
+/// The tags a classic build asks for: `t` may be given more than once, so
+/// not from the parsed query.
+fn build_tags(req: &Request) -> Vec<String> {
+    let line = String::from_utf8_lossy(&req.head);
+    let target = line.split(' ').nth(1).unwrap_or("");
+    target.split_once('?').map_or("", |(_, query)| query).split('&').filter_map(|pair| pair.strip_prefix("t=")).map(percent_decode).filter(|tag| !tag.is_empty()).collect()
+}
+
+/// Who built which image: `docker build -t <tag>` and `docker compose
+/// build`, by tag, with the time. Kept in `builds.json` for the app and for
+/// clean-up rules; a tag built again is who built it last.
+fn record_build(origin: &Origin, tags: Vec<String>) {
+    if tags.is_empty() {
+        return;
+    }
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _held = LOCK.lock().unwrap();
+    let mut all = builds();
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for tag in tags {
+        let tag = if tag.rsplit('/').next().is_some_and(|last| last.contains(':')) { tag } else { format!("{tag}:latest") };
+        all[tag] = json!({ "Origin": origin.to_json(), "StartedBy": origin.describe(), "At": at });
+    }
+    write_json(&paths::home().join("builds.json"), &all);
+}
+
+fn builds() -> Value {
+    std::fs::read(paths::home().join("builds.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 fn percent_decode(s: &str) -> String {
@@ -588,7 +761,7 @@ impl Api {
     fn engine_stop(&self) {
         let mut engine = self.engine.lock().unwrap();
         if let Some(id) = engine.id.take() {
-            let stop = "kill $(pidof dockerd) 2>/dev/null; i=0; while pidof dockerd >/dev/null && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; sync; umount /var/lib/docker 2>/dev/null; sync";
+            let stop = "kill $(pidof dockerd) 2>/dev/null; i=0; while pidof dockerd >/dev/null && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; sync; fstrim /var/lib/docker 2>/dev/null; umount /var/lib/docker 2>/dev/null; sync";
             let _ = engine_sh(&id, stop, 15);
             let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": id }));
         }
@@ -628,7 +801,41 @@ impl Api {
                 reclaimed += image["Size"].as_u64().unwrap_or(0);
             }
         }
+        if !deleted.is_empty() {
+            self.engine_discard();
+        }
         Ok((200, json!({ "ImagesDeleted": deleted, "SpaceReclaimed": reclaimed })))
+    }
+
+    /// The images the engine tagged since a BuildKit connection opened, as
+    /// built by whoever opened it. Two builds at once from different places
+    /// can be told apart only by time, so either may be named for both.
+    fn record_kit_build(&self, origin: &Origin, since: SystemTime) {
+        let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let (from, until) = (secs(since), secs(SystemTime::now()) + 1);
+        let filters = percent_encode(r#"{"type":["image"],"event":["tag"]}"#);
+        let Ok((200, body)) = self.engine_request("GET", &format!("/events?since={from}&until={until}&filters={filters}")) else { return };
+        // One JSON document per event.
+        let tags: Vec<String> = serde_json::Deserializer::from_slice(&body)
+            .into_iter::<Value>()
+            .flatten()
+            .filter_map(|event| event["Actor"]["Attributes"]["name"].as_str().map(String::from))
+            .collect();
+        record_build(origin, tags);
+    }
+
+    /// The image engine gives the Mac back the space of what it deleted:
+    /// now, and again once its own cleanup, which goes on after the
+    /// answer, is done.
+    fn engine_discard(&self) {
+        let engine = self.engine.lock().unwrap().id.clone();
+        if let Some(id) = engine {
+            let _ = client::control_reply(&id, "discard");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(30));
+                let _ = client::control_reply(&id, "discard");
+            });
+        }
     }
 
     fn engine_request(&self, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
@@ -923,6 +1130,29 @@ fn hostname_of(c: &Container) -> String {
     c.body["Hostname"].as_str().filter(|h| !h.is_empty()).map_or(c.id[..12].to_string(), String::from)
 }
 
+/// Its labels, and those that say where it came from:
+/// `dev.portal.started-by` (who and the command), `dev.portal.agent`,
+/// `dev.portal.agent-session`, `dev.portal.agent-running` (whether that run
+/// of the agent is still going: `docker ps --filter
+/// label=dev.portal.agent-running=false` lists what agents left behind) and
+/// `dev.portal.cwd`. They are not stored with the labels it was created
+/// with, which Compose compares.
+fn labels(c: &Container) -> serde_json::Map<String, Value> {
+    let mut labels = c.body["Labels"].as_object().cloned().unwrap_or_default();
+    if let Some(origin) = &c.origin {
+        labels.insert("dev.portal.started-by".into(), json!(origin.describe()));
+        labels.insert("dev.portal.cwd".into(), json!(origin.cwd));
+        if let Some(agent) = &origin.agent {
+            labels.insert("dev.portal.agent".into(), json!(agent.name));
+            labels.insert("dev.portal.agent-running".into(), json!(origin::alive(agent).to_string()));
+            if let Some(session) = &agent.session {
+                labels.insert("dev.portal.agent-session".into(), json!(session));
+            }
+        }
+    }
+    labels
+}
+
 fn inspect(c: &Container) -> Value {
     let (argv, env, cwd) = process_of(c);
     let networks: serde_json::Map<String, Value> = networks_of(c)
@@ -965,7 +1195,7 @@ fn inspect(c: &Container) -> Value {
             "StdinOnce": c.body["StdinOnce"].as_bool().unwrap_or(false),
             "Env": env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
             "Cmd": c.body["Cmd"], "Entrypoint": c.body["Entrypoint"], "Image": c.image,
-            "WorkingDir": cwd, "Labels": c.body["Labels"].as_object().cloned().unwrap_or_default(),
+            "WorkingDir": cwd, "Labels": labels(c),
             "ExposedPorts": c.image_config["ExposedPorts"], "Volumes": null, "OnBuild": null,
         },
         "NetworkSettings": {
@@ -1012,6 +1242,9 @@ fn summary(c: &Container) -> Value {
     let status = match c.status {
         Status::Created => "Created".to_string(),
         Status::Running if c.paused => format!("Up {} (Paused)", ago(c.started.unwrap_or(c.created))),
+        Status::Running if c.sandbox.as_deref().is_some_and(|target| target.contains('@') && asleep(target)) => {
+            format!("Up {} (sleeping)", ago(c.started.unwrap_or(c.created)))
+        }
         Status::Running if c.health.is_empty() => format!("Up {}", ago(c.started.unwrap_or(c.created))),
         Status::Running => format!("Up {} ({})", ago(c.started.unwrap_or(c.created)), if c.health == "starting" { "health: starting" } else { &c.health }),
         Status::Exited => format!("Exited ({}) {} ago", c.exit_code, ago(c.finished.unwrap_or(c.created))),
@@ -1031,7 +1264,7 @@ fn summary(c: &Container) -> Value {
     json!({
         "Id": c.id, "Names": [format!("/{}", c.name)], "Image": c.image, "ImageID": c.image_id,
         "Command": argv.join(" "), "Created": unix_secs(c.created), "State": state_name(c), "Status": status,
-        "Ports": ports, "Labels": c.body["Labels"].as_object().cloned().unwrap_or_default(),
+        "Ports": ports, "Labels": labels(c),
         "SizeRw": 0, "SizeRootFs": 0,
         "HostConfig": { "NetworkMode": c.body["HostConfig"]["NetworkMode"].as_str().unwrap_or("bridge") },
         "NetworkSettings": { "Networks": networks }, "Mounts": mount_list(&c.body),
@@ -1076,7 +1309,7 @@ fn label_matches(labels: &Value, wanted: &str) -> bool {
 }
 
 impl Api {
-    fn create(&self, query: &HashMap<String, String>, body: Value) -> Reply {
+    fn create(&self, query: &HashMap<String, String>, body: Value, origin: Option<Origin>) -> Reply {
         let image = body["Image"].as_str().unwrap_or("").to_string();
         if image.is_empty() {
             return Err((400, "no image specified".into()));
@@ -1125,6 +1358,7 @@ impl Api {
             asked_to_stop: false,
             paused: false,
             left_running: None,
+            origin,
         };
         container.save();
         emit(&mut inner.events, "create", &container);
@@ -1263,6 +1497,9 @@ impl Api {
     }
 
     fn start_once(self: &Arc<Self>, key: &str) -> Reply {
+        if let Some(reply) = self.start_in_stack(key) {
+            return reply;
+        }
         let (id, body, image_id, argv, env, cwd, hostname, user) = {
             let inner = self.inner.lock().unwrap();
             let id = inner.resolve(key).ok_or(not_found(key))?;
@@ -1273,48 +1510,7 @@ impl Api {
             let (argv, env, cwd) = process_of(c);
             (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c))
         };
-        // Its place on each Docker network it names: an address on that
-        // network's private segment.
-        let links = {
-            let wanted: Vec<(String, Vec<String>)> = {
-                let inner = self.inner.lock().unwrap();
-                networks_of(&inner.containers[&id])
-                    .into_iter()
-                    .filter(|(name, _)| name != "none" && name != "host")
-                    .map(|(name, endpoint)| {
-                        let aliases = endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
-                        (name, aliases)
-                    })
-                    .collect()
-            };
-            let mut links: Vec<Link> = Vec::new();
-            for (name, aliases) in wanted {
-                let Some(network) = self.network(&name) else { continue };
-                let segment = network["Id"].as_str().unwrap_or("bridge").to_string();
-                if links.iter().any(|link| link.segment == segment) {
-                    continue;
-                }
-                let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
-                let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
-                let mut inner = self.inner.lock().unwrap();
-                let taken: Vec<&str> = inner
-                    .containers
-                    .values()
-                    .flat_map(|c| &c.links)
-                    .filter(|link| link.segment == segment)
-                    .map(|link| link.address.as_str())
-                    .collect();
-                let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
-                    inner.containers.get_mut(&id).unwrap().links.clear();
-                    return Err((500, format!("network {name} has no free addresses")));
-                };
-                // Reserve it now, so a concurrent start picks another.
-                let link = Link { network: name, segment, address, aliases };
-                inner.containers.get_mut(&id).unwrap().links.push(link.clone());
-                links.push(link);
-            }
-            links
-        };
+        let links = self.take_links(&id)?;
         let release = |api: &Api| {
             let idle = {
                 let mut inner = api.inner.lock().unwrap();
@@ -1506,6 +1702,648 @@ impl Api {
         Ok((204, Value::Null))
     }
 
+
+    /// Start a container of a Compose stack in the VM the stack shares,
+    /// booting that VM first if none runs. None: the container gets a VM of
+    /// its own instead (see `stack_of` and `Pod`).
+    fn start_in_stack(self: &Arc<Self>, key: &str) -> Option<Reply> {
+        let (id, project) = {
+            let mut inner = self.inner.lock().unwrap();
+            let id = inner.resolve(key)?;
+            // Its last run's cell must be gone before the next one starts.
+            while inner.closing.contains(&id) {
+                inner = self.changed.wait(inner).unwrap();
+            }
+            let c = &inner.containers[&id];
+            if c.status == Status::Running {
+                return Some(Ok((304, Value::Null)));
+            }
+            (id.clone(), stack_of(c)?)
+        };
+        let links = match self.take_links(&id) {
+            Ok(links) => links,
+            Err(e) => return Some(Err(e)),
+        };
+        let release = |api: &Api| {
+            let idle = {
+                let mut inner = api.inner.lock().unwrap();
+                if let Some(c) = inner.containers.get_mut(&id) {
+                    c.links.clear();
+                }
+                inner.leave_volumes(&id)
+            };
+            api.changed.notify_all();
+            api.retire(idle);
+        };
+        let body = self.inner.lock().unwrap().containers.get(&id).map(|c| c.body.clone())?;
+        let mounts = match self.mounts(&id, &body) {
+            Ok(mounts) => mounts,
+            Err(e) => {
+                release(self);
+                return Some(Err(e));
+            }
+        };
+        let folders: Vec<PathBuf> = mounts
+            .shares
+            .iter()
+            .filter(|share| !share["guest"].as_str().unwrap_or("").starts_with("/run/portal-files/"))
+            .filter_map(|share| share["host"].as_str().map(PathBuf::from))
+            .collect();
+        let segments: Vec<String> = links.iter().map(|link| link.segment.clone()).collect();
+        let joined = match self.join_stack(&project, &id, &segments, &folders) {
+            Ok(Some(joined)) => joined,
+            Ok(None) => {
+                release(self);
+                return None;
+            }
+            Err(e) => {
+                release(self);
+                return Some(Err(e));
+            }
+        };
+        let target = format!("{}@{}", joined.vm, &id[..12]);
+        let mut ports = Vec::new();
+        let started = self.start_cell(&id, &project, &joined, &links, &mounts, &body, &mut ports);
+        if started.is_err() {
+            self.close_cell(&id, &target, &ports, false);
+        }
+        Some(started)
+    }
+
+    /// A place in the project's VM: the one that runs, or one booted now.
+    /// None when the running one lacks a network or folder this container
+    /// needs.
+    fn join_stack(&self, project: &str, id: &str, segments: &[String], folders: &[PathBuf]) -> Result<Option<Joined>, Fail> {
+        loop {
+            {
+                let mut inner = self.inner.lock().unwrap();
+                while inner.pods.get(project).is_some_and(|pod| pod.vm.is_empty()) {
+                    inner = self.changed.wait(inner).unwrap();
+                }
+                if let Some(pod) = inner.pods.get_mut(project) {
+                    let fits = segments.iter().all(|s| pod.segments.contains(s)) && folders.iter().all(|f| pod.shares.contains(f));
+                    let index = (1..=250u32).find(|n| !pod.cells.iter().any(|(_, m)| m == n));
+                    let (true, Some(index)) = (fits, index) else {
+                        eprintln!("[docker] {}: a VM of its own; the {project} stack's VM lacks a network or folder it needs", &id[..12]);
+                        return Ok(None);
+                    };
+                    pod.cells.push((id.to_string(), index));
+                    pod.last_used = Instant::now();
+                    let joined = Joined { vm: pod.vm.clone(), index, segments: pod.segments.clone(), shares: pod.shares.clone() };
+                    inner.save_pods();
+                    return Ok(Some(joined));
+                }
+            }
+            let _booting = self.pod_boot.lock().unwrap();
+            if self.inner.lock().unwrap().pods.contains_key(project) {
+                continue;
+            }
+            // Every network and folder the project's containers name, and
+            // room for all of them.
+            let members: Vec<(Vec<String>, Value)> = {
+                let inner = self.inner.lock().unwrap();
+                inner
+                    .containers
+                    .values()
+                    .filter(|c| c.body["Labels"]["com.docker.compose.project"] == project && stack_of(c).is_some())
+                    .map(|c| (networks_of(c).keys().filter(|n| *n != "none" && *n != "host").cloned().collect(), c.body.clone()))
+                    .collect()
+            };
+            let mut all_segments: Vec<String> = segments.to_vec();
+            let mut shares: Vec<PathBuf> = folders.to_vec();
+            let mut memory_mb = 0;
+            for (names, body) in &members {
+                for name in names {
+                    if let Some(segment) = self.network(name).and_then(|n| n["Id"].as_str().map(String::from)) {
+                        if !all_segments.contains(&segment) {
+                            all_segments.push(segment);
+                        }
+                    }
+                }
+                for folder in bind_dirs(body) {
+                    if !shares.contains(&folder) {
+                        shares.push(folder);
+                    }
+                }
+                memory_mb += body["HostConfig"]["Memory"].as_u64().filter(|&m| m > 0).map_or(256, |m| m >> 20);
+            }
+            let memory_mb = std::env::var("PORTAL_STACK_MEMORY").ok().and_then(|mb| mb.parse().ok()).unwrap_or(memory_mb.clamp(2048, 16384)).max(512);
+            let cpus = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+            let dir = stack_dir(project);
+            std::fs::create_dir_all(&dir).map_err(|e| (500, format!("{}: {e}", dir.display())))?;
+            let mut folders_in_vm = vec![json!({ "host": dir, "guest": STACK_IN_VM })];
+            folders_in_vm.extend(shares.iter().enumerate().map(|(n, host)| json!({ "host": host, "guest": format!("/run/portal-share/{n}") })));
+            self.inner.lock().unwrap().pods.insert(
+                project.to_string(),
+                Pod {
+                    vm: String::new(),
+                    segments: all_segments.clone(),
+                    shares: shares.clone(),
+                    cells: vec![(id.to_string(), 1)],
+                    last_used: Instant::now(),
+                    hosts_stale: false,
+                },
+            );
+            eprintln!("[docker] {project}: starting the stack's VM ({} networks, {} folders, {memory_mb} MB)", all_segments.len(), shares.len());
+            let created = daemon::handle(
+                &self.daemon,
+                &json!({
+                    "op": "create", "image": "minimal", "pool": false, "elastic_memory": true, "keep": true,
+                    "net": "nat", "cpus": cpus, "mem_mb": memory_mb, "mounts": folders_in_vm,
+                    // All its networks on one device: a VM can have only a few.
+                    "l2": if all_segments.is_empty() { vec![] } else { vec![crate::switch::trunk(&all_segments)] },
+                }),
+            );
+            let mut inner = self.inner.lock().unwrap();
+            let outcome = match created.as_ref().map(|reply| reply["id"].as_str().unwrap_or("").to_string()) {
+                Ok(vm) if !vm.is_empty() => {
+                    if let Some(pod) = inner.pods.get_mut(project) {
+                        pod.vm = vm.clone();
+                    }
+                    inner.save_pods();
+                    Ok(Some(Joined { vm, index: 1, segments: all_segments, shares }))
+                }
+                _ => {
+                    inner.pods.remove(project);
+                    Err((500, format!("cannot start the stack's VM: {}", created.err().unwrap_or_default())))
+                }
+            };
+            drop(inner);
+            self.changed.notify_all();
+            return outcome;
+        }
+    }
+
+    /// The rest of `start_in_stack`: the container's cell, then its main
+    /// process. Published ports go into `ports` as they are made.
+    #[allow(clippy::too_many_arguments)]
+    fn start_cell(
+        self: &Arc<Self>,
+        id: &str,
+        project: &str,
+        pod: &Joined,
+        links: &[Link],
+        mounts: &Mounts,
+        body: &Value,
+        ports: &mut Vec<(String, u16)>,
+    ) -> Reply {
+        let (image_id, argv, env, cwd, hostname, user, caps) = {
+            let inner = self.inner.lock().unwrap();
+            let c = inner.containers.get(id).ok_or(not_found(id))?;
+            let (argv, env, cwd) = process_of(c);
+            (c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c), caps_of(c))
+        };
+        if argv.is_empty() {
+            return Err((400, "no command specified".into()));
+        }
+        let host_config = &body["HostConfig"];
+        let (cell, vm) = (&id[..12], pod.vm.as_str());
+        let target = format!("{vm}@{cell}");
+        // The VM reaches the Mac's files through the stack's folder, where
+        // each gets a second name.
+        let dir = stack_dir(project);
+        let link_in = |from: &Path, name: &str| -> Result<String, Fail> {
+            let to = dir.join(name);
+            let _ = std::fs::remove_file(&to);
+            std::fs::hard_link(from, &to).map_err(|e| (500, format!("{}: {e}", from.display())))?;
+            Ok(format!("{STACK_IN_VM}/{name}"))
+        };
+        let plain = |path: &str| !path.contains(['\t', '\n']);
+        // Its own root disk, as with a VM of its own.
+        let disk = container_dir(id).join("rootfs.img");
+        if !disk.exists() {
+            self.rootfs(&image_id).and_then(|image_disk| daemon::clone_file(&image_disk, &disk)).map_err(|e| (500, e))?;
+        }
+        if !plain(&hostname) {
+            return Err((400, "invalid host name".into()));
+        }
+        let mut plan = format!("cell-start\t{cell}\ndisk\t{}\nindex\t{}\nhostname\t{hostname}\n", link_in(&disk, &format!("{cell}.img"))?, pod.index);
+        for link in links {
+            let device = pod.segments.iter().position(|segment| *segment == link.segment).ok_or((500, format!("the stack's VM is not on {}", link.network)))?;
+            // VLAN n on the trunk, eth1 (see `switch`).
+            plan += &format!("net\teth1.{}\t{}\n", device + 1, link.address);
+        }
+
+        // Volumes. One that no VM has yet is mounted in this one, from its
+        // disk; one this VM has is shared with it; one another VM has comes
+        // from there (see `Attached`).
+        if let Some(twice) = mounts.names.iter().enumerate().find_map(|(n, name)| mounts.names[..n].contains(name).then_some(name)) {
+            return Err((400, format!("volume {twice} is mounted at two paths in one container, which Portal does not support")));
+        }
+        let (mut fresh, mut remotes) = (Vec::new(), Vec::new());
+        {
+            let mut inner = self.inner.lock().unwrap();
+            while mounts.names.iter().any(|name| inner.attached.get(name).is_some_and(|volume| volume.sandbox.is_empty() || volume.closing)) {
+                inner = self.changed.wait(inner).unwrap();
+            }
+            for (n, (name, spec)) in mounts.names.iter().zip(&mounts.volumes).enumerate() {
+                let (target, read_only) = (spec["guest"].as_str().unwrap_or(""), spec["ro"] == true);
+                if !plain(target) {
+                    return Err((400, format!("invalid mount path: {target}")));
+                }
+                let mode = if read_only { "ro" } else { "rw" };
+                let source = match inner.attached.get_mut(name) {
+                    Some(volume) if volume.sandbox == vm => {
+                        volume.users.push(id.to_string());
+                        volume.path.clone()
+                    }
+                    Some(volume) => {
+                        volume.users.push(id.to_string());
+                        let at = format!("/run/cells/{cell}/vol/{n}");
+                        remotes.push(Remote { sandbox: volume.sandbox.clone(), source: volume.path.clone(), target: at.clone(), read_only });
+                        at
+                    }
+                    None => {
+                        let at = format!("/run/portal-vol/{name}");
+                        inner.attached.insert(name.clone(), Attached { sandbox: String::new(), path: at.clone(), users: vec![id.to_string()], closing: false });
+                        fresh.push((name.clone(), PathBuf::from(spec["disk"].as_str().unwrap_or(""))));
+                        at
+                    }
+                };
+                plan += &format!("volume\t{source}\t{target}\t{mode}\n");
+            }
+        }
+        for (name, disk) in &fresh {
+            let attached = link_in(disk, &format!("vol-{name}.img"))
+                .and_then(|file| client::control(vm, &format!("volume-attach\n{file}\n/run/portal-vol/{name}")).map_err(|e| (500, e)));
+            let mut inner = self.inner.lock().unwrap();
+            if let (Ok(()), Some(volume)) = (&attached, inner.attached.get_mut(name)) {
+                volume.sandbox = vm.to_string();
+            }
+            inner.save_volumes();
+            drop(inner);
+            self.changed.notify_all();
+            attached?;
+        }
+        for remote in &remotes {
+            remote_volume(remote, vm).map_err(|e| (500, e))?;
+        }
+        // Mac folders, through the VM's shares of them; single files and
+        // memory-backed folders.
+        for share in &mounts.shares {
+            let (host, guest) = (share["host"].as_str().unwrap_or(""), share["guest"].as_str().unwrap_or(""));
+            if guest.starts_with("/run/portal-files/") {
+                continue;
+            }
+            let n = pod.shares.iter().position(|folder| folder.as_os_str() == host).ok_or((500, format!("the stack's VM does not have {host}")))?;
+            let mode = if share["ro"] == true { "ro" } else { "rw" };
+            if !plain(guest) {
+                return Err((400, format!("invalid mount path: {guest}")));
+            }
+            plan += &format!("bind\t/run/portal-share/{n}\t{guest}\t{mode}\n");
+        }
+        for bind in &mounts.binds {
+            let (source, guest) = (bind["source"].as_str().unwrap_or(""), bind["guest"].as_str().unwrap_or(""));
+            let Some(file) = source.strip_prefix("/run/portal-files/") else { continue };
+            let mode = if bind["ro"] == true { "ro" } else { "rw" };
+            if !plain(guest) {
+                return Err((400, format!("invalid mount path: {guest}")));
+            }
+            let in_vm = link_in(&container_dir(id).join("files").join(file), &format!("{cell}-{}", file.replace('/', "-")))?;
+            plan += &format!("bind\t{in_vm}\t{guest}\t{mode}\n");
+        }
+        for path in mounts.tmpfs.iter().filter_map(Value::as_str) {
+            if !plain(path) {
+                return Err((400, format!("invalid mount path: {path}")));
+            }
+            plan += &format!("tmpfs\t{path}\n");
+        }
+        if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
+            plan += "readonly\n";
+        }
+        if let Some(bytes) = host_config["Memory"].as_u64().filter(|&m| m > 0) {
+            plan += &format!("memory\t{bytes}\n");
+        }
+        if let Some(nanos) = host_config["NanoCpus"].as_u64().filter(|&n| n > 0) {
+            plan += &format!("cpus\t{}\n", nanos / 1_000_000);
+        }
+        client::control(vm, &plan).map_err(|e| (500, e))?;
+        let gateway = client::control_reply(vm, "gateway").map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default();
+
+        // Published ports appear on localhost.
+        for (port, bindings) in host_config["PortBindings"].as_object().into_iter().flatten() {
+            let (number, kind) = port.split_once('/').unwrap_or((port, "tcp"));
+            if kind != "tcp" {
+                continue;
+            }
+            for binding in bindings.as_array().into_iter().flatten() {
+                let host_port = match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
+                    Some(p) => p,
+                    None => std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| (500, e.to_string()))?,
+                };
+                daemon::handle(
+                    &self.daemon,
+                    &json!({ "op": "forward", "id": vm, "host": format!("tcp:127.0.0.1:{host_port}"), "guest": format!("@{cell}/tcp:127.0.0.1:{number}") }),
+                )
+                .map_err(|e| (500, format!("cannot publish port {host_port}: {e}")))?;
+                ports.push((port.clone(), host_port));
+            }
+        }
+        self.refresh_hosts_with(Some((id, &target, &gateway)));
+
+        // The container's main process.
+        let request = proto::ExecRequest {
+            argv,
+            env,
+            cwd: Some(cwd).filter(|c| c != "/"),
+            user,
+            tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
+            caps,
+            keep: true,
+        };
+        let mut session = client::connect(&target).map_err(|e| (500, e))?;
+        let mut hello = Vec::new();
+        proto::write_frame(&mut hello, proto::EXEC, &request.encode()).unwrap();
+        if body["OpenStdin"].as_bool() != Some(true) {
+            proto::write_frame(&mut hello, proto::STDIN, &[]).unwrap();
+        }
+        session.write_all(&hello).map_err(|e| (500, e.to_string()))?;
+        let reader = session.try_clone().map_err(|e| (500, e.to_string()))?;
+        let log = {
+            let mut inner = self.inner.lock().unwrap();
+            let c = inner.containers.get_mut(id).ok_or((500, "the container was removed".to_string()))?;
+            c.status = Status::Running;
+            c.exit_code = 0;
+            c.started = Some(SystemTime::now());
+            c.finished = None;
+            c.sandbox = Some(target.clone());
+            c.session = Some(session);
+            c.ports = std::mem::take(ports);
+            c.gateway = gateway;
+            c.failing = 0;
+            c.health = if probe_of(c).is_some() { "starting".into() } else { String::new() };
+            c.log.chunks.lock().unwrap().1 = false;
+            c.save();
+            let log = c.log.clone();
+            let inner = &mut *inner;
+            emit(&mut inner.events, "start", &inner.containers[id]);
+            log
+        };
+        self.changed.notify_all();
+        self.refresh_hosts();
+        log.compact();
+        self.clone().watch_health(id.to_string());
+        let keeps_data = body["HostConfig"]["AutoRemove"].as_bool() != Some(true) || !mounts.names.is_empty();
+        self.watch(id.to_string(), target, reader, log, keeps_data);
+        Ok((204, Value::Null))
+    }
+
+    /// A container's cell is done with, or never got going: end what runs
+    /// in it, give back its ports, addresses and volumes. The VM goes when
+    /// nothing needs it any more.
+    fn close_cell(&self, id: &str, target: &str, ports: &[(String, u16)], vm_gone: bool) {
+        let Some((vm, cell)) = target.split_once('@') else { return };
+        if !vm_gone {
+            let _ = client::control(vm, &format!("cell-stop {cell}"));
+            for (_, port) in ports {
+                let _ = daemon::handle(&self.daemon, &json!({ "op": "unforward", "id": vm, "host": format!("tcp:127.0.0.1:{port}") }));
+            }
+        }
+        let (destroy, idle) = {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(c) = inner.containers.get_mut(id) {
+                c.links.clear();
+            }
+            let project = inner.pods.iter().find(|(_, pod)| pod.vm == vm).map(|(project, _)| project.clone());
+            // Its links in the stack's folder, before the stack may go with
+            // its folder.
+            if let Some(project) = &project {
+                for entry in std::fs::read_dir(stack_dir(project)).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == format!("{cell}.img") || name.starts_with(&format!("{cell}-")) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            if vm_gone {
+                inner.lose_vm(vm);
+            }
+            let unneeded = inner.leave_pod(id, vm);
+            let idle = inner.leave_volumes(id);
+            inner.closing.retain(|other| other != id);
+            // A VM with volumes is destroyed by `retire`, once they are written out.
+            (unneeded && !vm_gone && !idle.iter().any(|(sandbox, _)| sandbox == vm), idle)
+        };
+        self.changed.notify_all();
+        if destroy {
+            let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": vm }));
+            self.inner.lock().unwrap().lose_vm(vm);
+            self.changed.notify_all();
+        }
+        self.retire(idle);
+    }
+
+    /// Someone uses a container through Docker: its stack stays awake.
+    fn touch(&self, key: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(vm) = inner.resolve(key).and_then(|id| inner.containers.get(&id)?.sandbox.clone()) else { return };
+        if let Some(pod) = inner.pods.values_mut().find(|pod| pod.vm == client::vm_of(&vm)) {
+            pod.last_used = Instant::now();
+        }
+    }
+
+    /// Put a stack's VM to sleep: it stops, using no CPU, and gives back
+    /// the memory it does not use. It wakes by itself for the next request
+    /// to a published port, or anything done to its containers.
+    fn sleep_stack(&self, project: &str) -> Result<(), String> {
+        let vm = self.inner.lock().unwrap().pods.get(project).map(|pod| pod.vm.clone()).filter(|vm| !vm.is_empty()).ok_or(format!("no stack {project} runs"))?;
+        if asleep(&vm) {
+            return Ok(());
+        }
+        client::control(&vm, "trim")?;
+        // The memory manager asks for less on its next round; the Mac takes
+        // the memory back once the balloon has it.
+        std::thread::sleep(Duration::from_millis(1500));
+        daemon::handle(&self.daemon, &json!({ "op": "sleep", "id": vm }))?;
+        eprintln!("[docker] {project}: asleep");
+        {
+            let inner = &mut *self.inner.lock().unwrap();
+            let ids: Vec<String> = inner.pods.get(project).map(|pod| pod.cells.iter().map(|(id, _)| id.clone()).collect()).unwrap_or_default();
+            for id in ids {
+                if let Some(c) = inner.containers.get(&id) {
+                    emit(&mut inner.events, "sleep", c);
+                }
+            }
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Give the Mac back the disk space VMs freed: a deleted file, image or
+    /// build layer keeps its blocks in the disk's file until the VM says
+    /// they are free. Sleeping VMs are left be (they trimmed going to sleep).
+    fn discard_all(&self) {
+        let Ok(list) = daemon::handle(&self.daemon, &json!({ "op": "list" })) else { return };
+        let running: Vec<String> = list["sandboxes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["state"] == "running")
+            .filter_map(|s| s["id"].as_str().map(String::from))
+            .filter(|id| !asleep(id))
+            .collect();
+        let mut freed = 0u64;
+        for id in running {
+            if let Ok(answer) = client::control_reply(&id, "discard") {
+                freed += String::from_utf8_lossy(&answer).trim().parse::<u64>().unwrap_or(0);
+            }
+        }
+        if freed >= 64 << 20 {
+            eprintln!("[docker] disks trimmed: up to {} MB back to the Mac", freed >> 20);
+        }
+    }
+
+    /// `docker start`, `docker compose up`: whoever starts it is now who it
+    /// is running for.
+    fn started_by(&self, key: &str, origin: Option<Origin>) {
+        let Some(origin) = origin else { return };
+        let mut inner = self.inner.lock().unwrap();
+        let Some(id) = inner.resolve(key) else { return };
+        if let Some(c) = inner.containers.get_mut(&id) {
+            if c.origin.as_ref() != Some(&origin) {
+                c.origin = Some(origin);
+                c.save();
+            }
+        }
+    }
+
+    fn wake_stack(&self, project: &str) -> Result<(), String> {
+        let vm = self.inner.lock().unwrap().pods.get(project).map(|pod| pod.vm.clone()).filter(|vm| !vm.is_empty()).ok_or(format!("no stack {project} runs"))?;
+        daemon::handle(&self.daemon, &json!({ "op": "wake", "id": vm })).map(drop)
+    }
+
+    /// The stacks, for the app: project, VM, asleep, seconds idle, and who
+    /// started it (as for the member started last; see `labels`).
+    fn stacks(&self) -> Value {
+        let pods: Vec<(String, String, Instant, Option<Origin>)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .pods
+                .iter()
+                .filter(|(_, pod)| !pod.vm.is_empty())
+                .map(|(project, pod)| {
+                    let latest = pod.cells.iter().filter_map(|(id, _)| inner.containers.get(id)).filter(|c| c.origin.is_some()).max_by_key(|c| c.started);
+                    (project.clone(), pod.vm.clone(), pod.last_used, latest.and_then(|c| c.origin.clone()))
+                })
+                .collect()
+        };
+        let rows: Vec<Value> = pods
+            .into_iter()
+            .map(|(project, vm, used, origin)| {
+                let traffic = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm })).ok().and_then(|r| r["seconds"].as_u64()).unwrap_or(0);
+                let agent_running = origin.as_ref().and_then(|o| o.agent.as_ref()).map(origin::alive);
+                json!({
+                    "Project": project, "Vm": vm, "Asleep": asleep(&vm), "IdleSeconds": traffic.min(used.elapsed().as_secs()),
+                    "StartedBy": origin.as_ref().map(Origin::describe), "Origin": origin.as_ref().map(Origin::to_json), "AgentRunning": agent_running,
+                })
+            })
+            .collect();
+        json!(rows)
+    }
+
+    /// Stacks nobody uses go to sleep: those that publish ports, after
+    /// `PORTAL_SLEEP_MINUTES` (10; 0 never) without traffic on them or use
+    /// through Docker. A stack with the label `dev.portal.sleep=never` on
+    /// any of its services stays awake. One that woke gets the /etc/hosts
+    /// it missed.
+    fn watch_sleep(self: Arc<Self>) {
+        std::thread::spawn(move || {
+            let mut round = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                round += 1;
+                let stale = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let mut stale = false;
+                    for pod in inner.pods.values_mut().filter(|pod| pod.hosts_stale && !asleep(&pod.vm)) {
+                        pod.hosts_stale = false;
+                        stale = true;
+                    }
+                    stale
+                };
+                if stale {
+                    self.refresh_hosts();
+                }
+                // Every 10 minutes, the disk space freed meanwhile goes back.
+                if round % 120 == 0 {
+                    let api = self.clone();
+                    std::thread::spawn(move || api.discard_all());
+                }
+                let minutes = std::env::var("PORTAL_SLEEP_MINUTES").ok().and_then(|m| m.parse::<u64>().ok()).unwrap_or(10);
+                if minutes == 0 || round % 6 != 0 {
+                    continue;
+                }
+                let limit = Duration::from_secs(minutes * 60);
+                let candidates: Vec<(String, String)> = {
+                    let inner = self.inner.lock().unwrap();
+                    inner
+                        .pods
+                        .iter()
+                        .filter(|(_, pod)| !pod.vm.is_empty() && !pod.cells.is_empty() && pod.last_used.elapsed() >= limit && !asleep(&pod.vm))
+                        .filter(|(_, pod)| {
+                            let members = || pod.cells.iter().filter_map(|(id, _)| inner.containers.get(id));
+                            members().any(|c| !c.ports.is_empty())
+                                && !members().any(|c| c.body["Labels"]["dev.portal.sleep"] == "never" || c.paused || c.status != Status::Running)
+                        })
+                        .map(|(project, pod)| (project.clone(), pod.vm.clone()))
+                        .collect()
+                };
+                for (project, vm) in candidates {
+                    let idle = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm })).ok().and_then(|r| r["seconds"].as_u64());
+                    if idle.is_some_and(|secs| secs >= limit.as_secs()) {
+                        if let Err(e) = self.sleep_stack(&project) {
+                            eprintln!("[docker] {project}: cannot sleep: {e}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// A container's place on each Docker network it names: an address on
+    /// that network's private segment, reserved in its `links` at once so a
+    /// concurrent start picks another.
+    fn take_links(&self, id: &str) -> Result<Vec<Link>, Fail> {
+        let wanted: Vec<(String, Vec<String>)> = {
+            let inner = self.inner.lock().unwrap();
+            networks_of(&inner.containers[id])
+                .into_iter()
+                .filter(|(name, _)| name != "none" && name != "host")
+                .map(|(name, endpoint)| {
+                    let aliases = endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                    (name, aliases)
+                })
+                .collect()
+        };
+        let mut links: Vec<Link> = Vec::new();
+        for (name, aliases) in wanted {
+            let Some(network) = self.network(&name) else { continue };
+            let segment = network["Id"].as_str().unwrap_or("bridge").to_string();
+            if links.iter().any(|link| link.segment == segment) {
+                continue;
+            }
+            let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
+            let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
+            let mut inner = self.inner.lock().unwrap();
+            let taken: Vec<&str> = inner
+                .containers
+                .values()
+                .flat_map(|c| &c.links)
+                .filter(|link| link.segment == segment)
+                .map(|link| link.address.as_str())
+                .collect();
+            let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
+                inner.containers.get_mut(id).unwrap().links.clear();
+                return Err((500, format!("network {name} has no free addresses")));
+            };
+            // Reserve it now, so a concurrent start picks another.
+            let link = Link { network: name, segment, address, aliases };
+            inner.containers.get_mut(id).unwrap().links.push(link.clone());
+            links.push(link);
+        }
+        Ok(links)
+    }
+
     /// Follow a container's main process on its session: output goes to the
     /// log, and its end is the container's.
     fn watch(self: &Arc<Self>, id: String, sandbox: String, mut reader: UnixStream, log: Arc<Log>, keeps_data: bool) {
@@ -1559,14 +2397,17 @@ impl Api {
             for (id, run) in left {
                 let c = inner.containers.get_mut(&id).unwrap();
                 let sandbox = run["Sandbox"].as_str().unwrap_or("").to_string();
+                let vm = client::vm_of(&sandbox).to_string();
+                let in_cell = sandbox.contains('@');
                 // A paused VM cannot be attached to: it goes on for the
-                // moment that takes, and is paused again below.
-                if run["Paused"] == true && alive.contains(&sandbox) {
+                // moment that takes, and is paused again below. A paused
+                // cell can: only its processes stand still.
+                if run["Paused"] == true && alive.contains(&vm) && !in_cell {
                     let _ = daemon::handle(&self.daemon, &json!({ "op": "resume", "id": sandbox }));
                     repause.push(id.clone());
                 }
-                let session = Some(&sandbox).filter(|sandbox| alive.contains(sandbox)).and_then(|sandbox| {
-                    let mut session = UnixStream::connect(paths::sandbox_socket(sandbox)).ok()?;
+                let session = Some(&sandbox).filter(|_| alive.contains(&vm)).and_then(|sandbox| {
+                    let mut session = client::connect(sandbox).ok()?;
                     let mut hello = Vec::new();
                     proto::write_frame(&mut hello, proto::ATTACH, &[]).unwrap();
                     session.write_all(&hello).ok()?;
@@ -1581,8 +2422,9 @@ impl Api {
                     continue;
                 };
                 eprintln!("[docker] container {} is still running", c.name);
-                unclaimed.retain(|other| *other != sandbox);
+                unclaimed.retain(|other| *other != vm);
                 c.status = Status::Running;
+                c.paused = in_cell && run["Paused"] == true;
                 c.sandbox = Some(sandbox.clone());
                 c.session = Some(session);
                 c.ports = run["Ports"]
@@ -1626,6 +2468,35 @@ impl Api {
                 let path = volume["Path"].as_str().unwrap_or("").to_string();
                 inner.attached.insert(name.clone(), Attached { sandbox, path, users, closing: false });
             }
+            // The stacks' VMs, with the containers still in them.
+            let saved: Value = std::fs::read(paths::home().join("pods.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            for (project, pod) in saved.as_object().into_iter().flatten() {
+                let vm = pod["Vm"].as_str().unwrap_or("").to_string();
+                let text = |v: &Value| v.as_str().map(String::from);
+                let cells: Vec<(String, u32)> = pod["Cells"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|cell| Some((text(&cell[0])?, cell[1].as_u64()? as u32)))
+                    .filter(|(id, _)| inner.containers.get(id).is_some_and(|c| c.status == Status::Running && c.sandbox.as_deref().map(client::vm_of) == Some(vm.as_str())))
+                    .collect();
+                if !alive.contains(&vm) || cells.is_empty() {
+                    continue;
+                }
+                unclaimed.retain(|other| *other != vm);
+                inner.pods.insert(
+                    project.clone(),
+                    Pod {
+                        vm,
+                        segments: pod["Segments"].as_array().into_iter().flatten().filter_map(text).collect(),
+                        shares: pod["Shares"].as_array().into_iter().flatten().filter_map(text).map(PathBuf::from).collect(),
+                        cells,
+                        last_used: Instant::now(),
+                        hosts_stale: false,
+                    },
+                );
+            }
+            inner.save_pods();
             // A VM that only passed volumes on, to containers now gone.
             inner.leave_volumes("")
         };
@@ -1653,6 +2524,29 @@ impl Api {
     /// Destroy VMs whose volumes nothing uses any more (see `Attached`),
     /// once each has written out what it holds of them. Only then are the
     /// volumes free for another VM to attach.
+    /// Whether no VM has a volume's disk. One that no container uses any
+    /// more may still be let go of, or written out by its VM (see
+    /// `retire`), as after `docker compose down -v`: that is waited for.
+    fn released(&self, name: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            // A user that is removed, or whose cell is being ended, is on
+            // its way out.
+            let leaving = |user: &String| !inner.containers.contains_key(user) || inner.closing.contains(user);
+            match inner.attached.get(name) {
+                None => return true,
+                Some(volume) if !volume.users.iter().all(leaving) => return false,
+                Some(_) => {}
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            inner = self.changed.wait_timeout(inner, left).unwrap().0;
+        }
+    }
+
     fn retire(&self, idle: Vec<(String, Vec<String>)>) {
         for (sandbox, paths) in idle {
             for path in paths {
@@ -1668,6 +2562,7 @@ impl Api {
     /// `vm_gone` says the VM went first.
     fn finished(self: &Arc<Self>, id: &str, code: i64, vm_gone: bool) {
         let mut again = None;
+        let mut closing = None;
         let (sandbox, log, remove, idle) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(c) = inner.containers.get_mut(id) else { return };
@@ -1676,7 +2571,7 @@ impl Api {
             c.exit_code = code;
             c.finished = Some(SystemTime::now());
             c.session = None;
-            c.ports.clear();
+            let ports = std::mem::take(&mut c.ports);
             c.links.clear();
             c.gateway.clear();
             c.health.clear();
@@ -1699,6 +2594,12 @@ impl Api {
             }
             let inner = &mut *inner;
             emit(&mut inner.events, "die", &inner.containers[id]);
+            // A container in a stack's VM: its cell goes, not the VM.
+            if let Some(target) = sandbox.clone().filter(|target| target.contains('@')) {
+                inner.closing.push(id.to_string());
+                closing = Some((target, ports));
+                (None, log, remove, Vec::new())
+            } else {
             if let (true, Some(sandbox)) = (vm_gone, &sandbox) {
                 inner.lose_vm(sandbox);
             }
@@ -1719,7 +2620,11 @@ impl Api {
                 sandbox = None;
             }
             (sandbox, log, remove, idle)
+            }
         };
+        if let Some((target, ports)) = closing {
+            self.close_cell(id, &target, &ports, vm_gone);
+        }
         if let Some(sandbox) = sandbox {
             let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
         }
@@ -1771,8 +2676,9 @@ impl Api {
             let early = starting && started.elapsed().is_ok_and(|run| run < probe.start_period);
             std::thread::sleep(if early { probe.start_interval.min(probe.interval) } else { probe.interval });
             let this_run = |c: &Container| c.status == Status::Running && c.started == Some(started);
-            // A paused container cannot answer; its health stays as it was.
-            if self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| this_run(c) && c.paused) {
+            // A paused container cannot answer, nor is a sleeping one woken
+            // to: its health stays as it was.
+            if self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| this_run(c) && (c.paused || c.sandbox.as_deref().is_some_and(asleep))) {
                 continue;
             }
             let found = {
@@ -1865,6 +2771,14 @@ impl Api {
                 }
             }
             hosts.push_str(own);
+            // A sleeping stack gets its hosts when it wakes.
+            if sandbox.contains('@') && asleep(sandbox) {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(pod) = inner.pods.values_mut().find(|pod| pod.vm == client::vm_of(sandbox)) {
+                    pod.hosts_stale = true;
+                }
+                continue;
+            }
             let _ = client::control(sandbox, &hosts);
         }
     }
@@ -1883,7 +2797,12 @@ impl Api {
             }
             (id, sandbox)
         };
-        daemon::handle(&self.daemon, &json!({ "op": if on { "pause" } else { "resume" }, "id": sandbox })).map_err(|e| (500, e))?;
+        match sandbox.contains('@') {
+            // A container in a stack's VM: its processes stop, not the VM.
+            true => client::control(&sandbox, if on { "pause" } else { "unpause" }).map(drop),
+            false => daemon::handle(&self.daemon, &json!({ "op": if on { "pause" } else { "resume" }, "id": sandbox })).map(drop),
+        }
+        .map_err(|e| (500, e))?;
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
         if let Some(c) = inner.containers.get_mut(&id).filter(|c| c.status == Status::Running) {
@@ -1916,7 +2835,10 @@ impl Api {
         // moment, the VM itself goes.
         if let (libc::SIGKILL, Some(sandbox)) = (signal, sandbox) {
             if !self.wait_exit(&id, Some(Duration::from_secs(3))) {
-                let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }));
+                match sandbox.split_once('@') {
+                    Some((vm, cell)) => drop(client::control(vm, &format!("cell-stop {cell}"))),
+                    None => drop(daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }))),
+                }
                 self.wait_exit(&id, Some(Duration::from_secs(5)));
             }
         }
@@ -2019,7 +2941,7 @@ impl Api {
             .filter(|c| all || c.status == Status::Running || filters.get("status").is_some())
             .filter(|c| {
                 passes(&filters, |key, value| match key {
-                    "label" => label_matches(&c.body["Labels"], value),
+                    "label" => label_matches(&Value::Object(labels(c)), value),
                     "name" => name_matches(&c.name, value),
                     "id" => c.id.starts_with(value),
                     "status" => state_name(c) == value,
@@ -2217,6 +3139,8 @@ impl Api {
 // ---------------------------------------------------------------- HTTP
 
 struct Request {
+    /// The process that sent it (see `origin`).
+    peer: Option<i32>,
     method: String,
     /// Path without the `/v1.xx` prefix or the query.
     path: String,
@@ -2227,6 +3151,11 @@ struct Request {
 }
 
 impl Request {
+    /// Where it came from; looked up only when it is wanted.
+    fn origin(&self) -> Option<Origin> {
+        origin::of(self.peer?)
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
@@ -2262,7 +3191,7 @@ fn read_request(reader: &mut BufReader<UnixStream>) -> Option<Request> {
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
-    Some(Request { method, path: percent_decode(path), query, headers, head })
+    Some(Request { peer: None, method, path: percent_decode(path), query, headers, head })
 }
 
 fn reason(status: u16) -> &'static str {
@@ -2367,6 +3296,14 @@ impl Api {
             Ok(id) => id,
             Err(e) => return fail(reader.get_ref(), e),
         };
+        if req.method == "POST" && req.path.trim_matches('/') == "build" {
+            if let Some(origin) = req.origin() {
+                record_build(&origin, build_tags(req));
+            }
+        }
+        // BuildKit's builds go over gRPC, tags and all; which images it
+        // tagged meanwhile, the engine's events say afterwards.
+        let kit = (req.method == "POST" && req.path.trim_matches('/') == "grpc").then(|| (req.origin(), SystemTime::now()));
         // Anything that is not a plain read may add, change or remove images.
         if req.method != "GET" && req.method != "HEAD" {
             self.inner.lock().unwrap().refs.clear();
@@ -2383,6 +3320,14 @@ impl Api {
                 if engine.write_all(&head).and_then(|()| engine.write_all(&buffered)).is_ok() {
                     let client = reader.into_inner();
                     crate::runner::pipe(File::from(OwnedFd::from(client)), File::from(OwnedFd::from(engine)));
+                    if let Some((Some(origin), since)) = &kit {
+                        self.record_kit_build(origin, *since);
+                    }
+                    // docker rmi, docker builder prune: what they freed goes back to the Mac.
+                    let path = req.path.trim_matches('/');
+                    if (req.method == "DELETE" && path.starts_with("images/")) || path == "build/prune" {
+                        self.engine_discard();
+                    }
                 }
                 Done::Closed
             }
@@ -2404,6 +3349,7 @@ impl Api {
 
     /// Stream a container's output, and feed it the client's input.
     fn attach(&self, id: &str, req: &Request, reader: BufReader<UnixStream>) -> Done {
+        self.touch(id);
         let flag = |name: &str| req.query.get(name).is_some_and(|v| v == "1" || v == "true");
         let (log, tty, since) = {
             let inner = self.inner.lock().unwrap();
@@ -2452,6 +3398,10 @@ impl Api {
 
     /// Run a command in a running container's VM, streaming both ways.
     fn exec_start(&self, exec_id: &str, body: &Value, req: &Request, reader: BufReader<UnixStream>) -> Done {
+        let container = self.inner.lock().unwrap().execs.get(exec_id).map(|e| e.container.clone());
+        if let Some(container) = container {
+            self.touch(&container);
+        }
         let found = {
             let mut inner = self.inner.lock().unwrap();
             let exec = inner.execs.get(exec_id).map(|e| (e.container.clone(), e.body.clone()));
@@ -2542,7 +3492,8 @@ impl Api {
             let (name, sandbox) = {
                 let inner = self.inner.lock().unwrap();
                 let c = inner.containers.get(id)?;
-                (c.name.clone(), c.sandbox.clone().filter(|_| c.status == Status::Running && !c.paused))
+                // A sleeping stack is not woken to be measured.
+                (c.name.clone(), c.sandbox.clone().filter(|target| c.status == Status::Running && !c.paused && !asleep(target)))
             };
             let used = sandbox.and_then(|sandbox| client::control_reply(&sandbox, "stats").ok()).map(|reply| String::from_utf8_lossy(&reply).into_owned());
             let mut now = usage(used.as_deref().unwrap_or(""));
@@ -2628,6 +3579,7 @@ impl Api {
     /// archive is made and unpacked by the container's own `tar`, run as
     /// root, so an image without one cannot be copied to or from.
     fn archive(&self, req: &Request, key: &str, mut reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+        self.touch(key);
         let fail = |status: u16, why: String, reader| (Done::Reply(status, json!({ "message": why })), Some(reader));
         let path = req.query.get("path").cloned().unwrap_or_default();
         // The body of a PUT has to be taken off the connection whatever happens next.
@@ -2746,8 +3698,15 @@ impl Api {
                 })))
             }
             ("GET", ["events"]) => return (self.events(reader), None),
+            // Portal's own: the stacks' VMs, and sleep on demand.
+            ("GET", ["portal", "stacks"]) => Ok((200, self.stacks())),
+            ("GET", ["portal", "builds"]) => Ok((200, builds())),
+            ("POST", ["portal", "stacks", project, op @ ("sleep" | "wake")]) => {
+                let done = if *op == "sleep" { self.sleep_stack(project) } else { self.wake_stack(project) };
+                done.map(|()| (204, Value::Null)).map_err(|e| (404, e))
+            }
 
-            ("POST", ["containers", "create"]) => self.create(&req.query, body),
+            ("POST", ["containers", "create"]) => self.create(&req.query, body, req.origin()),
             ("GET", ["containers", "json"]) => self.list(&req.query),
             // A filter this does not know is refused, never ignored: ignoring
             // one would delete containers the caller meant to keep.
@@ -2761,7 +3720,7 @@ impl Api {
                     inner
                         .containers
                         .values()
-                        .filter(|c| c.status != Status::Running && passes(&wanted, |_, value| label_matches(&c.body["Labels"], value)))
+                        .filter(|c| c.status != Status::Running && passes(&wanted, |_, value| label_matches(&Value::Object(labels(c)), value)))
                         .map(|c| c.id.clone())
                         .collect()
                 };
@@ -2772,7 +3731,10 @@ impl Api {
                 let inner = self.inner.lock().unwrap();
                 (200, inner.with_network_ids(inspect(&inner.containers[&id])))
             }),
-            ("POST", ["containers", key, "start"]) => self.start(key),
+            ("POST", ["containers", key, "start"]) => {
+                self.started_by(key, req.origin());
+                self.start(key)
+            }
             ("POST", ["containers", key, "stop"]) => self.stop(key, &req.query),
             ("POST", ["containers", key, "restart"]) => self.stop(key, &req.query).and_then(|_| self.start(key)),
             ("POST", ["containers", key, "rename"]) => resolve(key).and_then(|id| {
@@ -3010,7 +3972,7 @@ impl Api {
                 Ok((200, json!({ "VolumesDeleted": deleted, "SpaceReclaimed": reclaimed })))
             }
             ("GET", ["volumes", name]) => volume(name).map(|v| (200, v)).ok_or((404, format!("get {name}: no such volume"))),
-            ("DELETE", ["volumes", name]) if self.inner.lock().unwrap().attached.contains_key(*name) => {
+            ("DELETE", ["volumes", name]) if !self.released(name) => {
                 Err((409, format!("remove {name}: volume is in use")))
             }
             ("DELETE", ["volumes", name]) => match volume(name) {
@@ -3039,9 +4001,11 @@ impl Api {
 }
 
 fn connection(api: Arc<Api>, stream: UnixStream) {
+    let peer = origin::peer_pid(&stream);
     let mut reader = BufReader::new(stream);
     loop {
-        let Some(req) = read_request(&mut reader) else { return };
+        let Some(mut req) = read_request(&mut reader) else { return };
+        req.peer = peer;
         // Bodies of requests answered here are small JSON documents; anything
         // passed through is streamed, body and all, without being read.
         let local = !matches!(req.path.trim_matches('/').split('/').next(), Some("images" | "build" | "session" | "grpc" | "auth" | "distribution" | "commit" | "system" | "plugins" | "swarm" | "nodes" | "services" | "tasks" | "secrets" | "configs"));
@@ -3094,9 +4058,11 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
                 changed: Condvar::new(),
                 engine: Mutex::new(Engine { id: None, users: 0, last_used: Instant::now() }),
                 converting: Mutex::new(()),
+                pod_boot: Mutex::new(()),
             });
             api.inner.lock().unwrap().load();
             api.resume();
+            api.clone().watch_sleep();
             // Stop the image engine once nothing has used it for a while.
             let idle = api.clone();
             std::thread::spawn(move || loop {

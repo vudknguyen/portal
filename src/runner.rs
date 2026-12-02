@@ -135,6 +135,68 @@ fn connect_guest(socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>) -> Resu
     rx.recv().map_err(|_| "runner is shutting down".to_string())?
 }
 
+/// Sleep (see `sleep`): the VM stands still until something asks for it.
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// One wake at a time; the others wait for it.
+static WAKING: Mutex<()> = Mutex::new(());
+/// When a published port last carried traffic (seconds since 1970), and
+/// how many of its connections are open.
+static TRAFFIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The VM and its socket device, for waking it from any thread.
+static MACHINE: std::sync::OnceLock<(Arc<MainOnly<Retained<VZVirtualMachine>>>, Arc<MainOnly<Retained<VZVirtioSocketDevice>>>)> =
+    std::sync::OnceLock::new();
+/// Where the sleep is marked for others to see: `<id>.asleep` next to the
+/// socket, present while the VM sleeps.
+static MARK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Put the VM to sleep: paused, using no CPU, until `wake`.
+fn sleep() -> Result<(), String> {
+    let _one = WAKING.lock().unwrap();
+    if ASLEEP.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (vm, _) = MACHINE.get().ok_or("not started")?;
+    transition(vm, true)?;
+    ASLEEP.store(true, Ordering::SeqCst);
+    if let Some(mark) = MARK.get() {
+        let _ = std::fs::write(mark, b"");
+    }
+    Ok(())
+}
+
+/// Wake a sleeping VM, and set its clock: it stood still meanwhile. Every
+/// session and every connection to a published port comes through here, so
+/// whatever wants the VM finds it awake.
+fn wake() -> Result<(), String> {
+    if !ASLEEP.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let _one = WAKING.lock().unwrap();
+    if !ASLEEP.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (vm, socket) = MACHINE.get().ok_or("not started")?;
+    transition(vm, false)?;
+    ASLEEP.store(false, Ordering::SeqCst);
+    if let Some(mark) = MARK.get() {
+        let _ = std::fs::remove_file(mark);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    if let Ok(fd) = connect_guest(socket) {
+        let mut guest = unsafe { File::from_raw_fd(fd) };
+        let command = format!("settime {} {}", now.as_secs(), now.subsec_nanos());
+        let mut reply = Vec::new();
+        let _ = portal_proto::write_frame(&mut guest, portal_proto::CONTROL, command.as_bytes())
+            .and_then(|()| portal_proto::read_frame(&mut guest, &mut reply));
+    }
+    Ok(())
+}
+
 fn copy(mut from: impl Read, mut to: impl Write) {
     let mut buf = vec![0u8; portal_proto::CHUNK + 5];
     while let Ok(n) = from.read(&mut buf) {
@@ -175,7 +237,7 @@ fn serve(
     let _ = writeln!(std::io::stdout(), "ready {}", t0.elapsed().as_millis());
     for client in listener.incoming().flatten() {
         let socket = socket.clone();
-        std::thread::spawn(move || match connect_guest(&socket) {
+        std::thread::spawn(move || match wake().and_then(|()| connect_guest(&socket)) {
             Ok(fd) => pipe(as_file(client), unsafe { File::from_raw_fd(fd) }),
             Err(e) => eprintln!("[runner] guest connect: {e}"),
         });
@@ -226,6 +288,19 @@ fn forward(
             }
             let (socket, target) = (socket.clone(), target.clone());
             std::thread::spawn(move || {
+                if let Err(e) = wake() {
+                    eprintln!("[runner] wake: {e}");
+                }
+                OPEN.fetch_add(1, Ordering::SeqCst);
+                TRAFFIC.store(unix_now(), Ordering::SeqCst);
+                struct Closed;
+                impl Drop for Closed {
+                    fn drop(&mut self) {
+                        OPEN.fetch_sub(1, Ordering::SeqCst);
+                        TRAFFIC.store(unix_now(), Ordering::SeqCst);
+                    }
+                }
+                let _closed = Closed;
                 let Ok(fd) = connect_guest(&socket) else { return };
                 let mut guest = unsafe { File::from_raw_fd(fd) };
                 let mut reply = Vec::new();
@@ -420,6 +495,9 @@ pub fn run(args: &[String]) -> ! {
     std::thread::spawn(move || serve(serve_socket, rx, path, t0, listening));
 
     let vm = Arc::new(MainOnly(machine.vm.clone()));
+    let _ = MACHINE.set((vm.clone(), socket.clone()));
+    let _ = MARK.set(socket_path.strip_suffix(".sock").map_or(format!("{socket_path}.asleep"), |stem| format!("{stem}.asleep")));
+    TRAFFIC.store(unix_now(), Ordering::SeqCst);
     let forward_socket = socket;
     let path = socket_path.clone();
     // Standard input is open for as long as the daemon that started this
@@ -441,9 +519,19 @@ pub fn run(args: &[String]) -> ! {
             for line in std::io::BufReader::new(reader).lines() {
                 let Ok(line) = line else { break };
                 let mut files: &[RawFd] = &[];
+                let mut answer = String::new();
                 let result = match line.trim() {
                     "pause" => transition(&vm, true),
                     "resume" => transition(&vm, false),
+                    "sleep" => sleep(),
+                    "wake" => wake(),
+                    // Seconds since a published port last carried traffic;
+                    // 0 while a connection is open.
+                    "idle" => {
+                        let idle = if OPEN.load(Ordering::SeqCst) > 0 { 0 } else { unix_now().saturating_sub(TRAFFIC.load(Ordering::SeqCst)) };
+                        answer = format!(" {idle}");
+                        Ok(())
+                    }
                     "keep" => {
                         KEEP.store(true, Ordering::SeqCst);
                         Ok(())
@@ -460,7 +548,7 @@ pub fn run(args: &[String]) -> ! {
                     other => Err(format!("unknown command: {other}")),
                 };
                 let reply = match result {
-                    Ok(()) => "ok\n".to_string(),
+                    Ok(()) => format!("ok{answer}\n"),
                     Err(e) => format!("err {e}\n"),
                 };
                 if send_with_files(&daemon, reply.as_bytes(), files).is_err() {

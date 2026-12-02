@@ -23,6 +23,12 @@
 //! at that path whatever file server the stream leads to. The host joins
 //! one stream of each kind. `mounted\n<path>` (CONTROL) then waits for the
 //! mount and reports how it went.
+//!
+//! Any session may open with CELL first, naming one of the containers that
+//! share the VM (a Compose stack's, see the guest's `cell` module). What
+//! follows then happens in that container: commands run in its namespaces,
+//! CONNECT reaches sockets in its network, CONTROL acts on it. A CONNECT
+//! target of `@<cell>/<target>` does the same without the frame.
 
 use std::io::{self, Read, Write};
 
@@ -50,6 +56,8 @@ pub const RESIZE: u8 = 6;
 /// Opens a session on the command that was started with `keep`, in place
 /// of EXEC: the output held back since its last session ended comes first.
 pub const ATTACH: u8 = 7;
+/// Names the container the rest of the session is for (see above).
+pub const CELL: u8 = 8;
 pub const STDOUT: u8 = 16;
 pub const STDERR: u8 = 17;
 pub const EXIT: u8 = 18;

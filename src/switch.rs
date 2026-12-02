@@ -7,6 +7,13 @@
 //! segment is one Docker network: VMs on different segments cannot reach
 //! each other at all.
 //!
+//! A VM that a Compose stack's containers share is on all of the stack's
+//! networks, and a VM can only have a few network devices. Its one device
+//! is a trunk: each frame carries an 802.1Q tag that says which segment it
+//! is on, VLAN n for the n-th segment the trunk was plugged in with. Frames
+//! go to other VMs without the tag, or with the tag their trunk knows the
+//! segment by.
+//!
 //! Frames are flooded to every other port on the segment. Segments are a
 //! handful of VMs, so learning which address lives where is not worth it yet.
 
@@ -14,7 +21,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 struct Port {
-    segment: String,
+    /// The segments it is on: one for a plain port, several for a trunk.
+    segments: Vec<String>,
+    trunk: bool,
     sandbox: String,
     socket: Arc<OwnedFd>,
 }
@@ -39,28 +48,67 @@ pub fn pair() -> Result<(OwnedFd, OwnedFd), String> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// Connect a sandbox's network device to a segment.
+/// The name a trunk is plugged in under: `trunk=<segment>+<segment>...`.
+pub fn trunk(segments: &[String]) -> String {
+    format!("trunk={}", segments.join("+"))
+}
+
+const VLAN: [u8; 2] = [0x81, 0x00];
+
+/// Connect a sandbox's network device to a segment, or as a trunk (see
+/// `trunk`) to several.
 pub fn plug(segment: &str, sandbox: &str, socket: OwnedFd) {
+    let (segments, trunk): (Vec<String>, bool) = match segment.strip_prefix("trunk=") {
+        Some(list) => (list.split('+').map(String::from).collect(), true),
+        None => (vec![segment.to_string()], false),
+    };
     let socket = Arc::new(socket);
-    PORTS.lock().unwrap().push(Port { segment: segment.to_string(), sandbox: sandbox.to_string(), socket: socket.clone() });
-    let (segment, sandbox) = (segment.to_string(), sandbox.to_string());
+    PORTS.lock().unwrap().push(Port { segments: segments.clone(), trunk, sandbox: sandbox.to_string(), socket: socket.clone() });
+    let sandbox = sandbox.to_string();
     std::thread::spawn(move || {
         let mut frame = vec![0u8; 65536];
+        let mut tagged = Vec::with_capacity(65536);
         loop {
             let n = unsafe { libc::recv(socket.as_raw_fd(), frame.as_mut_ptr() as *mut _, frame.len(), 0) };
             if n <= 0 {
                 break;
             }
-            let others: Vec<Arc<OwnedFd>> = PORTS
+            let n = n as usize;
+            // Which segment, and the frame as it is on that segment.
+            let (segment, plain): (&str, Vec<u8>) = if trunk {
+                if n < 18 || frame[12..14] != VLAN {
+                    continue;
+                }
+                let vlan = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
+                let Some(segment) = segments.get(usize::from(vlan).wrapping_sub(1)) else { continue };
+                (segment, [&frame[..12], &frame[16..n]].concat())
+            } else {
+                (&segments[0], frame[..n].to_vec())
+            };
+            let others: Vec<(Arc<OwnedFd>, Option<u16>)> = PORTS
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|p| p.segment == segment && p.sandbox != sandbox)
-                .map(|p| p.socket.clone())
+                .filter(|p| p.sandbox != sandbox)
+                .filter_map(|p| {
+                    let at = p.segments.iter().position(|s| s == segment)?;
+                    Some((p.socket.clone(), p.trunk.then_some(at as u16 + 1)))
+                })
                 .collect();
-            for other in others {
+            for (other, vlan) in others {
+                let out: &[u8] = match vlan {
+                    Some(vlan) => {
+                        tagged.clear();
+                        tagged.extend_from_slice(&plain[..12]);
+                        tagged.extend_from_slice(&VLAN);
+                        tagged.extend_from_slice(&vlan.to_be_bytes());
+                        tagged.extend_from_slice(&plain[12..]);
+                        &tagged
+                    }
+                    None => &plain,
+                };
                 // A port that cannot keep up loses the frame, as on a real switch.
-                unsafe { libc::send(other.as_raw_fd(), frame.as_ptr() as *const _, n as usize, libc::MSG_DONTWAIT) };
+                unsafe { libc::send(other.as_raw_fd(), out.as_ptr() as *const _, out.len(), libc::MSG_DONTWAIT) };
             }
         }
     });

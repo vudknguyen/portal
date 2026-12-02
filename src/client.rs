@@ -54,14 +54,32 @@ pub fn request(req: &Value) -> Result<Value, String> {
     }
 }
 
+/// Open a session with a sandbox. `id` may name a container sharing a VM
+/// with others, as `<sandbox>@<cell>`: the session is then for that cell.
+pub fn connect(id: &str) -> Result<UnixStream, String> {
+    let (sandbox, cell) = match id.split_once('@') {
+        Some((sandbox, cell)) => (sandbox, Some(cell)),
+        None => (id, None),
+    };
+    if !paths::is_safe_name(sandbox) {
+        return Err(format!("invalid sandbox id: {id}"));
+    }
+    let mut stream = UnixStream::connect(paths::sandbox_socket(sandbox)).map_err(|_| format!("no such sandbox: {sandbox}"))?;
+    if let Some(cell) = cell {
+        proto::write_frame(&mut stream, proto::CELL, cell.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(stream)
+}
+
+/// The VM part of a sandbox id (see `connect`).
+pub fn vm_of(id: &str) -> &str {
+    id.split('@').next().unwrap_or(id)
+}
+
 /// Open a session and send the command. `open_stdin` false tells the guest
 /// straight away that no input follows.
 pub fn start(id: &str, req: &ExecRequest, open_stdin: bool) -> Result<UnixStream, String> {
-    if !paths::is_safe_name(id) {
-        return Err(format!("invalid sandbox id: {id}"));
-    }
-    let mut stream = UnixStream::connect(paths::sandbox_socket(id))
-        .map_err(|_| format!("no such sandbox: {id}"))?;
+    let mut stream = connect(id)?;
     let mut hello = Vec::new();
     proto::write_frame(&mut hello, proto::EXEC, &req.encode()).unwrap();
     if !open_stdin {
@@ -167,8 +185,7 @@ pub fn control(id: &str, command: &str) -> Result<(), String> {
 
 /// Like `control`, returning what the agent answered.
 pub fn control_reply(id: &str, command: &str) -> Result<Vec<u8>, String> {
-    let mut stream = UnixStream::connect(paths::sandbox_socket(id))
-        .map_err(|_| format!("no such sandbox: {id}"))?;
+    let mut stream = connect(id)?;
     let limit = Some(Duration::from_secs(10));
     let _ = (stream.set_read_timeout(limit), stream.set_write_timeout(limit));
     proto::write_frame(&mut stream, proto::CONTROL, command.as_bytes()).map_err(|e| e.to_string())?;
@@ -183,8 +200,7 @@ pub fn control_reply(id: &str, command: &str) -> Result<Vec<u8>, String> {
 /// Open a raw byte tunnel to a socket inside a sandbox (`unix:/path` or
 /// `tcp:host:port`).
 pub fn tunnel(id: &str, target: &str) -> Result<UnixStream, String> {
-    let mut stream = UnixStream::connect(paths::sandbox_socket(id))
-        .map_err(|_| format!("no such sandbox: {id}"))?;
+    let mut stream = connect(id)?;
     let limit = Some(Duration::from_secs(10));
     let _ = (stream.set_read_timeout(limit), stream.set_write_timeout(limit));
     proto::write_frame(&mut stream, proto::CONNECT, target.as_bytes()).map_err(|e| e.to_string())?;

@@ -13,11 +13,50 @@ use std::sync::{Arc, Mutex};
 
 use portal_proto as proto;
 
+mod cell;
 mod ninep;
 
 const HOST_CID: u32 = 2;
 const FIFREEZE: libc::c_ulong = 0xC004_5877;
 const FITHAW: libc::c_ulong = 0xC004_5878;
+
+/// FITRIM, with the range it takes: `_IOWR('X', 121, struct fstrim_range)`.
+const FITRIM: libc::c_ulong = 0xC018_5879;
+#[repr(C)]
+struct TrimRange {
+    start: u64,
+    len: u64,
+    minlen: u64,
+}
+
+/// Trim every filesystem on a disk this VM writes to: its own disks and the
+/// loop-mounted ones (containers' roots in a stack's VM, volumes). A deleted
+/// file's blocks stay taken in the disk's file on the Mac until then. The
+/// total trimmed; filesystems that cannot be trimmed are passed over.
+fn discard() -> u64 {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut total = 0;
+    for line in mounts.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [source, target, _, options, ..] = fields[..] else { continue };
+        let disk = source.starts_with("/dev/vd") || source.starts_with("/dev/loop");
+        // Paths with spaces are escaped (\040) here; none of ours have them.
+        if !disk || target.contains('\\') || !options.split(',').any(|o| o == "rw") || seen.contains(&source) {
+            continue;
+        }
+        seen.push(source);
+        let Ok(dir) = File::open(target) else { continue };
+        // Blocks a delete freed are not trimmed while the journal still
+        // holds that delete: commit it first.
+        unsafe { libc::syncfs(dir.as_raw_fd()) };
+        let mut range = TrimRange { start: 0, len: u64::MAX, minlen: 0 };
+        if unsafe { libc::ioctl(dir.as_raw_fd(), FITRIM as _, &mut range) } == 0 {
+            total += range.len;
+        }
+    }
+    total
+}
 
 fn log(msg: &str) {
     if let Ok(mut c) = File::options().write(true).open("/dev/console") {
@@ -512,6 +551,19 @@ fn tunnel(conn: File, target: &str) -> Result<(), String> {
 /// Agent-level commands (see portal-proto CONTROL). The agent does these
 /// itself, so they work in images that contain no shell or tools at all.
 fn control(command: &str) -> Result<Vec<u8>, String> {
+    // The containers of a stack (see `cell`).
+    if command.starts_with("cell-start\t") {
+        return cell::start(command);
+    }
+    if let Some(name) = command.strip_prefix("cell-stop ") {
+        return match cell::valid(name) {
+            true => cell::stop(name),
+            false => Err("bad container name".into()),
+        };
+    }
+    if let Some((file, path)) = command.strip_prefix("volume-attach\n").and_then(|rest| rest.split_once('\n')) {
+        return cell::attach_volume(file, path).map(|()| Vec::new());
+    }
     // hosts\n<file content>: replace /etc/hosts.
     if let Some(content) = command.strip_prefix("hosts\n") {
         let _ = std::fs::create_dir_all("/etc");
@@ -598,7 +650,7 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
                     return Err(format!("confine {}: {}", path.to_string_lossy(), std::io::Error::last_os_error()));
                 }
             }
-            deny_disks().map(|()| Vec::new())
+            deny_disks("/sys/fs/cgroup").map(|()| Vec::new())
         }
         Some("stats") => Ok(usage().into_bytes()),
         Some("top") => Ok(processes().into_iter().map(|p| p.line()).collect::<String>().into_bytes()),
@@ -631,6 +683,19 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             }
             Ok(Vec::new())
         }
+        // trim: give the Mac back what is not in use (before a sleep): the
+        // caches go, and the memory manager asks for no more than is used.
+        // discard: tell the disks which of their blocks are free; the Mac
+        // takes the space back. Answers the bytes the filesystems let go of.
+        Some("discard") => Ok(discard().to_string().into_bytes()),
+        Some("trim") => {
+            discard();
+            unsafe { libc::sync() };
+            let _ = std::fs::write("/proc/sys/vm/drop_caches", "3");
+            let _ = std::fs::write("/proc/sys/vm/compact_memory", "1");
+            TRIM.store(true, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
         Some("settime") => {
             let mut next = || words.next().and_then(|w| w.parse::<i64>().ok());
             let (Some(secs), Some(nanos)) = (next(), next()) else {
@@ -643,6 +708,30 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             }
         }
         _ => Err(format!("unknown control command: {command}")),
+    }
+}
+
+/// CONTROL in a cell: the commands a container's own VM takes, for the cell.
+fn cell_control(name: &str, command: &str) -> Result<Vec<u8>, String> {
+    if let Some(content) = command.strip_prefix("hosts\n") {
+        let path = format!("/run/cells/{name}/files/hosts");
+        return std::fs::write(&path, content).map(|()| Vec::new()).map_err(|e| format!("hosts: {e}"));
+    }
+    if let Some(path) = command.strip_prefix("stat\n") {
+        return Ok(cell::stat_in(name, path));
+    }
+    match command.split_whitespace().next() {
+        Some("stats") => cell::usage(name).map(String::into_bytes),
+        Some("top") => {
+            let pids = cell::pids(name);
+            let passwd = cell::read_in(name, "/etc/passwd");
+            Ok(processes_of(Some(&pids), &passwd).into_iter().map(|p| p.line()).collect::<String>().into_bytes())
+        }
+        Some(op @ ("pause" | "unpause")) => cell::freeze(name, op == "pause"),
+        Some("freeze") => cell::flush(name),
+        Some("thaw") => Ok(Vec::new()),
+        Some("gateway" | "address" | "settime") => control(command),
+        _ => Err(format!("unknown control command for a container: {command}")),
     }
 }
 
@@ -671,17 +760,25 @@ impl Process {
 /// The container's processes: every one in the VM but the kernel's own
 /// threads and this agent.
 fn processes() -> Vec<Process> {
+    processes_of(None, &std::fs::read_to_string("/etc/passwd").unwrap_or_default())
+}
+
+/// The same, of only `only` when given, with users named from `passwd`
+/// (its text).
+fn processes_of(only: Option<&[u32]>, passwd: &str) -> Vec<Process> {
     use std::os::unix::fs::MetadataExt;
     const KERNEL_THREAD: u64 = 0x0020_0000;
     const TICKS: u64 = 100;
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let booted = read("/proc/stat").lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok()).unwrap_or(0);
     let up = read("/proc/uptime").split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let passwd = read("/etc/passwd");
     let agent = std::fs::metadata("/proc/self/exe").ok();
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+        if only.is_some_and(|only| !only.contains(&pid)) {
+            continue;
+        }
         // The agent, and its copies that serve one request each.
         if std::fs::metadata(format!("/proc/{pid}/exe")).is_ok_and(|exe| agent.as_ref().is_some_and(|a| (a.dev(), a.ino()) == (exe.dev(), exe.ino()))) {
             continue;
@@ -727,6 +824,20 @@ fn processes() -> Vec<Process> {
 ///   pids <count>
 ///   net <interface> <received: bytes packets errors dropped> <sent: the same>
 ///   disk <major> <minor> <bytes read> <bytes written>
+/// All CPU time the VM has had, busy or not, in nanoseconds, and its CPUs.
+fn cpu_time() -> (u64, usize) {
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let ticks: u64 = stat.lines().next().unwrap_or("").split_whitespace().skip(1).take(8).map(|f| f.parse::<u64>().unwrap_or(0)).sum();
+    let cpus = stat.lines().filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit)).count();
+    (ticks * 10_000_000, cpus)
+}
+
+/// The VM's memory, in bytes.
+fn memory_total() -> u64 {
+    let memory = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    memory.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) << 10
+}
+
 fn usage() -> String {
     const TICK_NANOS: u64 = 10_000_000;
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
@@ -774,7 +885,7 @@ fn usage() -> String {
 ///
 /// It is a filter on device access for every process, which the kernel
 /// takes as a small program: allow unless a block device is being opened.
-fn deny_disks() -> Result<(), String> {
+fn deny_disks(group: &str) -> Result<(), String> {
     // struct bpf_insn: code, registers (source in the high half), offset, value.
     const fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
         let (o, i) = (off.to_le_bytes(), imm.to_le_bytes());
@@ -810,7 +921,7 @@ fn deny_disks() -> Result<(), String> {
         return Err(os_err("device filter"));
     }
     let loaded = unsafe { File::from_raw_fd(loaded as RawFd) };
-    let everyone = File::open("/sys/fs/cgroup").map_err(|e| format!("confine: {e}"))?;
+    let everyone = File::open(group).map_err(|e| format!("confine: {e}"))?;
     let mut attr = [0u8; 16];
     attr[0..4].copy_from_slice(&(everyone.as_raw_fd() as u32).to_le_bytes());
     attr[4..8].copy_from_slice(&(loaded.as_raw_fd() as u32).to_le_bytes());
@@ -902,6 +1013,10 @@ fn meminfo(field: &str) -> u64 {
 /// which can drop that cache when the Mac is short; a second copy in here
 /// could never be returned. Writes are flushed early so they flow straight
 /// through instead of piling up in the little cache there is.
+/// Set by `trim`: the next report asks for just what is in use, even
+/// though that is less than before.
+static TRIM: AtomicBool = AtomicBool::new(false);
+
 fn memory_manager(max_mb: u64) {
     const HEADROOM_MB: u64 = 512;
     let _ = std::fs::write("/proc/sys/vm/dirty_background_bytes", (16u64 << 20).to_string());
@@ -915,13 +1030,18 @@ fn memory_manager(max_mb: u64) {
         return;
     };
     let mut target = 0;
-    while target < max_mb {
+    loop {
         let stat = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
         // The balloon's own pages count as used memory, so take them out.
         let balloon = stat.lines().find_map(|l| l.strip_prefix("nr_balloon_pages ")?.parse::<u64>().ok()).unwrap_or(0);
         let used = meminfo("MemTotal").saturating_sub(meminfo("MemAvailable")).saturating_sub(balloon * 4096 / (1 << 20));
-        let want = (((used + used / 4 + HEADROOM_MB) / 64 + 1) * 64).min(max_mb);
-        if want > target {
+        let trim = TRIM.swap(false, Ordering::SeqCst);
+        let want = match trim {
+            true => ((used + used / 8 + 64) / 64 + 1) * 64,
+            false => ((used + used / 4 + HEADROOM_MB) / 64 + 1) * 64,
+        }
+        .min(max_mb);
+        if want > target || trim {
             if writeln!(host, "{want}").is_err() {
                 return;
             }
@@ -940,13 +1060,11 @@ struct Identity {
     home: String,
 }
 
-fn identity(spec: &str) -> Result<Identity, String> {
+fn identity(spec: &str, passwd: &str, groups: &str) -> Result<Identity, String> {
     let (user, group) = match spec.split_once(':') {
         Some((u, g)) => (u, Some(g)),
         None => (spec, None),
     };
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
     let entry = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| {
         f.len() >= 6 && (f[0] == user || user.parse::<u32>().is_ok_and(|uid| f[2].parse() == Ok(uid)))
     });
@@ -1010,14 +1128,40 @@ fn session(conn: File) {
     };
 
     let mut payload = Vec::new();
-    let req = match proto::read_frame(&mut reader, &mut payload) {
+    let mut kind = proto::read_frame(&mut reader, &mut payload);
+    // The rest of the session may be for one of the VM's cells.
+    let mut cell: Option<String> = None;
+    if let Ok(proto::CELL) = kind {
+        let name = String::from_utf8_lossy(&payload).into_owned();
+        if !cell::valid(&name) {
+            send(&writer, proto::ERROR, b"bad container name");
+            return;
+        }
+        cell = Some(name);
+        kind = proto::read_frame(&mut reader, &mut payload);
+    }
+    let req = match kind {
         Ok(proto::EXEC) => proto::ExecRequest::decode(&payload),
         Ok(proto::CONNECT) => {
-            let target = String::from_utf8_lossy(&payload).into_owned();
+            let mut target = String::from_utf8_lossy(&payload).into_owned();
             drop(writer);
             let Ok(mut errors) = reader.try_clone() else { return };
+            // @<cell>/<target>: a connection in that cell's network.
+            if let Some((name, rest)) = target.strip_prefix('@').and_then(|t| t.split_once('/')) {
+                if !cell::valid(name) {
+                    let _ = proto::write_frame(&mut errors, proto::ERROR, b"bad container name");
+                    return;
+                }
+                (cell, target) = (Some(name.to_string()), rest.to_string());
+            }
+            if let Some(cell) = &cell {
+                if let Err(e) = cell::enter_network(cell) {
+                    let _ = proto::write_frame(&mut errors, proto::ERROR, e.as_bytes());
+                    return;
+                }
+            }
             // volume:/path: serve that folder to another VM.
-            if let Some(path) = target.strip_prefix("volume:") {
+            if let (None, Some(path)) = (&cell, target.strip_prefix("volume:")) {
                 match volume(path).and_then(ninep::Server::new) {
                     Ok(mut server) => {
                         if proto::write_frame(&mut errors, proto::EXIT, &0i32.to_le_bytes()).is_ok() {
@@ -1030,7 +1174,7 @@ fn session(conn: File) {
                 return;
             }
             // mount:ro|rw:/path: the connection is to such a server.
-            if let Some((mode, path)) = target.strip_prefix("mount:").and_then(|rest| rest.split_once(':')) {
+            if let (None, Some((mode, path))) = (&cell, target.strip_prefix("mount:").and_then(|rest| rest.split_once(':'))) {
                 if proto::write_frame(&mut errors, proto::EXIT, &0i32.to_le_bytes()).is_ok() {
                     drop(errors);
                     mount_remote(reader, mode == "ro", path);
@@ -1044,10 +1188,15 @@ fn session(conn: File) {
         }
         Ok(proto::ATTACH) => {
             drop(writer);
-            return attach(reader);
+            return attach(reader, cell.unwrap_or_default());
         }
         Ok(proto::CONTROL) => {
-            match control(&String::from_utf8_lossy(&payload)) {
+            let command = String::from_utf8_lossy(&payload);
+            let outcome = match &cell {
+                Some(cell) => cell_control(cell, &command),
+                None => control(&command),
+            };
+            match outcome {
                 Ok(reply) => send(&writer, proto::EXIT, &[&0i32.to_le_bytes()[..], &reply].concat()),
                 Err(e) => send(&writer, proto::ERROR, e.as_bytes()),
             };
@@ -1060,8 +1209,33 @@ fn session(conn: File) {
         return;
     };
 
+    // In a cell: its namespaces, entered between fork and exec.
+    let entry = match cell.as_deref().map(cell::entry) {
+        Some(Ok(entry)) => Some(entry),
+        Some(Err(e)) => {
+            send(&writer, proto::ERROR, e.as_bytes());
+            return;
+        }
+        None => None,
+    };
+    // The user database it is run from: the cell's, read as the cell sees it.
+    let (passwd, groups) = match cell.as_deref() {
+        Some(cell) => (cell::read_in(cell, "/etc/passwd"), cell::read_in(cell, "/etc/group")),
+        None => (std::fs::read_to_string("/etc/passwd").unwrap_or_default(), std::fs::read_to_string("/etc/group").unwrap_or_default()),
+    };
+    let processes = match &entry {
+        Some(entry) => match entry.processes.try_clone() {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                send(&writer, proto::ERROR, e.to_string().as_bytes());
+                return;
+            }
+        },
+        None => None,
+    };
+
     // Who runs it, and on what.
-    let identity = match req.user.as_deref().map(identity) {
+    let identity = match req.user.as_deref().map(|user| identity(user, &passwd, &groups)) {
         Some(Ok(identity)) => Some(identity),
         Some(Err(e)) => {
             send(&writer, proto::ERROR, e.as_bytes());
@@ -1069,7 +1243,10 @@ fn session(conn: File) {
         }
         None => None,
     };
-    let terminal = match req.tty.map(|(rows, cols)| open_terminal(rows, cols)) {
+    let terminal = match req.tty.map(|(rows, cols)| match &entry {
+        Some(entry) => entry.terminal().inspect(|(master, _)| set_window(master.as_raw_fd(), rows, cols)),
+        None => open_terminal(rows, cols),
+    }) {
         Some(Ok(pair)) => Some(pair),
         Some(Err(e)) => {
             send(&writer, proto::ERROR, format!("cannot open a terminal: {e}").as_bytes());
@@ -1101,7 +1278,9 @@ fn session(conn: File) {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         }
     }
-    if let Some(cwd) = &req.cwd {
+    // In a cell the folder is the cell's, so it is entered after the cell.
+    let cwd = std::ffi::CString::new(req.cwd.clone().unwrap_or_else(|| "/".into())).unwrap_or_default();
+    if let (Some(cwd), None) = (&req.cwd, &entry) {
         cmd.current_dir(cwd);
     }
     let on_terminal = terminal.is_some();
@@ -1110,6 +1289,9 @@ fn session(conn: File) {
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(move || {
+            if let Some(entry) = &entry {
+                entry.join(&cwd)?;
+            }
             // The agent is exempt from out-of-memory kills; what it runs is not.
             let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
             if fd >= 0 {
@@ -1145,7 +1327,12 @@ fn session(conn: File) {
             Ok(())
         });
     }
-    let mut child = match cmd.spawn() {
+    // In a cell it is born in the cell's process namespace.
+    let spawned = match &processes {
+        Some(processes) => cell::spawn_inside(processes, || cmd.spawn()).unwrap_or_else(|e| Err(io::Error::other(e))),
+        None => cmd.spawn(),
+    };
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
             send(&writer, proto::ERROR, format!("{}: {e}", req.argv[0]).as_bytes());
@@ -1165,7 +1352,10 @@ fn session(conn: File) {
         out: Mutex::new(Out { conn: Some(conn), turn: 0, held: Default::default(), held_bytes: 0, exit: None }),
     });
     if run.keep {
-        *KEPT.lock().unwrap() = Some(run.clone());
+        let key = cell.clone().unwrap_or_default();
+        let mut kept = KEPT.lock().unwrap();
+        kept.retain(|(other, _)| *other != key);
+        kept.push((key, run.clone()));
     }
 
     // Each pump reports when its source reaches the end.
@@ -1242,9 +1432,10 @@ struct Out {
     exit: Option<i32>,
 }
 
-/// The command started with `keep`, also after it has ended: its exit code
-/// is still owed to whoever attaches.
-static KEPT: Mutex<Option<Arc<Run>>> = Mutex::new(None);
+/// The commands started with `keep`, also after they have ended: their
+/// exit codes are still owed to whoever attaches. One per cell, by name;
+/// the VM's own under "".
+static KEPT: Mutex<Vec<(String, Arc<Run>)>> = Mutex::new(Vec::new());
 
 /// How much output is held back with no session. Past it the oldest goes:
 /// a container must not stall, nor fill the VM's memory, because nobody is
@@ -1330,8 +1521,9 @@ impl Run {
 }
 
 /// A session that opened with ATTACH: it takes over the kept command.
-fn attach(reader: File) {
-    let Some(run) = KEPT.lock().unwrap().clone() else {
+fn attach(reader: File, cell: String) {
+    let found = KEPT.lock().unwrap().iter().find(|(name, _)| *name == cell).map(|(_, run)| run.clone());
+    let Some(run) = found else {
         let mut reader = reader;
         let _ = proto::write_frame(&mut reader, proto::ERROR, b"no command to attach to");
         return;
@@ -1408,6 +1600,11 @@ fn agent() -> ! {
 }
 
 fn main() {
+    // A cell's holder (see `cell`), started by the agent.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "cell" {
+        cell::holder_main(&args[2]);
+    }
     if std::process::id() != 1 {
         eprintln!("portal-guest must run as PID 1");
         std::process::exit(1);
@@ -1514,6 +1711,25 @@ fn main() {
                 agent();
             }
         }
+    }
+}
+
+/// Copy the kernel's recent messages that mention any of `words` to the
+/// console log.
+fn report_kernel(words: &[&str]) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(mut kmsg) = File::options().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg") else { return };
+    let mut record = vec![0u8; 8192];
+    let mut found = Vec::new();
+    while let Ok(n) = kmsg.read(&mut record) {
+        let line = String::from_utf8_lossy(&record[..n]);
+        let text = line.split_once(';').map_or(line.to_string(), |(_, text)| text.trim().to_string());
+        if words.iter().any(|w| text.contains(w)) {
+            found.push(text);
+        }
+    }
+    for line in found.iter().rev().take(12).rev() {
+        log(&format!("kernel: {line}"));
     }
 }
 

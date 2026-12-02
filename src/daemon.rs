@@ -154,12 +154,18 @@ impl Drop for Mac {
 impl Sandbox {
     /// Send "pause" or "resume" to the runner and wait for its verdict.
     fn command(&mut self, cmd: &str) -> Result<(), String> {
+        self.query(cmd).map(drop)
+    }
+
+    /// A command whose answer carries a value: what follows "ok ".
+    fn query(&mut self, cmd: &str) -> Result<String, String> {
         writeln!(self.control.get_mut(), "{cmd}").map_err(|e| e.to_string())?;
         let mut line = String::new();
         self.control.read_line(&mut line).map_err(|e| e.to_string())?;
-        match line.trim() {
-            "ok" => Ok(()),
-            other => Err(format!("{cmd}: {}", other.strip_prefix("err ").unwrap_or("runner died"))),
+        let line = line.trim();
+        match line.strip_prefix("ok") {
+            Some(rest) if rest.is_empty() || rest.starts_with(' ') => Ok(rest.trim().to_string()),
+            _ => Err(format!("{cmd}: {}", line.strip_prefix("err ").unwrap_or("runner died"))),
         }
     }
 
@@ -740,6 +746,11 @@ fn check_forward(host: &str, guest: &str) -> Result<(), String> {
     if !(loopback_tcp || host.starts_with('/')) || host.contains(char::is_whitespace) {
         return Err("host address must be an absolute socket path or tcp:127.0.0.1:PORT, without spaces".into());
     }
+    // `@<cell>/` first: a container that shares the VM (see `client::connect`).
+    let guest = match guest.strip_prefix('@').and_then(|rest| rest.split_once('/')) {
+        Some((cell, rest)) if cell.bytes().all(|b| b.is_ascii_alphanumeric()) => rest,
+        _ => guest,
+    };
     if !(guest.starts_with("unix:/") || guest.starts_with("tcp:")) || guest.contains(char::is_whitespace) {
         return Err("guest address must be unix:/path or tcp:host:port, without spaces".into());
     }
@@ -959,11 +970,31 @@ pub(crate) fn handle(state: &Shared, req: &Value) -> Result<Value, String> {
         Some("destroy") => destroy(state, req),
         Some("list") => Ok(list(state)),
         Some("forward") => forward(state, req),
+        Some("unforward") => {
+            let (id, host) = (req["id"].as_str().ok_or("missing id")?, req["host"].as_str().ok_or("missing host")?);
+            let mut s = state.lock().unwrap();
+            let sandbox = s.active.get_mut(id).ok_or(format!("no such sandbox: {id}"))?;
+            sandbox.command(&format!("unforward {host}"))?;
+            sandbox.forwards.retain(|f| f != host);
+            sandbox.record();
+            Ok(json!({}))
+        }
         // Stop a sandbox's VM where it stands, and let it go on. Nothing
         // in it runs meanwhile, and its clock is set right afterwards.
         Some(op @ ("pause" | "resume")) => {
             let id = req["id"].as_str().ok_or("missing id")?;
             with_sandbox(state, id, |sandbox| if op == "pause" { sandbox.command("pause") } else { wake(sandbox) }).map(|()| json!({}))
+        }
+        // A VM nobody uses sleeps; it wakes for the next session or
+        // connection to a published port by itself (see the runner).
+        Some(op @ ("sleep" | "wake")) => {
+            let id = req["id"].as_str().ok_or("missing id")?;
+            with_sandbox(state, id, |sandbox| sandbox.command(op)).map(|()| json!({}))
+        }
+        Some("idle") => {
+            let id = req["id"].as_str().ok_or("missing id")?;
+            let secs = with_sandbox(state, id, |sandbox| sandbox.query("idle"))?;
+            Ok(json!({ "seconds": secs.parse::<u64>().unwrap_or(0) }))
         }
         Some("watch_ports") => watch_ports(state, req),
         Some("images") => Ok(images()),

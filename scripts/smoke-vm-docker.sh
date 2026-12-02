@@ -29,6 +29,8 @@ check "removed containers leave no VM behind" 0 "$($P ls | grep -c minimal)"
 docker run -d --name portal-smoke-web -p 18473:8080 $img sh -c 'mkdir /www; echo served > /www/index.html; httpd -f -p 8080 -h /www' >/dev/null 2>&1
 sleep 1
 check "detached container is listed as running" "running" "$(docker inspect portal-smoke-web --format '{{.State.Status}}' 2>/dev/null)"
+check "it says which command started it" 1 "$(docker inspect portal-smoke-web --format '{{index .Config.Labels "dev.portal.started-by"}}' 2>/dev/null | grep -c ': docker run -d --name portal-smoke-web ')"
+check "and in which folder" "$PWD" "$(docker inspect portal-smoke-web --format '{{index .Config.Labels "dev.portal.cwd"}}' 2>/dev/null)"
 check "published port reachable on localhost" "served" "$(curl -s -m 5 http://127.0.0.1:18473/)"
 check "another container finds it by name" "served" "$(docker run --rm $img wget -q -T 5 -O - http://portal-smoke-web:8080/ 2>/dev/null)"
 check "docker exec runs in the same VM" "in-exec" "$(docker exec portal-smoke-web echo in-exec 2>/dev/null)"
@@ -68,12 +70,36 @@ services:
     image: $img
     depends_on: [web]
     command: sh -c "sleep 1; wget -q -O - http://web:8080/"
+  loner:
+    image: $img
+    command: sleep 300
+    networks: [other]
+networks:
+  other:
 YAML
 (cd "$work" && docker compose up -d >/dev/null 2>&1)
 sleep 4
 check "compose: service reaches another by name" "served-by-web" "$(cd "$work" && docker compose logs client 2>/dev/null | sed 's/.*| //' | tail -1)"
 check "compose: published port reachable on localhost" "served-by-web" "$(curl -s -m 5 http://127.0.0.1:18473/)"
 check "compose: a second up leaves running services alone" 0 "$(cd "$work" && docker compose up -d 2>&1 | grep -c Recreate)"
+# A stack's containers share one VM, each in a cell of its own.
+in_stack() { (cd "$work" && docker compose exec -T "$@" 2>/dev/null); }
+check "compose: a stack's containers share one VM" 1 "$([ -n "$(in_stack web cat /proc/sys/kernel/random/boot_id)" ] && [ "$(in_stack web cat /proc/sys/kernel/random/boot_id)" = "$(in_stack loner cat /proc/sys/kernel/random/boot_id)" ] && echo 1)"
+check "compose: each has its own host name and processes" "1 1" "$([ "$(in_stack web hostname)" != "$(in_stack loner hostname)" ] && echo 1) $(in_stack loner ps -o comm | grep -c httpd | awk '{ print ($1 == 0) }')"
+web_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)
+web_net=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)
+check "compose: a service on another network cannot reach it" "blocked" "$(in_stack loner wget -T 2 -q -O - "http://$web_ip:8080/" || echo blocked)"
+check "compose: a container outside the stack reaches it on its network" "served-by-web" "$(docker run --rm --network "$web_net" $img wget -T 5 -q -O - http://web:8080/ 2>/dev/null)"
+# An idle stack sleeps, and wakes for whoever uses it.
+project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)
+stack_sleep() { curl -s -o /dev/null --unix-socket "${DOCKER_HOST#unix://}" -X POST "http://localhost/portal/stacks/$project/sleep"; }
+sleeping() { (cd "$work" && docker compose ps --format '{{.Status}}' 2>/dev/null) | grep -c sleeping; }
+stack_sleep
+check "sleep: a stack's containers sleep together" 2 "$(sleeping)"
+check "sleep: a request to its port wakes it" "served-by-web" "$(curl -s -m 5 http://127.0.0.1:18473/)"
+check "sleep: awake again" 0 "$(sleeping)"
+stack_sleep
+check "sleep: docker exec wakes it" "woke" "$(in_stack loner echo woke)"
 (cd "$work" && docker compose down >/dev/null 2>&1)
 check "compose down removes its containers" 0 "$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$work" 2>/dev/null | wc -l | tr -d ' ')"
 
