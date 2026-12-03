@@ -19,6 +19,7 @@ mod dockerapi;
 mod egress;
 mod mcp;
 mod origin;
+mod rules;
 mod paths;
 mod runner;
 mod spike;

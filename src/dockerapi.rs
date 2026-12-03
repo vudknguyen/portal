@@ -38,6 +38,7 @@ use portal_proto as proto;
 use serde_json::{json, Value};
 
 use crate::origin::{self, Origin};
+use crate::rules;
 use crate::{client, daemon, paths};
 
 const API_VERSION: &str = "1.47";
@@ -215,6 +216,8 @@ struct Container {
     /// Who last created or started it: the command, and the agent and app
     /// it ran under (see `origin`).
     origin: Option<Origin>,
+    /// Who created it; clean-up rules for what agents made go by this.
+    created_by: Option<Origin>,
 }
 
 fn container_dir(id: &str) -> PathBuf {
@@ -238,6 +241,7 @@ impl Container {
             "Finished": self.finished.map(millis), "ExitCode": self.exit_code,
             "Status": match self.status { Status::Created => "created", Status::Running => "running", Status::Exited => "exited" },
             "Origin": self.origin.as_ref().map(Origin::to_json),
+            "CreatedBy": self.created_by.as_ref().map(Origin::to_json),
             // What a later daemon needs to take a running container over.
             "Run": match (&self.status, &self.sandbox) {
                 (Status::Running, Some(sandbox)) => json!({
@@ -282,6 +286,7 @@ impl Container {
             paused: false,
             left_running: Some(state["Run"].clone()).filter(|_| state["Status"] == "running"),
             origin: Origin::from_json(&state["Origin"]),
+            created_by: Origin::from_json(&state["CreatedBy"]),
             id,
         };
         if c.status == Status::Exited && c.left_running.is_none() {
@@ -601,6 +606,8 @@ struct Api {
     converting: Mutex<()>,
     /// One stack VM boots at a time.
     pod_boot: Mutex<()>,
+    /// Agent runs (process, start time) seen ended, and since when.
+    agents_gone: Mutex<HashMap<(i32, u64), Instant>>,
 }
 
 static API: OnceLock<Arc<Api>> = OnceLock::new();
@@ -1358,6 +1365,7 @@ impl Api {
             asked_to_stop: false,
             paused: false,
             left_running: None,
+            created_by: origin.clone(),
             origin,
         };
         container.save();
@@ -3701,6 +3709,32 @@ impl Api {
             // Portal's own: the stacks' VMs, and sleep on demand.
             ("GET", ["portal", "stacks"]) => Ok((200, self.stacks())),
             ("GET", ["portal", "builds"]) => Ok((200, builds())),
+            ("GET", ["portal", "rules"]) => Ok((
+                200,
+                std::fs::read(paths::home().join("rules.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(rules::defaults),
+            )),
+            ("PUT", ["portal", "rules"]) => match rules::Rules::parse(&body) {
+                Ok(_) => {
+                    write_json(&paths::home().join("rules.json"), &body);
+                    Ok((200, body.clone()))
+                }
+                Err(e) => Err((400, e)),
+            },
+            // What the rules would do now; with images=1, the images too
+            // (the engine is started for it).
+            ("GET" | "POST", ["portal", "cleanup"]) => (|| {
+                let images = req.query.get("images").is_some_and(|v| v == "1" || v == "true");
+                if images {
+                    self.engine_acquire().map_err(|e| (500, e))?;
+                    self.engine_release();
+                }
+                if method == "POST" {
+                    return Ok((200, json!(self.clean(images))));
+                }
+                let (steps, checked) = self.cleanup_plan(images);
+                Ok((200, json!({ "Steps": steps.iter().map(rules::Step::to_json).collect::<Vec<_>>(), "ImagesChecked": checked })))
+            })(),
+            ("GET", ["portal", "cleanup", "log"]) => Ok((200, cleanup_log(200))),
             ("POST", ["portal", "stacks", project, op @ ("sleep" | "wake")]) => {
                 let done = if *op == "sleep" { self.sleep_stack(project) } else { self.wake_stack(project) };
                 done.map(|()| (204, Value::Null)).map_err(|e| (404, e))
@@ -4059,10 +4093,12 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
                 engine: Mutex::new(Engine { id: None, users: 0, last_used: Instant::now() }),
                 converting: Mutex::new(()),
                 pod_boot: Mutex::new(()),
+                agents_gone: Mutex::default(),
             });
             api.inner.lock().unwrap().load();
             api.resume();
             api.clone().watch_sleep();
+            api.clone().watch_rules();
             // Stop the image engine once nothing has used it for a while.
             let idle = api.clone();
             std::thread::spawn(move || loop {
@@ -4073,7 +4109,15 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
                     engine.id.is_some() && engine.users == 0 && engine.last_used.elapsed() > Duration::from_secs(limit)
                 };
                 if due {
-                    idle.engine_stop();
+                    // Image rules want the engine: now, while it is still up.
+                    idle.clean(true);
+                    let still = {
+                        let engine = idle.engine.lock().unwrap();
+                        engine.id.is_some() && engine.users == 0
+                    };
+                    if still {
+                        idle.engine_stop();
+                    }
                 }
             });
             api
@@ -4133,4 +4177,215 @@ pub fn stop() -> Value {
     let _ = UnixStream::connect(&path);
     let _ = std::fs::remove_file(&path);
     json!({ "stopped": running.len() })
+}
+
+/// Clean-up rules (see `rules`): the facts they go by, and carrying out
+/// what they say.
+impl Api {
+    /// The rules in `rules.json`, or the defaults. A file that does not
+    /// parse turns clean-up off rather than guess.
+    fn rules(&self) -> rules::Rules {
+        let path = paths::home().join("rules.json");
+        let value = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            Err(_) => rules::defaults(),
+        };
+        rules::Rules::parse(&value).unwrap_or_else(|e| {
+            eprintln!("[rules] {}: {e}; nothing is cleaned up until it is fixed", path.display());
+            rules::Rules { enabled: false, rules: Vec::new() }
+        })
+    }
+
+    fn container_facts(&self, with_idle: bool) -> Vec<rules::ContainerFacts> {
+        let since = |t: Option<SystemTime>| t.and_then(|t| t.elapsed().ok());
+        let mut gone = self.agents_gone.lock().unwrap();
+        let rows: Vec<(rules::ContainerFacts, Option<String>, Option<Instant>)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .containers
+                .values()
+                .map(|c| {
+                    let running = c.status == Status::Running;
+                    // The run that started it last; a person starting it
+                    // takes it over.
+                    let agent_gone = c.origin.as_ref().and_then(|o| o.agent.as_ref()).filter(|_| running).and_then(|agent| {
+                        let key = (agent.pid, agent.started);
+                        if origin::alive(agent) {
+                            gone.remove(&key);
+                            None
+                        } else {
+                            Some(gone.entry(key).or_insert_with(Instant::now).elapsed())
+                        }
+                    });
+                    let vm = c.sandbox.as_deref().map(client::vm_of).map(String::from).filter(|_| running && !c.ports.is_empty());
+                    let pod_used = inner.pods.values().find(|pod| vm.as_deref() == Some(pod.vm.as_str())).map(|pod| pod.last_used);
+                    let facts = rules::ContainerFacts {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        project: c.body["Labels"]["com.docker.compose.project"].as_str().map(String::from),
+                        created_by: c.created_by.as_ref().and_then(|o| o.agent.as_ref()).map(|a| a.name.clone()),
+                        running,
+                        agent_gone,
+                        stopped_for: if running { None } else { since(c.finished.or(Some(c.created))) },
+                        running_for: if running { since(c.started) } else { None },
+                        idle_for: None,
+                        keep: c.body["Labels"]["dev.portal.keep"] == "true",
+                    };
+                    (facts, vm, pod_used)
+                })
+                .collect()
+        };
+        drop(gone);
+        rows.into_iter()
+            .map(|(mut facts, vm, pod_used)| {
+                if let Some(vm) = vm.filter(|_| with_idle) {
+                    let traffic = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm })).ok().and_then(|r| r["seconds"].as_u64());
+                    facts.idle_for = traffic.map(|secs| {
+                        let traffic = Duration::from_secs(secs);
+                        pod_used.map_or(traffic, |used| traffic.min(used.elapsed()))
+                    });
+                }
+                facts
+            })
+            .collect()
+    }
+
+    /// The images and the build cache's size, when the engine is up (it is
+    /// not started for this). Also forgets builds of tags that are gone.
+    fn image_facts(&self) -> Option<(Vec<rules::ImageFacts>, Option<u64>)> {
+        if self.engine.lock().unwrap().id.is_none() {
+            return None;
+        }
+        let (status, body) = self.engine_request("GET", "/images/json").ok()?;
+        let listed: Vec<Value> = serde_json::from_slice(&body).ok().filter(|_| status == 200)?;
+        let used: Vec<String> = self.inner.lock().unwrap().containers.values().map(|c| c.image_id.clone()).collect();
+        let mut built = builds();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut images = Vec::new();
+        let mut tags_seen: Vec<String> = Vec::new();
+        for image in listed {
+            let id = image["Id"].as_str().unwrap_or("").to_string();
+            let tags: Vec<String> = image["RepoTags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|t| *t != "<none>:<none>").map(String::from).collect();
+            tags_seen.extend(tags.iter().cloned());
+            // The latest build that tagged it.
+            let build = tags.iter().filter_map(|t| built.get(t)).max_by_key(|b| b["At"].as_u64().unwrap_or(0));
+            let built_by = build.and_then(|b| b["Origin"]["Agent"]["Name"].as_str()).map(String::from);
+            let built_ago = build.and_then(|b| b["At"].as_u64()).map(|at| Duration::from_secs(now.saturating_sub(at)));
+            images.push(rules::ImageFacts {
+                age: Duration::from_secs(now.saturating_sub(image["Created"].as_u64().unwrap_or(now))),
+                used: used.contains(&id),
+                keep: image["Labels"]["dev.portal.keep"] == "true",
+                tags,
+                built_by,
+                built_ago,
+                id,
+            });
+        }
+        if let Some(all) = built.as_object_mut() {
+            let before = all.len();
+            all.retain(|tag, _| tags_seen.contains(tag));
+            if all.len() != before {
+                write_json(&paths::home().join("builds.json"), &built);
+            }
+        }
+        let cache = self
+            .engine_request("GET", "/system/df?type=build-cache")
+            .ok()
+            .filter(|(status, _)| *status == 200)
+            .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
+            .map(|df| df["BuildCache"].as_array().into_iter().flatten().filter_map(|entry| entry["Size"].as_u64()).sum());
+        Some((images, cache))
+    }
+
+    /// What the rules say to do now; images only when `images` and the
+    /// engine is up.
+    fn cleanup_plan(&self, images: bool) -> (Vec<rules::Step>, bool) {
+        let rules = self.rules();
+        let with_idle = rules.rules.iter().any(|r| matches!(r.when, rules::When::Idle(_)));
+        let containers = self.container_facts(with_idle);
+        let wants_images = rules.rules.iter().any(|r| !matches!(r.target, rules::Target::Containers { .. }));
+        let (found, cache, checked) = match (images && wants_images).then(|| self.image_facts()).flatten() {
+            Some((found, cache)) => (found, cache, true),
+            None => (Vec::new(), None, false),
+        };
+        (rules::plan(&rules, &containers, &found, cache), checked)
+    }
+
+    /// Check the rules and do what they say; `images` too when the engine
+    /// is up.
+    fn clean(&self, images: bool) -> Vec<Value> {
+        let (steps, _) = self.cleanup_plan(images);
+        let mut slept: Vec<String> = Vec::new();
+        let mut done = Vec::new();
+        let mut freed_images = false;
+        for step in steps {
+            let none = HashMap::new();
+            let result: Result<(), String> = match (step.kind, step.action) {
+                ("container", rules::Action::Stop) => self.stop(&step.id, &none).map(drop).map_err(|(_, e)| e),
+                ("container", rules::Action::Remove) => self.remove(&step.id, &none).map(drop).map_err(|(_, e)| e),
+                ("container", rules::Action::Sleep) => {
+                    let project = self.inner.lock().unwrap().containers.get(&step.id).and_then(stack_of).map(String::from);
+                    match project {
+                        Some(project) if slept.contains(&project) => continue,
+                        Some(project) => {
+                            slept.push(project.clone());
+                            self.sleep_stack(&project)
+                        }
+                        None => Err("only a Compose stack's containers can sleep".into()),
+                    }
+                }
+                ("image", _) => {
+                    freed_images = true;
+                    match self.engine_request("DELETE", &format!("/images/{}", step.id)) {
+                        Ok((200, _)) => Ok(()),
+                        Ok((status, body)) => Err(format!("{status}: {}", String::from_utf8_lossy(&body).trim())),
+                        Err(e) => Err(e),
+                    }
+                }
+                ("build-cache", _) => {
+                    freed_images = true;
+                    // keep-storage before API 1.48, reserved-space since.
+                    let keep = &step.id;
+                    match self.engine_request("POST", &format!("/build/prune?keep-storage={keep}&reserved-space={keep}")) {
+                        Ok((200, _)) => Ok(()),
+                        Ok((status, body)) => Err(format!("{status}: {}", String::from_utf8_lossy(&body).trim())),
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Err("not a step this can take".into()),
+            };
+            let mut entry = step.to_json();
+            entry["Time"] = json!(rfc3339(SystemTime::now()));
+            entry["Result"] = json!(match &result {
+                Ok(()) => "done".to_string(),
+                Err(e) => format!("failed: {e}"),
+            });
+            eprintln!("[rules] {} {} {}: {} ({})", step.action.name(), step.kind, step.what, entry["Result"].as_str().unwrap_or(""), step.why);
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(paths::home().join("cleanup.log")).ok();
+            if let Some(log) = log.as_mut() {
+                let _ = writeln!(log, "{entry}");
+            }
+            done.push(entry);
+        }
+        if freed_images {
+            self.engine_discard();
+        }
+        done
+    }
+
+    /// The rules for containers are checked every minute; for images, as
+    /// the engine stops (see `serve`).
+    fn watch_rules(self: Arc<Self>) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            self.clean(false);
+        });
+    }
+}
+
+/// The last `n` things clean-up did, newest last.
+fn cleanup_log(n: usize) -> Value {
+    let text = std::fs::read_to_string(paths::home().join("cleanup.log")).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    json!(lines[lines.len().saturating_sub(n)..].iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).collect::<Vec<_>>())
 }

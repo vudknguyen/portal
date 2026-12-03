@@ -885,12 +885,42 @@ fn usage() -> String {
 ///
 /// It is a filter on device access for every process, which the kernel
 /// takes as a small program: allow unless a block device is being opened.
+// struct bpf_insn: code, registers (source in the high half), offset, value.
+const fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    let (o, i) = (off.to_le_bytes(), imm.to_le_bytes());
+    [code, src << 4 | dst, o[0], o[1], i[0], i[1], i[2], i[3]]
+}
+
+/// A container in a stack's VM shares the kernel with the others: it may
+/// use only the devices its /dev has (null, zero, full, random, urandom,
+/// tty, ptmx and its terminals), and no other, made with mknod or not.
+pub fn cell_devices(group: &str) -> Result<(), String> {
+    // struct bpf_cgroup_dev_ctx: access_type (access << 16 | type), major, minor.
+    let program = [
+        insn(0x61, 2, 1, 0, 0),       // 0: r2 = access_type
+        insn(0x57, 2, 0, 0, 0xffff),  // 1: r2 = device type
+        insn(0x55, 2, 0, 12, 2),      // 2: not a character device: deny
+        insn(0x61, 4, 1, 4, 0),       // 3: r4 = major
+        insn(0x61, 5, 1, 8, 0),       // 4: r5 = minor
+        insn(0x15, 4, 0, 11, 136),    // 5: a terminal (pts): allow
+        insn(0x55, 4, 0, 5, 1),       // 6: not major 1: on to 12
+        insn(0x15, 5, 0, 9, 3),       // 7: null
+        insn(0x15, 5, 0, 8, 5),       // 8: zero
+        insn(0x15, 5, 0, 7, 7),       // 9: full
+        insn(0x15, 5, 0, 6, 8),       // 10: random
+        insn(0x15, 5, 0, 5, 9),       // 11: urandom
+        insn(0x55, 4, 0, 2, 5),       // 12: not major 5: deny
+        insn(0x15, 5, 0, 3, 0),       // 13: tty
+        insn(0x15, 5, 0, 2, 2),       // 14: ptmx
+        insn(0xb7, 0, 0, 0, 0),       // 15: deny
+        insn(0x95, 0, 0, 0, 0),
+        insn(0xb7, 0, 0, 0, 1),       // 17: allow
+        insn(0x95, 0, 0, 0, 0),
+    ];
+    attach_device_filter(group, &program)
+}
+
 fn deny_disks(group: &str) -> Result<(), String> {
-    // struct bpf_insn: code, registers (source in the high half), offset, value.
-    const fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
-        let (o, i) = (off.to_le_bytes(), imm.to_le_bytes());
-        [code, src << 4 | dst, o[0], o[1], i[0], i[1], i[2], i[3]]
-    }
     let program = [
         insn(0x61, 2, 1, 0, 0),      // r2 = access_type: access << 16 | device type
         insn(0xbf, 3, 2, 0, 0),      // r3 = r2
@@ -904,6 +934,10 @@ fn deny_disks(group: &str) -> Result<(), String> {
         insn(0xb7, 0, 0, 0, 1),      // allow
         insn(0x95, 0, 0, 0, 0),
     ];
+    attach_device_filter(group, &program)
+}
+
+fn attach_device_filter(group: &str, program: &[[u8; 8]]) -> Result<(), String> {
     const BPF_PROG_LOAD: libc::c_long = 5;
     const BPF_PROG_ATTACH: libc::c_long = 8;
     const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;

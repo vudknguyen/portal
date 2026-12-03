@@ -222,11 +222,33 @@ fn app_name(path: &str) -> Option<String> {
     Some(base(bundle).to_string())
 }
 
-/// The command as typed, with what may be secrets left out: the values of
-/// `KEY=VALUE` arguments and of options that take a password or token.
+/// Option names whose value is a secret: `--password`, `--auth-token`…
+const SECRET_OPTIONS: [&str; 6] = ["password", "token", "secret", "auth", "key", "credential"];
+
+/// What may be a secret on its own: a long run of letters, digits and the
+/// like with nothing of a path, address or image name in it.
+fn looks_secret(arg: &str) -> bool {
+    arg.len() >= 24 && !arg.contains(['/', ':', '.', '@']) && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+=".contains(&b))
+}
+
+/// `scheme://user:password@host/…` as `scheme://…@host/…`.
+fn without_userinfo(arg: &str) -> String {
+    let Some((scheme, rest)) = arg.split_once("://") else { return arg.to_string() };
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..host_end].rfind('@') {
+        Some(at) => format!("{scheme}://…{}", &rest[at..]),
+        None => arg.to_string(),
+    }
+}
+
+/// The command as typed, with what may be secrets left out: everything
+/// after `login`, the values of `KEY=VALUE` arguments and of options for
+/// passwords, tokens and keys, user names and passwords in URLs, inline
+/// scripts (anything with a space in it) and long token-like words.
 fn command_line(argv: &[String], path: &str) -> String {
     let mut words: Vec<String> = Vec::new();
     let mut hide_next = false;
+    let mut hide_rest = false;
     for (i, arg) in argv.iter().enumerate() {
         // A CLI plugin runs as `docker-<name> <name> …`: `docker <name> …`.
         let plugin = base(&argv[0]).strip_prefix("docker-").filter(|name| argv.get(1).is_some_and(|a| a == name));
@@ -238,14 +260,24 @@ fn command_line(argv: &[String], path: &str) -> String {
             }
         } else if i == 1 && plugin.is_some() {
             format!("docker {arg}")
+        } else if hide_rest {
+            if words.last().is_some_and(|w| w == "…") {
+                continue;
+            }
+            "…".to_string()
         } else if hide_next {
             hide_next = false;
             "…".to_string()
+        } else if arg.contains(char::is_whitespace) || looks_secret(arg) {
+            "…".to_string()
+        } else if arg.contains("://") {
+            without_userinfo(arg)
         } else if let Some((key, _)) = arg.split_once('=').filter(|(key, _)| !key.is_empty() && !key.contains('/')) {
             format!("{key}=…")
         } else {
             let lower = arg.to_ascii_lowercase();
-            hide_next = lower.starts_with("--") && ["password", "token", "secret"].iter().any(|word| lower.contains(word));
+            hide_next = lower.starts_with('-') && SECRET_OPTIONS.iter().any(|word| lower.contains(word));
+            hide_rest = arg == "login";
             arg.clone()
         };
         words.push(word);
@@ -269,11 +301,17 @@ mod tests {
     #[test]
     fn commands_hide_secrets() {
         assert_eq!(command_line(&args("/usr/local/bin/docker run -e TOKEN=abc -p 80:80 nginx"), ""), "docker run -e TOKEN=… -p 80:80 nginx");
-        assert_eq!(command_line(&args("docker login --password hunter2 -u me"), ""), "docker login --password … -u me");
+        assert_eq!(command_line(&args("docker login --password hunter2 -u me"), ""), "docker login …");
         assert_eq!(command_line(&args("/x/docker-compose compose up -d"), ""), "docker compose up -d");
         assert_eq!(command_line(&args("/x/docker-buildx buildx build -t a ."), ""), "docker buildx build -t a .");
         assert_eq!(command_line(&args("docker-compose up"), ""), "docker-compose up");
         assert_eq!(command_line(&args("docker run -v /a=b:/c img"), ""), "docker run -v /a=b:/c img");
+        assert_eq!(command_line(&args("docker login -u me -p hunter2 ghcr.io"), ""), "docker login …");
+        assert_eq!(command_line(&args("docker build https://bob:s3cret@github.com/x/y.git"), ""), "docker build https://…@github.com/x/y.git");
+        assert_eq!(command_line(&args("docker run --api-key abc img"), ""), "docker run --api-key … img");
+        assert_eq!(command_line(&args("docker run img ghp_abcdefghijklmnopqrstuvwxyz0123"), ""), "docker run img …");
+        let script = vec!["docker".into(), "run".into(), "img".into(), "sh".into(), "-c".into(), "curl -H 'Authorization: Bearer x'".into()];
+        assert_eq!(command_line(&script, ""), "docker run img sh -c …");
     }
 
     #[test]

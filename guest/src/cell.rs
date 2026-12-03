@@ -442,8 +442,8 @@ fn start_locked(plan: &Plan, text: &str) -> Result<(), String> {
     if let Some(thousandths) = plan.cpus {
         let _ = std::fs::write(format!("{group}/cpu.max"), format!("{} 100000", (thousandths * 100).max(1000)));
     }
-    // No program in the cell may open a disk as a device (see `deny_disks`).
-    crate::deny_disks(&group)?;
+    // The cell's programs may use the devices its /dev has, and no others.
+    crate::cell_devices(&group)?;
 
     let mut child = Command::new("/proc/self/exe")
         .args(["cell", cell])
@@ -989,6 +989,30 @@ mod nft {
         }));
     }
 
+    /// ct state established,related: replies to connections from inside,
+    /// not new ones from outside.
+    fn answers_only(buf: &mut Vec<u8>) {
+        const NFT_CT_STATE: u32 = 0;
+        // NF_CT_STATE_BIT: 1 << (state + 1); established is 0, related 1.
+        const ESTABLISHED_OR_RELATED: u32 = 1 << 1 | 1 << 2;
+        expr(buf, "ct", Some(&|b: &mut Vec<u8>| {
+            attr(b, 1, &be32(1)); // into register 1
+            attr(b, 2, &be32(NFT_CT_STATE));
+        }));
+        expr(buf, "bitwise", Some(&|b: &mut Vec<u8>| {
+            attr(b, 1, &be32(1));
+            attr(b, 2, &be32(1));
+            attr(b, 3, &be32(4));
+            nested(b, 4, |b| attr(b, 1, &ESTABLISHED_OR_RELATED.to_ne_bytes()));
+            nested(b, 5, |b| attr(b, 1, &0u32.to_ne_bytes()));
+        }));
+        expr(buf, "cmp", Some(&|b: &mut Vec<u8>| {
+            attr(b, 1, &be32(1));
+            attr(b, 2, &be32(1)); // !=
+            nested(b, 3, |b| attr(b, 1, &0u32.to_ne_bytes()));
+        }));
+    }
+
     fn accept(buf: &mut Vec<u8>) {
         expr(buf, "immediate", Some(&|b: &mut Vec<u8>| {
             attr(b, 1, &be32(0));
@@ -1039,8 +1063,11 @@ mod nft {
                 interface_is(b, NFT_META_OIF, eth0);
                 accept(b);
             })),
+            // From outside, only what answers a cell: nothing on the Mac's
+            // network can open a connection to one that way.
             (kind(NFT_MSG_NEWRULE), CREATE | APPEND, rule("forward", |b| {
                 interface_is(b, NFT_META_IIF, eth0);
+                answers_only(b);
                 accept(b);
             })),
         ];
