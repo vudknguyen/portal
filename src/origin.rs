@@ -231,13 +231,19 @@ fn looks_secret(arg: &str) -> bool {
     arg.len() >= 24 && !arg.contains(['/', ':', '.', '@']) && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+=".contains(&b))
 }
 
-/// `scheme://user:password@host/…` as `scheme://…@host/…`.
+/// A URL without what may hold secrets: user name and password
+/// (`scheme://…@host/path`), and the query and fragment (`?…`). Anything up
+/// to the last `@` counts as user info, so a password with a `/` in it is
+/// hidden too, at the cost of a path with an `@` in it.
 fn without_userinfo(arg: &str) -> String {
     let Some((scheme, rest)) = arg.split_once("://") else { return arg.to_string() };
-    let host_end = rest.find('/').unwrap_or(rest.len());
-    match rest[..host_end].rfind('@') {
-        Some(at) => format!("{scheme}://…{}", &rest[at..]),
-        None => arg.to_string(),
+    let (rest, query) = match rest.find(['?', '#']) {
+        Some(at) => (&rest[..at], "?…"),
+        None => (rest, ""),
+    };
+    match rest.rfind('@') {
+        Some(at) => format!("{scheme}://…{}{query}", &rest[at..]),
+        None => format!("{scheme}://{rest}{query}"),
     }
 }
 
@@ -270,10 +276,10 @@ fn command_line(argv: &[String], path: &str) -> String {
             "…".to_string()
         } else if arg.contains(char::is_whitespace) || looks_secret(arg) {
             "…".to_string()
+        } else if let Some((key, _)) = arg.split_once('=').filter(|(key, _)| !key.is_empty() && !key.contains('/') && !key.contains("://")) {
+            format!("{key}=…")
         } else if arg.contains("://") {
             without_userinfo(arg)
-        } else if let Some((key, _)) = arg.split_once('=').filter(|(key, _)| !key.is_empty() && !key.contains('/')) {
-            format!("{key}=…")
         } else {
             let lower = arg.to_ascii_lowercase();
             hide_next = lower.starts_with('-') && SECRET_OPTIONS.iter().any(|word| lower.contains(word));
@@ -308,6 +314,9 @@ mod tests {
         assert_eq!(command_line(&args("docker run -v /a=b:/c img"), ""), "docker run -v /a=b:/c img");
         assert_eq!(command_line(&args("docker login -u me -p hunter2 ghcr.io"), ""), "docker login …");
         assert_eq!(command_line(&args("docker build https://bob:s3cret@github.com/x/y.git"), ""), "docker build https://…@github.com/x/y.git");
+        assert_eq!(command_line(&args("docker run -e API=https://x.io/?key=abc img"), ""), "docker run -e API=… img");
+        assert_eq!(command_line(&args("docker build https://x.io/repo.git?token=abc#main"), ""), "docker build https://x.io/repo.git?…");
+        assert_eq!(command_line(&args("docker build https://bob:pa/ss@x.io/r.git"), ""), "docker build https://…@x.io/r.git");
         assert_eq!(command_line(&args("docker run --api-key abc img"), ""), "docker run --api-key … img");
         assert_eq!(command_line(&args("docker run img ghp_abcdefghijklmnopqrstuvwxyz0123"), ""), "docker run img …");
         let script = vec!["docker".into(), "run".into(), "img".into(), "sh".into(), "-c".into(), "curl -H 'Authorization: Bearer x'".into()];

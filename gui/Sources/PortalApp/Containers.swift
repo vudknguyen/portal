@@ -6,12 +6,15 @@ struct ContainersView: View {
     @State private var selection: String?
     @State private var search = ""
     @State private var runningOnly = false
+    /// Only what agents started and then left running.
+    @State private var leftBehindOnly = false
     /// Stacks whose containers are folded away.
     @State private var collapsed: Set<String> = []
 
     private var shown: [ContainerItem] {
         store.containers.filter { c in
             (!runningOnly || c.running)
+                && (!leftBehindOnly || c.leftBehind)
                 && (search.isEmpty || c.name.localizedCaseInsensitiveContains(search) || c.image.localizedCaseInsensitiveContains(search))
         }
     }
@@ -41,6 +44,10 @@ struct ContainersView: View {
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Name or image")
         .toolbar {
+            ToolbarItem {
+                Toggle(isOn: $leftBehindOnly) { Label("Left by agents", systemImage: "person.crop.circle.badge.questionmark") }
+                    .help("Show only what coding agents started and left running")
+            }
             ToolbarItem {
                 Toggle(isOn: $runningOnly) { Label("Running only", systemImage: "play.circle") }
                     .help("Show running containers only")
@@ -107,6 +114,27 @@ struct StatusDot: View {
     }
 }
 
+/// Which coding agent started something, and a mark when that agent has
+/// since ended and left it running.
+struct AgentBadge: View {
+    let agent: String
+    var gone = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "sparkles")
+            Text(agent)
+            if gone {
+                Text("· gone").foregroundStyle(.orange)
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .help(gone ? "Started by \(agent), which has since ended; Clean-up rules may stop it" : "Started by \(agent), which is still running")
+    }
+}
+
 /// A Compose stack in the list: how much of it runs, and all of it started
 /// or stopped at once.
 struct StackRow: View {
@@ -118,6 +146,9 @@ struct StackRow: View {
 
     var body: some View {
         let running = members.filter(\.running).count
+        let sleeping = members.contains(where: \.sleeping)
+        // The member started last says who the stack is running for.
+        let agentMember = members.first { $0.leftBehind } ?? members.first { $0.agent != nil && $0.running }
         HStack(spacing: 8) {
             Button(action: toggle) {
                 Image(systemName: collapsed ? "chevron.right" : "chevron.down").font(.caption.weight(.semibold)).frame(width: 12)
@@ -126,8 +157,15 @@ struct StackRow: View {
             .help(collapsed ? "Show its containers" : "Hide its containers")
             Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
             Text(stack).fontWeight(.semibold).lineLimit(1)
+            if let agentMember, let agent = agentMember.agent {
+                AgentBadge(agent: agent, gone: agentMember.leftBehind)
+            }
             Spacer(minLength: 8)
-            Text("\(running) of \(members.count) running").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if sleeping {
+                Image(systemName: "moon.zzz.fill").foregroundStyle(.indigo)
+                    .help("Asleep: it uses no CPU, and wakes by itself when one of its ports or containers is used")
+            }
+            Text(sleeping ? "asleep" : "\(running) of \(members.count) running").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             if members.contains(where: { store.busy.contains($0.id) }) {
                 ProgressView().controlSize(.small).frame(width: 44)
             } else {
@@ -147,6 +185,12 @@ struct StackRow: View {
         .contextMenu {
             Button("Start All") { store.perform("start", onStack: members) }.disabled(running == members.count)
             Button("Stop All") { store.perform("stop", onStack: members) }.disabled(running == 0)
+            Divider()
+            if sleeping {
+                Button("Wake") { store.sleep(stack: stack, false) }
+            } else {
+                Button("Sleep") { store.sleep(stack: stack, true) }.disabled(running == 0)
+            }
         }
     }
 }
@@ -562,7 +606,13 @@ struct ContainerRow: View {
             StatusDot(container: container)
             VStack(alignment: .leading, spacing: 2) {
                 Text(container.name).fontWeight(.medium).lineLimit(1)
-                Text(container.image).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(container.image).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    // In a stack, its row already says.
+                    if let agent = container.agent, container.project == nil {
+                        AgentBadge(agent: agent, gone: container.leftBehind)
+                    }
+                }
             }
             Spacer(minLength: 8)
             ForEach(container.ports.prefix(2), id: \.self) { port in
@@ -652,6 +702,21 @@ struct ContainerDetail: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.top, 4)
+            if let startedBy = container.startedBy {
+                HStack(spacing: 5) {
+                    Image(systemName: container.agent == nil ? "person" : "sparkles")
+                    Text(startedBy).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    if container.leftBehind {
+                        Text("· agent gone").foregroundStyle(.orange).fixedSize()
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.top, 3)
+                .help([startedBy, container.folder.map { "in " + $0 }].compactMap { $0 }.joined(separator: "\n"))
+            }
             Picker("", selection: $tab) {
                 Text("Logs").tag("Logs")
                 Text("Processes").tag("Processes")

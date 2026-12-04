@@ -51,6 +51,7 @@ enum Section: String, CaseIterable, Identifiable {
     case images = "Images"
     case volumes = "Volumes"
     case networks = "Networks"
+    case cleanup = "Clean-up"
 
     var id: String { rawValue }
     var symbol: String {
@@ -59,6 +60,7 @@ enum Section: String, CaseIterable, Identifiable {
         case .images: "square.stack.3d.up"
         case .volumes: "externaldrive"
         case .networks: "point.3.connected.trianglepath.dotted"
+        case .cleanup: "wand.and.stars"
         }
     }
 }
@@ -73,7 +75,7 @@ struct MainView: View {
         NavigationSplitView {
             List(Section.allCases, selection: $section) { section in
                 Label(section.rawValue, systemImage: section.symbol)
-                    .badge(section == .containers ? store.containers.filter(\.running).count : 0)
+                    .badge(section == .containers ? store.containers.filter(\.running).count : section == .cleanup ? store.containers.filter(\.leftBehind).count : 0)
                     // The list selects by this, not by the row's own ID, which is a string.
                     .tag(section)
             }
@@ -86,6 +88,7 @@ struct MainView: View {
                 case .images: ImagesView()
                 case .volumes: VolumesView()
                 case .networks: NetworksView()
+                case .cleanup: CleanupView()
                 }
             } else {
                 StoppedView()

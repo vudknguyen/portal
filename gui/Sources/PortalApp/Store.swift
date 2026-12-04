@@ -34,6 +34,18 @@ struct ContainerItem: Identifiable, Hashable {
     let imageID: String
     /// The named volumes it mounts.
     let volumes: [String]
+    /// Who started it last: `Claude Code in Terminal: docker compose up -d`.
+    var startedBy: String? = nil
+    /// The coding agent that did, and whether that run of it still goes.
+    var agent: String? = nil
+    var agentRunning = true
+    /// The folder it was started from.
+    var folder: String? = nil
+
+    /// An agent started it and has since ended: likely forgotten.
+    var leftBehind: Bool { agent != nil && !agentRunning && running }
+    /// Its stack's VM is asleep (see the daemon's sleep on idle).
+    var sleeping: Bool { status.hasSuffix("(sleeping)") }
 
     /// Its VM exists: running, or standing still while paused.
     var running: Bool { state == "running" || paused }
@@ -170,7 +182,11 @@ final class Store {
             dependsOn: (labels["com.docker.compose.depends_on"] ?? "").split(separator: ",").compactMap { $0.split(separator: ":").first.map(String.init) },
             networks: attached.map { Attachment(network: $0.key, address: $0.value["IPAddress"] as? String ?? "") }.sorted { $0.network < $1.network },
             imageID: c["ImageID"] as? String ?? "",
-            volumes: (c["Mounts"] as? [[String: Any]] ?? []).filter { $0["Type"] as? String == "volume" }.compactMap { $0["Name"] as? String }
+            volumes: (c["Mounts"] as? [[String: Any]] ?? []).filter { $0["Type"] as? String == "volume" }.compactMap { $0["Name"] as? String },
+            startedBy: labels["dev.portal.started-by"],
+            agent: labels["dev.portal.agent"],
+            agentRunning: labels["dev.portal.agent-running"] != "false",
+            folder: labels["dev.portal.cwd"]
         )
     }
 
@@ -397,6 +413,55 @@ final class Store {
             }.joined(separator: "\n")
             DispatchQueue.main.async { then(top == nil ? "" : text) }
         }
+    }
+
+    // MARK: Clean-up
+
+    /// The rules as Portal has them (see the daemon's `rules`), kept as JSON
+    /// so that what this app does not show survives an edit.
+    private(set) var rules: [String: Any]?
+    /// What the rules would do now, and whether images were looked at.
+    private(set) var cleanupPlan: [[String: Any]] = []
+    private(set) var cleanupImagesChecked = false
+    private(set) var cleanupLog: [[String: Any]] = []
+    private(set) var cleaning = false
+
+    func loadCleanup(images: Bool = false) {
+        run({
+            let rules = try self.docker.object("/portal/rules")
+            let plan = try self.docker.object("/portal/cleanup" + (images ? "?images=1" : ""))
+            let log = try self.docker.list("/portal/cleanup/log")
+            return (rules, plan, log)
+        }, then: { loaded in
+            guard let (rules, plan, log) = loaded else { return }
+            self.rules = rules
+            self.cleanupPlan = plan["Steps"] as? [[String: Any]] ?? []
+            self.cleanupImagesChecked = plan["ImagesChecked"] as? Bool ?? false
+            self.cleanupLog = log.reversed()
+        })
+    }
+
+    /// Replace the rules; Portal refuses rules that make no sense, and the
+    /// ones it has stay.
+    func saveRules(_ rules: [String: Any]) {
+        self.rules = rules
+        run({ try self.docker.call("PUT", "/portal/rules", body: rules) }, then: { _ in self.loadCleanup() })
+    }
+
+    func cleanNow(images: Bool) {
+        guard !cleaning else { return }
+        cleaning = true
+        run({ try self.docker.call("POST", "/portal/cleanup" + (images ? "?images=1" : "")) }, then: { _ in
+            self.cleaning = false
+            self.loadCleanup(images: images)
+            self.refresh()
+        })
+    }
+
+    /// Put a stack's VM to sleep, or wake it.
+    func sleep(stack: String, _ asleep: Bool) {
+        let name = stack.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? stack
+        run({ try self.docker.call("POST", "/portal/stacks/\(name)/\(asleep ? "sleep" : "wake")") }, then: { _ in self.refresh() })
     }
 
     // MARK: Portal itself
