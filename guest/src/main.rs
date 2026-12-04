@@ -1136,6 +1136,25 @@ fn set_window(fd: RawFd, rows: u16, cols: u16) {
     unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &size) };
 }
 
+/// `mkdir -p` in system calls alone, for between fork and exec: each
+/// folder on the way is made, and one that exists is left as it is.
+unsafe fn make_dirs(path: &std::ffi::CStr) {
+    let bytes = path.to_bytes();
+    let mut buf = [0u8; 4096];
+    if bytes.is_empty() || bytes.len() >= buf.len() {
+        return;
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    for i in 1..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let saved = buf[i];
+            buf[i] = 0;
+            libc::mkdir(buf.as_ptr().cast(), 0o755);
+            buf[i] = saved;
+        }
+    }
+}
+
 /// A new terminal: the side the agent keeps, and the side the command gets.
 fn open_terminal(rows: u16, cols: u16) -> io::Result<(File, File)> {
     let (mut master, mut slave) = (0, 0);
@@ -1313,10 +1332,17 @@ fn session(conn: File) {
         }
     }
     // In a cell the folder is the cell's, so it is entered after the cell.
+    // A container's own folder is made if missing, as Docker does; a
+    // command run in it later (`docker exec -w`) needs one that exists.
+    let make = req.keep && req.cwd.is_some();
     let cwd = std::ffi::CString::new(req.cwd.clone().unwrap_or_else(|| "/".into())).unwrap_or_default();
-    if let (Some(cwd), None) = (&req.cwd, &entry) {
-        cmd.current_dir(cwd);
+    if let (Some(dir), None, false) = (&req.cwd, &entry, make) {
+        if !std::path::Path::new(dir).is_dir() {
+            send(&writer, proto::ERROR, format!("cannot enter {dir}: No such file or directory").as_bytes());
+            return;
+        }
     }
+    let enter = req.cwd.is_some() && entry.is_none();
     let on_terminal = terminal.is_some();
     let who = identity.clone();
     let caps = req.caps;
@@ -1325,6 +1351,15 @@ fn session(conn: File) {
         cmd.pre_exec(move || {
             if let Some(entry) = &entry {
                 entry.join(&cwd)?;
+            }
+            // Still as root, so the folder is root's, as with Docker.
+            if make {
+                make_dirs(&cwd);
+            }
+            if make || enter {
+                if libc::chdir(cwd.as_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             // The agent is exempt from out-of-memory kills; what it runs is not.
             let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);

@@ -1661,7 +1661,7 @@ impl Api {
         let request = proto::ExecRequest {
             argv,
             env,
-            cwd: Some(cwd).filter(|c| c != "/"),
+            cwd: Some(cwd),
             user,
             tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
             caps,
@@ -2053,7 +2053,7 @@ impl Api {
         let request = proto::ExecRequest {
             argv,
             env,
-            cwd: Some(cwd).filter(|c| c != "/"),
+            cwd: Some(cwd),
             user,
             tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
             caps,

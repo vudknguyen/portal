@@ -20,6 +20,8 @@ check "exit code passes through" 7 "$(docker run --rm $img sh -c 'exit 7' >/dev/
 check "stderr is separate from stdout" "out" "$(docker run --rm $img sh -c 'echo out; echo err >&2' 2>/dev/null)"
 check "stdin reaches the container" "piped" "$(echo piped | docker run --rm -i $img cat 2>/dev/null)"
 check "env and working directory" "bar /tmp" "$(docker run --rm -e FOO=bar -w /tmp $img sh -c 'echo $FOO $(pwd)' 2>/dev/null)"
+check "with no working directory it starts in /" "/" "$(docker run --rm $img pwd 2>/dev/null)"
+check "a missing working directory is made, as root" "/made/here root" "$(docker run --rm -u nobody -w /made/here $img sh -c 'echo $(pwd) $(stat -c %U .)' 2>/dev/null)"
 check "/dev/stdout and /dev/stderr reach the log" "err out" "$(docker run --rm $img sh -c 'echo out > /dev/stdout; echo err > /dev/stderr' 2>&1 | sort | tr '\n' ' ' | sed 's/ $//')"
 check "each container has its own kernel" 1 "$(docker run --rm $img sh -c 'ls /proc | grep -c "^1$"' 2>/dev/null)"
 check "containers reach the internet" 1 "$(docker run --rm $img sh -c 'wget -q -O - http://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz | wc -c' 2>/dev/null | awk '{ print ($1 > 100000) }')"
@@ -35,6 +37,7 @@ check "published port reachable on localhost" "served" "$(curl -s -m 5 http://12
 check "another container finds it by name" "served" "$(docker run --rm $img wget -q -T 5 -O - http://portal-smoke-web:8080/ 2>/dev/null)"
 check "docker exec runs in the same VM" "in-exec" "$(docker exec portal-smoke-web echo in-exec 2>/dev/null)"
 check "docker exec passes the exit code" 3 "$(docker exec portal-smoke-web sh -c 'exit 3' >/dev/null 2>&1; echo $?)"
+check "docker exec -w a missing folder fails" 126 "$(docker exec -w /no/such portal-smoke-web pwd >/dev/null 2>&1; echo $?)"
 docker exec portal-smoke-web sh -c 'echo logged > /proc/1/fd/1' >/dev/null 2>&1
 docker network create portal-smoke-net >/dev/null 2>&1
 check "a different network cannot reach it" "blocked" "$(docker run --rm --network portal-smoke-net $img sh -c "ping -c 1 -W 1 $(docker inspect portal-smoke-web --format '{{.NetworkSettings.IPAddress}}') >/dev/null 2>&1 && echo reached || echo blocked" 2>/dev/null)"
