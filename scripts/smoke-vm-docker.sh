@@ -251,6 +251,17 @@ docker rm -f portal-smoke-user >/dev/null 2>&1
 check "once nothing is on it the network goes" 0 "$(docker network rm portal-smoke-used >/dev/null 2>&1; docker network ls --format '{{.Name}}' | grep -c portal-smoke-used)"
 docker volume rm portal-smoke-kept >/dev/null 2>&1
 
+# x86-64 images run with Rosetta, where the Mac has it.
+if [ -e /Library/Apple/usr/libexec/oah/RosettaLinux ]; then
+  check "an amd64 image runs, with Rosetta" "x86_64" "$(docker run --rm --platform linux/amd64 $img uname -m 2>/dev/null)"
+  check "the arm64 one is still the default" "aarch64" "$(docker run --rm $img uname -m 2>/dev/null)"
+  check "an amd64 build runs its steps with Rosetta" "x86_64" "$(printf 'FROM %s\nRUN uname -m > /arch\n' $img | docker build -q --platform linux/amd64 -t portal-smoke-amd64 - >/dev/null 2>&1 && docker run --rm portal-smoke-amd64 cat /arch 2>/dev/null)"
+  docker rmi portal-smoke-amd64 >/dev/null 2>&1
+  check "a platform Portal cannot run is refused" 1 "$(docker run --rm --platform linux/s390x $img true 2>&1 | grep -c 'Portal runs arm64 and amd64')"
+else
+  echo "skip amd64 checks: Rosetta is not installed"
+fi
+
 $P docker down
 check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^docker.sock$')"
 check "docker down leaves no VM running" 0 "$($P ls | grep -c running)"

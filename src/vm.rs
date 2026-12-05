@@ -8,7 +8,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_virtualization::{
-    VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration, VZSharedDirectory,
+    VZBootLoader, VZDirectoryShare, VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare, VZDirectorySharingDeviceConfiguration, VZSharedDirectory,
     VZSingleDirectoryShare, VZVirtioFileSystemDeviceConfiguration, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment,
     VZDiskImageSynchronizationMode, VZEntropyDeviceConfiguration,
     VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZMACAddress, VZNATNetworkDeviceAttachment,
@@ -108,6 +108,19 @@ pub struct LinuxSpec<'a> {
     pub l2: Vec<RawFd>,
     /// Host folders to share: (tag, host path, read-only).
     pub shares: &'a [(String, String, bool)],
+    /// Share Rosetta (tag `rosetta`) so the guest can run x86-64 programs.
+    pub rosetta: bool,
+}
+
+/// Whether this Mac can run x86-64 Linux programs, and if not, why.
+pub fn rosetta() -> Result<(), String> {
+    match unsafe { VZLinuxRosettaDirectoryShare::availability() } {
+        VZLinuxRosettaAvailability::Installed => Ok(()),
+        VZLinuxRosettaAvailability::NotInstalled => {
+            Err("Rosetta is not installed; run: softwareupdate --install-rosetta --agree-to-license".into())
+        }
+        _ => Err("this Mac cannot run x86-64 programs (Rosetta needs Apple silicon)".into()),
+    }
 }
 
 pub struct LinuxVm {
@@ -218,6 +231,18 @@ pub fn linux(
             device.setShare(Some(share));
             let device: Retained<VZDirectorySharingDeviceConfiguration> = Retained::into_super(device);
             shares.push(device);
+        }
+        if spec.rosetta {
+            rosetta()?;
+            let share = VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc())
+                .map_err(|e| format!("Rosetta: {}", e.localizedDescription()))?;
+            let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                VZVirtioFileSystemDeviceConfiguration::alloc(),
+                &NSString::from_str("rosetta"),
+            );
+            let share: &VZDirectoryShare = &share;
+            device.setShare(Some(share));
+            shares.push(Retained::into_super(device));
         }
         if !shares.is_empty() {
             config.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));

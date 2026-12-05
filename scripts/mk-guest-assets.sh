@@ -71,6 +71,8 @@ add_module disk ext4
 add_module net virtio_net
 add_module net af_packet
 add_module share virtiofs
+# Running x86-64 programs with Rosetta (see `rosetta` in the agent).
+add_module rosetta binfmt_misc
 # For a volume whose disk is in another container's VM. It is mounted after
 # boot, when the modules are out of reach, so they load with the disk ones.
 add_module disk 9pnet_fd

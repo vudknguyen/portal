@@ -128,6 +128,38 @@ fn mount_shares() {
     }
 }
 
+/// Have x86-64 programs run by Rosetta, which the host shares as `rosetta`.
+/// The kernel opens the translator once, here (flag F), and keeps it: so it
+/// serves every root and cell in this VM, and neither mount stays behind
+/// for the container to see. Flag C runs set-user-ID programs as such.
+/// The registration lives as long as the binfmt_misc filesystem, so the
+/// agent keeps a handle on it after taking it out of sight.
+fn register_rosetta() -> Result<(), String> {
+    const AT: &std::ffi::CStr = c"/run/.portal-rosetta";
+    const MISC: &std::ffi::CStr = c"/proc/sys/fs/binfmt_misc";
+    // An x86-64 ELF executable or shared object: class 64, little-endian,
+    // version 1, type 2 or 3, machine 0x3e.
+    const RULE: &str = ":rosetta:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:/run/.portal-rosetta/rosetta:CF";
+    let err = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    let _ = std::fs::create_dir_all("/run/.portal-rosetta");
+    unsafe {
+        if libc::mount(c"rosetta".as_ptr(), AT.as_ptr(), c"virtiofs".as_ptr(), libc::MS_RDONLY, std::ptr::null()) != 0 {
+            return Err(err("mount the Rosetta share"));
+        }
+        let misc_mounted = libc::mount(c"binfmt_misc".as_ptr(), MISC.as_ptr(), c"binfmt_misc".as_ptr(), 0, std::ptr::null()) == 0;
+        let registered = std::fs::write("/proc/sys/fs/binfmt_misc/register", RULE).map_err(|e| format!("register: {e}"));
+        if misc_mounted {
+            let held = libc::open(MISC.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC);
+            if held >= 0 {
+                libc::umount2(MISC.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+        libc::umount2(AT.as_ptr(), libc::MNT_DETACH);
+        let _ = std::fs::remove_dir("/run/.portal-rosetta");
+        registered
+    }
+}
+
 /// Copy a directory's contents, keeping owners, modes and symbolic links.
 /// Anything else (devices, sockets) is left out.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
@@ -1697,8 +1729,12 @@ fn main() {
     if !wants_network && boot_option("portal.l2").is_some() {
         load_group("net");
     }
-    if !boot_options("portal.mount").is_empty() {
+    let rosetta = boot_option("portal.rosetta").is_some();
+    if !boot_options("portal.mount").is_empty() || rosetta {
         load_group("share");
+    }
+    if rosetta {
+        load_group("rosetta");
     }
     if let Some(dev) = boot_option("portal.root") {
         load_group("disk");
@@ -1713,6 +1749,11 @@ fn main() {
     mount_tmpfs();
     mount_shares();
     mount_binds();
+    if rosetta {
+        if let Err(e) = register_rosetta() {
+            log(&format!("rosetta: {e}"));
+        }
+    }
     if boot_option("portal.proxy").is_some() {
         let proxy = format!("http://127.0.0.1:{}", proto::GUEST_PROXY_PORT);
         for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {

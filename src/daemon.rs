@@ -64,6 +64,8 @@ struct Spec {
     /// Hand memory the guest is not using back to macOS, and give it back to
     /// the guest (up to `mem_mb`) when it needs more.
     elastic: bool,
+    /// Run x86-64 programs with Rosetta.
+    rosetta: bool,
 }
 
 struct Sandbox {
@@ -427,6 +429,7 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
         net: net.to_string(),
         raw_disk: req["raw_disk"].as_str().map(String::from),
         elastic: req["elastic_memory"].as_bool() == Some(true),
+        rosetta: req["rosetta"].as_bool() == Some(true),
         l2: match &req["l2"] {
             Value::String(one) => vec![one.clone()],
             many => many.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
@@ -440,6 +443,21 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
 /// Boot a VM and wait until its guest agent is ready. The root disk is a
 /// clone of `root_from` if given, else of the image's rootfs.img if it has one.
 fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
+    // A disk a VM just let go of can stay held a moment longer by the
+    // system process that ran that VM: a quick restart then finds it busy.
+    let mut tries = 0;
+    loop {
+        match boot_once(spec, root_from) {
+            Err(e) if e.contains("storage device attachment is invalid") && tries < 12 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            done => return done,
+        }
+    }
+}
+
+fn boot_once(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
     let dir = paths::image_dir(&spec.image);
     if !dir.is_dir() {
         return Err(format!("image '{}' not found in {}", spec.image, dir.display()));
@@ -481,6 +499,10 @@ fn boot(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
     }
     if spec.elastic {
         cmd.arg("elastic=1");
+    }
+    if spec.rosetta {
+        crate::vm::rosetta()?;
+        cmd.arg("rosetta=1");
     }
     if let Some(data) = &spec.data_disk {
         cmd.arg(format!("data={data}"));

@@ -183,6 +183,8 @@ struct Container {
     image: String,
     image_id: String,
     image_config: Value,
+    /// The image's architecture: "arm64", or "amd64", which runs with Rosetta.
+    arch: String,
     created: SystemTime,
     started: Option<SystemTime>,
     finished: Option<SystemTime>,
@@ -237,7 +239,7 @@ impl Container {
         let millis = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let state = json!({
             "Id": self.id, "Name": self.name, "Body": self.body, "Image": self.image, "ImageId": self.image_id,
-            "ImageConfig": self.image_config, "Created": millis(self.created), "Started": self.started.map(millis),
+            "ImageConfig": self.image_config, "Architecture": self.arch, "Created": millis(self.created), "Started": self.started.map(millis),
             "Finished": self.finished.map(millis), "ExitCode": self.exit_code,
             "Status": match self.status { Status::Created => "created", Status::Running => "running", Status::Exited => "exited" },
             "Origin": self.origin.as_ref().map(Origin::to_json),
@@ -268,6 +270,7 @@ impl Container {
             image: state["Image"].as_str()?.to_string(),
             image_id: state["ImageId"].as_str()?.to_string(),
             image_config: state["ImageConfig"].clone(),
+            arch: state["Architecture"].as_str().unwrap_or("arm64").to_string(),
             created: time(&state["Created"])?,
             started: time(&state["Started"]),
             finished: time(&state["Finished"]),
@@ -472,7 +475,7 @@ struct Inner {
     events: Vec<mpsc::Sender<String>>,
     /// Image reference -> (image id, image config), so running a known image
     /// does not need the image engine. Cleared when images may have changed.
-    refs: HashMap<String, (String, Value)>,
+    refs: HashMap<String, (String, Value, String)>,
     /// Exit codes of containers that were removed, for a `wait` that asks
     /// after the fact (`docker run --rm` does).
     gone: HashMap<String, i64>,
@@ -742,6 +745,8 @@ impl Api {
                 &json!({
                     "op": "create", "image": "docker", "net": "nat", "pool": false, "elastic_memory": true,
                     "cpus": 4, "mem_mb": 4096, "data_disk": data,
+                    // Builds for amd64 run their steps with Rosetta.
+                    "rosetta": crate::vm::rosetta().is_ok(),
                     "mounts": [{ "host": oci, "guest": "/oci" }],
                 }),
             )
@@ -850,7 +855,9 @@ impl Api {
         let result = (|| {
             let mut stream = client::tunnel(&id, &format!("unix:{ENGINE_SOCKET}"))?;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-            write!(stream, "{method} /v{API_VERSION}{path} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
+            // A path may name its own API version (newer than Portal's).
+            let version = if path.starts_with("/v1.") { String::new() } else { format!("/v{API_VERSION}") };
+            write!(stream, "{method} {version}{path} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
             let mut reply = Vec::new();
             (&stream).take(16 << 20).read_to_end(&mut reply).map_err(|e| e.to_string())?;
             let split = reply.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad reply from the image engine")?;
@@ -864,30 +871,67 @@ impl Api {
         result
     }
 
-    /// Image id and config for a reference, from the cache or the engine.
-    fn image(&self, reference: &str) -> Result<(String, Value), Fail> {
-        if let Some(hit) = self.inner.lock().unwrap().refs.get(reference) {
-            if oci_dir(&hit.0).join("rootfs.img").exists() {
-                return Ok(hit.clone());
+    /// Image id, config and architecture for a reference, from the cache
+    /// or the engine. With a platform (`--platform`), an image of another
+    /// architecture is not found, as with Docker: the client then pulls the
+    /// one asked for.
+    fn image(&self, reference: &str, platform: Option<&str>) -> Result<(String, Value, String), Fail> {
+        let wanted = platform.filter(|p| !p.is_empty()).map(arch_of).transpose().map_err(|e| (400, e))?;
+        // One tag holds every platform pulled for it; without a platform the
+        // engine picks this Mac's own, or else whichever it has.
+        let key = format!("{reference}|{}", wanted.as_deref().unwrap_or(""));
+        let cached = self.inner.lock().unwrap().refs.get(&key).cloned();
+        let found = match cached.filter(|hit| oci_dir(&hit.0, &hit.2).join("rootfs.img").exists()) {
+            Some(hit) => hit,
+            None => {
+                let path = match &wanted {
+                    Some(arch) => {
+                        let platform = json!({ "os": "linux", "architecture": arch }).to_string();
+                        format!("/v1.49/images/{reference}/json?platform={}", percent_encode(&platform))
+                    }
+                    None => format!("/images/{reference}/json"),
+                };
+                let (status, body) = self.engine_request("GET", &path).map_err(|e| (500, e))?;
+                if status != 200 {
+                    return Err((404, match &wanted {
+                        Some(arch) => format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{arch}"),
+                        None => format!("No such image: {reference}"),
+                    }));
+                }
+                let info: Value = serde_json::from_slice(&body).map_err(|e| (500, e.to_string()))?;
+                let id = info["Id"].as_str().unwrap_or("").to_string();
+                // A platform listed but not pulled has no architecture yet.
+                let arch = match (info["Architecture"].as_str().filter(|a| !a.is_empty()), &wanted) {
+                    (Some(arch), _) => arch_of(arch).map_err(|e| (400, e))?,
+                    (None, Some(arch)) => {
+                        return Err((404, format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{arch}")))
+                    }
+                    (None, None) => "arm64".to_string(),
+                };
+                self.rootfs(&id, &arch, reference).map_err(|e| (500, e))?;
+                let found = (id, info["Config"].clone(), arch);
+                self.inner.lock().unwrap().refs.insert(key, found.clone());
+                found
             }
+        };
+        if let Some(wanted) = wanted.filter(|w| *w != found.2) {
+            return Err((
+                404,
+                format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{wanted}, actual: linux/{}", found.2),
+            ));
         }
-        let (status, body) = self
-            .engine_request("GET", &format!("/images/{reference}/json"))
-            .map_err(|e| (500, e))?;
-        if status != 200 {
-            return Err((404, format!("No such image: {reference}")));
-        }
-        let info: Value = serde_json::from_slice(&body).map_err(|e| (500, e.to_string()))?;
-        let id = info["Id"].as_str().unwrap_or("").to_string();
-        self.rootfs(&id).map_err(|e| (500, e))?;
-        let found = (id, info["Config"].clone());
-        self.inner.lock().unwrap().refs.insert(reference.to_string(), found.clone());
         Ok(found)
     }
 
-    /// The bootable disk for an image, converting it on first use.
-    fn rootfs(&self, image_id: &str) -> Result<PathBuf, String> {
-        let dir = oci_dir(image_id);
+    /// The bootable disk for an image on one architecture, converting it
+    /// on first use. An image of one platform out of several has an id the
+    /// engine does not take as a name, so then it is found by `reference`.
+    fn rootfs(&self, image_id: &str, arch: &str, reference: &str) -> Result<PathBuf, String> {
+        let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"./:_@-".contains(&b));
+        if !safe(image_id) || !safe(reference) || !matches!(arch, "arm64" | "amd64") {
+            return Err(format!("cannot prepare image {reference}: unexpected name"));
+        }
+        let dir = oci_dir(image_id, arch);
         let disk = dir.join("rootfs.img");
         let _one = self.converting.lock().unwrap();
         if disk.exists() {
@@ -901,7 +945,8 @@ impl Api {
         let script = format!(
             "set -e; export DOCKER_HOST=unix://{ENGINE_SOCKET}; d=/oci/{name}; t=/var/lib/docker/portal-tmp-{name}; \
              rm -rf $t; mkdir -p $d $t; \
-             c=$(docker create {image_id} 2>/dev/null || docker create {image_id} /portal-no-command); \
+             s={image_id}; docker image inspect $s >/dev/null 2>&1 || s={reference}; \
+             c=$(docker create --platform linux/{arch} $s 2>/dev/null || docker create --platform linux/{arch} $s /portal-no-command); \
              docker export $c | tar -x -C $t; docker rm $c >/dev/null; \
              mkdir -p $t/etc $t/proc $t/sys $t/dev $t/tmp $t/run; \
              mke2fs -q -t ext4 -d $t -E lazy_itable_init=1,lazy_journal_init=1 $d/rootfs.tmp 16G; \
@@ -917,9 +962,25 @@ impl Api {
     }
 }
 
-fn oci_dir(image_id: &str) -> PathBuf {
+/// The architecture a platform or an image names, as Docker writes it, if
+/// Portal can run it: arm64 natively, amd64 with Rosetta.
+fn arch_of(platform: &str) -> Result<String, String> {
+    let mut parts = platform.split('/');
+    let first = parts.next().unwrap_or("");
+    let arch = if first == "linux" { parts.next().unwrap_or("") } else { first };
+    match arch {
+        "arm64" | "aarch64" => Ok("arm64".into()),
+        "amd64" | "x86_64" | "x86-64" => Ok("amd64".into()),
+        _ => Err(format!("Portal runs arm64 and amd64 (linux/x86_64) images, not {platform}")),
+    }
+}
+
+/// Where an image's disk is kept. One image can hold several platforms, so
+/// a disk for amd64 gets its own folder.
+fn oci_dir(image_id: &str, arch: &str) -> PathBuf {
     let hex: String = image_id.trim_start_matches("sha256:").chars().filter(char::is_ascii_hexdigit).take(24).collect();
-    paths::home().join("oci").join(if hex.is_empty() { "unknown".to_string() } else { hex })
+    let name = if hex.is_empty() { "unknown".to_string() } else { hex };
+    paths::home().join("oci").join(if arch == "amd64" { format!("{name}-amd64") } else { name })
 }
 
 /// Run a shell script in the image engine; returns its exit code and output.
@@ -1322,7 +1383,7 @@ impl Api {
             return Err((400, "no image specified".into()));
         }
         capabilities(&body["HostConfig"]).map_err(|e| (400, e))?;
-        let (image_id, image_config) = self.image(&image)?;
+        let (image_id, image_config, arch) = self.image(&image, query.get("platform").map(String::as_str))?;
         let mut inner = self.inner.lock().unwrap();
         let id = random_hex(32);
         let name = match query.get("name").filter(|n| !n.is_empty()) {
@@ -1345,6 +1406,7 @@ impl Api {
             image,
             image_id,
             image_config,
+            arch,
             created: SystemTime::now(),
             started: None,
             finished: None,
@@ -1508,7 +1570,7 @@ impl Api {
         if let Some(reply) = self.start_in_stack(key) {
             return reply;
         }
-        let (id, body, image_id, argv, env, cwd, hostname, user) = {
+        let (id, body, image_id, argv, env, cwd, hostname, user, arch, image) = {
             let inner = self.inner.lock().unwrap();
             let id = inner.resolve(key).ok_or(not_found(key))?;
             let c = &inner.containers[&id];
@@ -1516,7 +1578,7 @@ impl Api {
                 return Ok((304, Value::Null));
             }
             let (argv, env, cwd) = process_of(c);
-            (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c))
+            (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c), c.arch.clone(), c.image.clone())
         };
         let links = self.take_links(&id)?;
         let release = |api: &Api| {
@@ -1542,7 +1604,7 @@ impl Api {
         // same disk with whatever it wrote on every later one.
         let disk = container_dir(&id).join("rootfs.img");
         if !disk.exists() {
-            self.rootfs(&image_id)
+            self.rootfs(&image_id, &arch, &image)
                 .and_then(|image_disk| daemon::clone_file(&image_disk, &disk))
                 .inspect_err(|_| release(self))
                 .map_err(|e| (500, e))?;
@@ -1584,6 +1646,7 @@ impl Api {
             &json!({
                 "op": "create", "image": "minimal", "pool": false, "elastic_memory": true, "keep": true,
                 "net": if network { "nat" } else { "none" }, "cpus": cpus, "mem_mb": mem_mb,
+                "rosetta": arch == "amd64",
                 "boot_disk": disk, "l2": links.iter().map(|link| link.segment.as_str()).collect::<Vec<_>>(),
                 "mounts": mounts.shares, "volumes": disks, "binds": mounts.binds, "tmpfs": mounts.tmpfs,
             }),
@@ -1858,6 +1921,8 @@ impl Api {
                 &json!({
                     "op": "create", "image": "minimal", "pool": false, "elastic_memory": true, "keep": true,
                     "net": "nat", "cpus": cpus, "mem_mb": memory_mb, "mounts": folders_in_vm,
+                    // Any of its containers may be amd64, now or later.
+                    "rosetta": crate::vm::rosetta().is_ok(),
                     // All its networks on one device: a VM can have only a few.
                     "l2": if all_segments.is_empty() { vec![] } else { vec![crate::switch::trunk(&all_segments)] },
                 }),
@@ -1895,11 +1960,11 @@ impl Api {
         body: &Value,
         ports: &mut Vec<(String, u16)>,
     ) -> Reply {
-        let (image_id, argv, env, cwd, hostname, user, caps) = {
+        let (image_id, argv, env, cwd, hostname, user, caps, arch, image) = {
             let inner = self.inner.lock().unwrap();
             let c = inner.containers.get(id).ok_or(not_found(id))?;
             let (argv, env, cwd) = process_of(c);
-            (c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c), caps_of(c))
+            (c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c), caps_of(c), c.arch.clone(), c.image.clone())
         };
         if argv.is_empty() {
             return Err((400, "no command specified".into()));
@@ -1920,7 +1985,7 @@ impl Api {
         // Its own root disk, as with a VM of its own.
         let disk = container_dir(id).join("rootfs.img");
         if !disk.exists() {
-            self.rootfs(&image_id).and_then(|image_disk| daemon::clone_file(&image_disk, &disk)).map_err(|e| (500, e))?;
+            self.rootfs(&image_id, &arch, &image).and_then(|image_disk| daemon::clone_file(&image_disk, &disk)).map_err(|e| (500, e))?;
         }
         if !plain(&hostname) {
             return Err((400, "invalid host name".into()));
@@ -4388,4 +4453,19 @@ fn cleanup_log(n: usize) -> Value {
     let text = std::fs::read_to_string(paths::home().join("cleanup.log")).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     json!(lines[lines.len().saturating_sub(n)..].iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arch_of;
+
+    #[test]
+    fn platforms() {
+        for (platform, arch) in [("linux/amd64", "amd64"), ("amd64", "amd64"), ("linux/x86_64", "amd64"), ("linux/arm64/v8", "arm64"), ("aarch64", "arm64")] {
+            assert_eq!(arch_of(platform).as_deref(), Ok(arch), "{platform}");
+        }
+        for platform in ["linux/arm/v7", "linux/386", "linux/s390x", "windows/amd64"] {
+            assert!(arch_of(platform).is_err(), "{platform}");
+        }
+    }
 }

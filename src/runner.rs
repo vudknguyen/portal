@@ -427,6 +427,10 @@ pub fn run(args: &[String]) -> ! {
         cmdline.push_str(&format!("portal.mount={tag}:{mode}:{guest_path} "));
         shares.push((tag, host_path.to_string(), mode == "ro"));
     }
+    let rosetta = arg("rosetta").is_some();
+    if rosetta {
+        cmdline.push_str("portal.rosetta=1 ");
+    }
     let (tx, rx) = channel();
     let spec = vm::LinuxSpec {
         kernel: need("kernel"),
@@ -441,6 +445,7 @@ pub fn run(args: &[String]) -> ! {
         mac: arg("mac"),
         l2,
         shares: &shares,
+        rosetta,
     };
     let (proxy_tx, proxy_rx) = channel::<RawFd>();
     let (memory_tx, memory_rx) = channel::<RawFd>();
