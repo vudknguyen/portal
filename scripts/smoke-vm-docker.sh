@@ -77,6 +77,10 @@ services:
     image: $img
     command: sleep 300
     networks: [other]
+  admin:
+    image: $img
+    command: sleep 300
+    cap_add: [SYS_ADMIN]
 networks:
   other:
 YAML
@@ -88,6 +92,7 @@ check "compose: a second up leaves running services alone" 0 "$(cd "$work" && do
 # A stack's containers share one VM, each in a cell of its own.
 in_stack() { (cd "$work" && docker compose exec -T "$@" 2>/dev/null); }
 check "compose: a stack's containers share one VM" 1 "$([ -n "$(in_stack web cat /proc/sys/kernel/random/boot_id)" ] && [ "$(in_stack web cat /proc/sys/kernel/random/boot_id)" = "$(in_stack loner cat /proc/sys/kernel/random/boot_id)" ] && echo 1)"
+check "compose: one that adds SYS_ADMIN gets a VM of its own" 1 "$([ -n "$(in_stack admin cat /proc/sys/kernel/random/boot_id)" ] && [ "$(in_stack admin cat /proc/sys/kernel/random/boot_id)" != "$(in_stack web cat /proc/sys/kernel/random/boot_id)" ] && echo 1)"
 check "compose: each has its own host name and processes" "1 1" "$([ "$(in_stack web hostname)" != "$(in_stack loner hostname)" ] && echo 1) $(in_stack loner ps -o comm | grep -c httpd | awk '{ print ($1 == 0) }')"
 web_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)
 web_net=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)

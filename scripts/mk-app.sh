@@ -6,7 +6,14 @@ cd "$(dirname "$0")/.."
 cargo build --release
 # A rebuilt binary has lost its signature, and cannot start VMs without it.
 codesign --force --sign - --entitlements portal.entitlements target/release/portal
-(cd gui && swift build -c release)
+# SwiftUI in the Command Line Tools' newer SDKs needs compiler plugins that
+# only Xcode has: use Xcode's tools for the app when it is there.
+xcode=/Applications/Xcode.app/Contents/Developer
+if [ -z "$DEVELOPER_DIR" ] && [ -d "$xcode" ]; then
+  (cd gui && DEVELOPER_DIR="$xcode" swift build -c release)
+else
+  (cd gui && swift build -c release)
+fi
 app=target/Portal.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"

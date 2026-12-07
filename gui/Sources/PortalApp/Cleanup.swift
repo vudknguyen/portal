@@ -53,7 +53,7 @@ struct CleanupView: View {
                     .disabled(store.cleaning || store.cleanupPlan.isEmpty)
             }
             if store.cleanupPlan.isEmpty {
-                Text(withImages && store.cleanupImagesChecked ? "Nothing: no rule applies to any container or image." : "Nothing: no rule applies to any container.")
+                Text(withImages && store.cleanupImagesChecked ? "Nothing: no rule applies to any container, volume or image." : "Nothing: no rule applies to any container or volume.")
                     .foregroundStyle(.secondary)
             }
             ForEach(Array(store.cleanupPlan.enumerated()), id: \.offset) { _, step in
@@ -138,7 +138,7 @@ struct RulesEditor: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Rules").font(.title3.weight(.semibold))
-                    Text("Coding agents start containers and build images, then move on. These rules stop and remove what they leave. Containers you made yourself are only touched by rules for all containers; volumes never are. Give anything the label dev.portal.keep=true to keep it.")
+                    Text("Coding agents start containers, build images and make volumes, then move on. These rules stop and remove what they leave. Containers you made yourself are only touched by rules for all containers; volumes you made never are. Give anything the label dev.portal.keep=true to keep it.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -177,6 +177,8 @@ struct RuleRow: View {
     let rule: [String: Any]
     let change: ([String: Any]) -> Void
     @State private var number = ""
+    /// Turning a volume rule on deletes data: asked first.
+    @State private var confirming = false
 
     /// The `when` keys this knows: the words around the number, and its unit.
     private static let conditions: [(key: String, before: String, unit: String, after: String)] = [
@@ -210,6 +212,10 @@ struct RuleRow: View {
             let whose = by == "anyone" ? "all containers" : by == "agent" ? "containers an agent made" : "containers \(by) made"
             return whose + ((containers["project"] as? String).map { " in \($0)" } ?? "")
         }
+        if let volumes = rule["volumes"] as? [String: Any] {
+            let by = volumes["created_by"] as? String ?? "agent"
+            return (by == "agent" ? "volumes an agent made" : "volumes \(by) made") + ", when no container has used them"
+        }
         switch rule["images"] as? String {
         case "dangling": return "untagged images"
         case "built-by-agent": return "images an agent built, when no container has used them"
@@ -221,12 +227,19 @@ struct RuleRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             Toggle("", isOn: Binding(get: { on }, set: { value in
-                var changed = rule
-                changed["enabled"] = value
-                change(changed)
+                if value, rule["volumes"] != nil {
+                    confirming = true
+                } else {
+                    turn(value)
+                }
             }))
             .toggleStyle(.checkbox)
             .labelsHidden()
+            .confirmationDialog("Remove volumes agents left?", isPresented: $confirming) {
+                Button("Turn On", role: .destructive) { turn(true) }
+            } message: {
+                Text("A volume's data is deleted with it and cannot be pulled or built again. Only volumes an agent made are removed, never ones you made, and only once no container has used them for as long as the rule says, counted from when this rule first saw them unused. Label a volume dev.portal.keep=true to keep it.")
+            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text((rule["then"] as? String ?? "").capitalized).fontWeight(.medium)
@@ -249,6 +262,12 @@ struct RuleRow: View {
         }
         .onAppear { number = value.map(RuleRow.format) ?? "" }
         .onChange(of: value) { number = value.map(RuleRow.format) ?? "" }
+    }
+
+    private func turn(_ value: Bool) {
+        var changed = rule
+        changed["enabled"] = value
+        change(changed)
     }
 
     static func format(_ value: Double) -> String {

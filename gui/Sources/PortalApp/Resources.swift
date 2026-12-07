@@ -93,8 +93,8 @@ struct ImagesView: View {
                     }
                 }
             } else {
-                // Images are loaded on request only: listing them starts the
-                // image engine's VM, which holds memory until it idles out.
+                // Listing images starts the image engine's VM, which holds
+                // memory until it idles out.
                 ContentUnavailableView {
                     Label("Images", systemImage: "square.stack.3d.up")
                 } description: {
@@ -121,8 +121,9 @@ struct ImagesView: View {
         }
         .navigationTitle("Images")
         .onAppear {
-            // Snapshots of this page want it filled (see PORTAL_SECTION).
-            if ProcessInfo.processInfo.environment["PORTAL_SECTION"] == "Images", store.images == nil { store.loadImages() }
+            // Opening the page is asking for the list; the engine idles out
+            // again on its own.
+            if store.images == nil { store.loadImages() }
         }
         .navigationSubtitle(store.images.map { images in
             "\(counted(images.count, "image")) · \(ByteCountFormatter.string(fromByteCount: Dictionary(images.map { ($0.imageID, $0.size) }, uniquingKeysWith: { a, _ in a }).values.reduce(0, +), countStyle: .file))"
@@ -225,13 +226,18 @@ struct NetworksView: View {
 
     private var unused: [NetworkItem] { store.networks.filter { !$0.builtin && members($0).isEmpty } }
 
-    var body: some View {
+    // In parts: as one expression it is more than the compiler will check.
+    private var table: some View {
         Table(store.networks, selection: $selection) {
-            TableColumn("Network") { Text($0.name).lineLimit(1) }
-            TableColumn("Driver") { Text($0.driver).foregroundStyle(.secondary) }.width(80)
-            TableColumn("Address range") { Text($0.subnet).monospacedDigit() }.width(140)
-            TableColumn("Containers") { UsedBy(names: members($0)) }
+            TableColumn("Network") { (network: NetworkItem) in Text(network.name).lineLimit(1) }
+            TableColumn("Driver") { (network: NetworkItem) in Text(network.driver).foregroundStyle(.secondary) }.width(80)
+            TableColumn("Address range") { (network: NetworkItem) in Text(network.subnet).monospacedDigit() }.width(140)
+            TableColumn("Containers") { (network: NetworkItem) in UsedBy(names: members(network)) }
         }
+    }
+
+    var body: some View {
+        table
         .contextMenu(forSelectionType: NetworkItem.ID.self) { ids in
             if let network = store.networks.first(where: { ids.contains($0.id) }) {
                 Button("Copy Name") {

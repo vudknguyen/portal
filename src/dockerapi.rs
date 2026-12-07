@@ -539,7 +539,8 @@ const STACK_IN_VM: &str = "/run/portal-stack";
 
 /// The Compose project whose VM a container shares, when it can share one.
 /// `PORTAL_STACK_VM=0` gives every container a VM of its own. A container
-/// with privileges or devices gets one too: it could reach the others.
+/// with privileges, devices or a capability beyond `SHAREABLE` gets one
+/// too: it could reach the others.
 fn stack_of(c: &Container) -> Option<String> {
     if std::env::var("PORTAL_STACK_VM").is_ok_and(|v| v == "0") {
         return None;
@@ -551,7 +552,7 @@ fn stack_of(c: &Container) -> Option<String> {
         && !matches!(mode, "none" | "host")
         && !mode.starts_with("container:")
         && host_config["Devices"].as_array().is_none_or(|d| d.is_empty())
-        && capabilities(host_config).is_ok_and(|caps| caps.is_some());
+        && capabilities(host_config).is_ok_and(|caps| caps.is_some_and(|caps| caps & !shareable() == 0));
     (shareable && paths::is_safe_name(project)).then(|| project.to_string())
 }
 
@@ -884,30 +885,42 @@ impl Api {
         let found = match cached.filter(|hit| oci_dir(&hit.0, &hit.2).join("rootfs.img").exists()) {
             Some(hit) => hit,
             None => {
-                let path = match &wanted {
-                    Some(arch) => {
-                        let platform = json!({ "os": "linux", "architecture": arch }).to_string();
-                        format!("/v1.49/images/{reference}/json?platform={}", percent_encode(&platform))
+                let lookup = |arch: Option<&str>| -> Result<Option<Value>, Fail> {
+                    let path = match arch {
+                        Some(arch) => {
+                            let platform = json!({ "os": "linux", "architecture": arch }).to_string();
+                            format!("/v1.49/images/{reference}/json?platform={}", percent_encode(&platform))
+                        }
+                        None => format!("/images/{reference}/json"),
+                    };
+                    let (status, body) = self.engine_request("GET", &path).map_err(|e| (500, e))?;
+                    if status != 200 {
+                        return Ok(None);
                     }
-                    None => format!("/images/{reference}/json"),
+                    serde_json::from_slice(&body).map(Some).map_err(|e| (500, e.to_string()))
                 };
-                let (status, body) = self.engine_request("GET", &path).map_err(|e| (500, e))?;
-                if status != 200 {
-                    return Err((404, match &wanted {
-                        Some(arch) => format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{arch}"),
-                        None => format!("No such image: {reference}"),
-                    }));
-                }
-                let info: Value = serde_json::from_slice(&body).map_err(|e| (500, e.to_string()))?;
+                let mismatch = |arch: &str| (404, format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{arch}"));
+                // A platform listed but not pulled has no architecture yet:
+                // not found, so the client pulls it.
+                let pulled = |info: &Value| info["Architecture"].as_str().is_some_and(|a| !a.is_empty());
+                let info = match &wanted {
+                    Some(arch) => match lookup(Some(arch))? {
+                        Some(info) if pulled(&info) => info,
+                        _ => return Err(mismatch(arch)),
+                    },
+                    // Without a platform this Mac's own comes first, as with
+                    // Docker; a tag with none for arm64 runs what it has.
+                    None => match lookup(Some("arm64"))? {
+                        Some(info) if pulled(&info) => info,
+                        Some(_) => return Err((404, format!("No such image: {reference}"))),
+                        None => match lookup(None)? {
+                            Some(info) if pulled(&info) => info,
+                            _ => return Err((404, format!("No such image: {reference}"))),
+                        },
+                    },
+                };
                 let id = info["Id"].as_str().unwrap_or("").to_string();
-                // A platform listed but not pulled has no architecture yet.
-                let arch = match (info["Architecture"].as_str().filter(|a| !a.is_empty()), &wanted) {
-                    (Some(arch), _) => arch_of(arch).map_err(|e| (400, e))?,
-                    (None, Some(arch)) => {
-                        return Err((404, format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{arch}")))
-                    }
-                    (None, None) => "arm64".to_string(),
-                };
+                let arch = arch_of(info["Architecture"].as_str().unwrap_or("")).map_err(|e| (400, e))?;
                 self.rootfs(&id, &arch, reference).map_err(|e| (500, e))?;
                 let found = (id, info["Config"].clone(), arch);
                 self.inner.lock().unwrap().refs.insert(key, found.clone());
@@ -1166,6 +1179,21 @@ const DEFAULT_CAPABILITIES: [&str; 14] = [
     "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE",
 ];
 
+/// Capabilities beyond the defaults that a container may hold and still
+/// share its stack's VM: these act only within its own namespaces (its
+/// network, its memory). Any other one (SYS_ADMIN mounts binfmt_misc
+/// handlers that run in every container; DAC_READ_SEARCH opens files by
+/// handle across mounts; and so on, including ones Linux adds later) gets
+/// the container a VM of its own.
+const SHAREABLE_EXTRA: [&str; 5] = ["NET_ADMIN", "NET_BROADCAST", "IPC_LOCK", "IPC_OWNER", "LEASE"];
+
+fn shareable() -> u64 {
+    DEFAULT_CAPABILITIES
+        .iter()
+        .chain(SHAREABLE_EXTRA.iter())
+        .fold(0u64, |bits, name| bits | 1 << CAPABILITIES.iter().position(|c| c == name).unwrap())
+}
+
 /// The capabilities a container's processes may hold, as a bit per number:
 /// the default set, changed by CapAdd and CapDrop. None for a privileged
 /// container, which keeps them all.
@@ -1207,6 +1235,10 @@ fn hostname_of(c: &Container) -> String {
 /// with, which Compose compares.
 fn labels(c: &Container) -> serde_json::Map<String, Value> {
     let mut labels = c.body["Labels"].as_object().cloned().unwrap_or_default();
+    // Not arm64: it runs with Rosetta.
+    if c.arch != "arm64" {
+        labels.insert("dev.portal.arch".into(), json!(c.arch));
+    }
     if let Some(origin) = &c.origin {
         labels.insert("dev.portal.started-by".into(), json!(origin.describe()));
         labels.insert("dev.portal.cwd".into(), json!(origin.cwd));
@@ -1476,6 +1508,13 @@ impl Api {
                     return Err((400, format!("invalid volume name: {name}")));
                 }
                 let disk = self.volume_disk(&name).map_err(|e| (500, e))?;
+                // Made by mounting it (`docker run -v name:/data`): made by
+                // whoever made the container.
+                let meta = volume_dir(&name).join("meta.json");
+                if !meta.exists() {
+                    let by = self.inner.lock().unwrap().containers.get(id).and_then(|c| c.created_by.as_ref().map(Origin::to_json));
+                    write_json(&meta, &json!({ "Labels": {}, "CreatedBy": by }));
+                }
                 found.volumes.push(json!({ "disk": disk, "guest": target, "ro": read_only }));
                 found.names.push(name);
                 continue;
@@ -3776,7 +3815,10 @@ impl Api {
             ("GET", ["portal", "builds"]) => Ok((200, builds())),
             ("GET", ["portal", "rules"]) => Ok((
                 200,
-                std::fs::read(paths::home().join("rules.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(rules::defaults),
+                std::fs::read(paths::home().join("rules.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .map_or_else(rules::defaults, rules::with_new_kinds),
             )),
             ("PUT", ["portal", "rules"]) => match rules::Rules::parse(&body) {
                 Ok(_) => {
@@ -4045,7 +4087,8 @@ impl Api {
                         if dir.join("meta.json").exists() {
                             return Ok(());
                         }
-                        std::fs::write(dir.join("meta.json"), json!({ "Labels": body["Labels"] }).to_string())
+                        let by = req.origin();
+                        std::fs::write(dir.join("meta.json"), json!({ "Labels": body["Labels"], "CreatedBy": by.as_ref().map(Origin::to_json) }).to_string())
                     });
                     match made {
                         Ok(()) => Ok((201, volume(&name).unwrap_or(Value::Null))),
@@ -4252,7 +4295,7 @@ impl Api {
     fn rules(&self) -> rules::Rules {
         let path = paths::home().join("rules.json");
         let value = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            Ok(bytes) => serde_json::from_slice(&bytes).map(rules::with_new_kinds).unwrap_or(Value::Null),
             Err(_) => rules::defaults(),
         };
         rules::Rules::parse(&value).unwrap_or_else(|e| {
@@ -4362,18 +4405,74 @@ impl Api {
         Some((images, cache))
     }
 
+    /// The volumes, who made each and how long none has used it. That a
+    /// volume became unused is written down when first seen, so it lasts
+    /// across restarts; a volume back in use loses it.
+    fn volume_facts(&self) -> Vec<rules::VolumeFacts> {
+        let used: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            inner.containers.values().flat_map(volumes_of).chain(inner.attached.keys().cloned()).collect()
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut facts = Vec::new();
+        for entry in std::fs::read_dir(paths::home().join("volumes")).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(v) = volume(&name) else { continue };
+            let path = volume_dir(&name).join("meta.json");
+            let mut meta: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
+            if !meta.is_object() {
+                meta = json!({});
+            }
+            let in_use = used.contains(&name);
+            let since = meta["UnusedSince"].as_u64();
+            match (in_use, since) {
+                (true, Some(_)) => {
+                    meta.as_object_mut().unwrap().remove("UnusedSince");
+                    write_json(&path, &meta);
+                }
+                (false, None) => {
+                    meta["UnusedSince"] = json!(now);
+                    write_json(&path, &meta);
+                }
+                _ => {}
+            }
+            facts.push(rules::VolumeFacts {
+                created_by: meta["CreatedBy"]["Agent"]["Name"].as_str().map(String::from),
+                unused_for: (!in_use).then(|| Duration::from_secs(now.saturating_sub(since.unwrap_or(now)))),
+                bytes: v["UsageData"]["Size"].as_u64().unwrap_or(0),
+                keep: meta["Labels"]["dev.portal.keep"] == "true",
+                name,
+            });
+        }
+        facts
+    }
+
+    /// Removes a volume a rule chose, if still no container uses it.
+    fn remove_unused_volume(&self, name: &str) -> Result<(), String> {
+        // Held while removing: a container made meanwhile would want it.
+        let inner = self.inner.lock().unwrap();
+        if inner.attached.contains_key(name) || inner.containers.values().any(|c| volumes_of(c).iter().any(|v| v == name)) {
+            return Err("a container uses it now".into());
+        }
+        if volume(name).is_none() {
+            return Err("no such volume".into());
+        }
+        std::fs::remove_dir_all(volume_dir(name)).map_err(|e| e.to_string())
+    }
+
     /// What the rules say to do now; images only when `images` and the
     /// engine is up.
     fn cleanup_plan(&self, images: bool) -> (Vec<rules::Step>, bool) {
         let rules = self.rules();
         let with_idle = rules.rules.iter().any(|r| matches!(r.when, rules::When::Idle(_)));
         let containers = self.container_facts(with_idle);
-        let wants_images = rules.rules.iter().any(|r| !matches!(r.target, rules::Target::Containers { .. }));
+        let wants_images = rules.rules.iter().any(|r| matches!(r.target, rules::Target::Images(_) | rules::Target::BuildCache { .. }));
+        let volumes = if rules.rules.iter().any(|r| r.enabled && matches!(r.target, rules::Target::Volumes { .. })) { self.volume_facts() } else { Vec::new() };
         let (found, cache, checked) = match (images && wants_images).then(|| self.image_facts()).flatten() {
             Some((found, cache)) => (found, cache, true),
             None => (Vec::new(), None, false),
         };
-        (rules::plan(&rules, &containers, &found, cache), checked)
+        (rules::plan(&rules, &containers, &found, &volumes, cache), checked)
     }
 
     /// Check the rules and do what they say; `images` too when the engine
@@ -4407,6 +4506,7 @@ impl Api {
                         Err(e) => Err(e),
                     }
                 }
+                ("volume", rules::Action::Remove) => self.remove_unused_volume(&step.what),
                 ("build-cache", _) => {
                     freed_images = true;
                     // keep-storage before API 1.48, reserved-space since.
@@ -4458,6 +4558,20 @@ fn cleanup_log(n: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::arch_of;
+
+    #[test]
+    fn only_namespaced_capabilities_share_a_vm() {
+        use super::{shareable, CAPABILITIES};
+        let bit = |name: &str| 1u64 << CAPABILITIES.iter().position(|c| *c == name).unwrap();
+        for name in ["CHOWN", "NET_RAW", "SETUID", "NET_ADMIN", "IPC_LOCK"] {
+            assert_ne!(shareable() & bit(name), 0, "{name}");
+        }
+        for name in ["SYS_ADMIN", "DAC_READ_SEARCH", "SYS_PTRACE", "SYS_MODULE", "SYS_NICE", "BPF", "CHECKPOINT_RESTORE"] {
+            assert_eq!(shareable() & bit(name), 0, "{name}");
+        }
+        // A capability past the known ones (CapAdd ALL) is never shareable.
+        assert_eq!(shareable() >> super::CAPABILITIES.len(), 0);
+    }
 
     #[test]
     fn platforms() {

@@ -135,6 +135,22 @@ struct AgentBadge: View {
     }
 }
 
+/// An image built for another processor (amd64), which runs with Rosetta.
+struct ArchBadge: View {
+    let arch: String
+
+    var body: some View {
+        Text(arch)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .overlay(RoundedRectangle(cornerRadius: 3).stroke(.secondary.opacity(0.6), lineWidth: 0.5))
+            .foregroundStyle(.secondary)
+            .fixedSize()
+            .help("An \(arch) (Intel) image: it runs with Rosetta, slower than an arm64 one")
+    }
+}
+
 /// A Compose stack in the list: how much of it runs, and all of it started
 /// or stopped at once.
 struct StackRow: View {
@@ -608,6 +624,9 @@ struct ContainerRow: View {
                 Text(container.name).fontWeight(.medium).lineLimit(1)
                 HStack(spacing: 6) {
                     Text(container.image).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if let arch = container.arch {
+                        ArchBadge(arch: arch)
+                    }
                     // In a stack, its row already says.
                     if let agent = container.agent, container.project == nil {
                         AgentBadge(agent: agent, gone: container.leftBehind)
@@ -695,6 +714,9 @@ struct ContainerDetail: View {
                 Text("\(container.image) · \(container.shortID) · \(container.status)")
                     .lineLimit(1)
                     .textSelection(.enabled)
+                if let arch = container.arch {
+                    ArchBadge(arch: arch).padding(.leading, 6)
+                }
                 Spacer(minLength: 12)
                 Text(usage).monospacedDigit().lineLimit(1).layoutPriority(1)
             }

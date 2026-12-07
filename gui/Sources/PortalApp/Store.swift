@@ -41,6 +41,8 @@ struct ContainerItem: Identifiable, Hashable {
     var agentRunning = true
     /// The folder it was started from.
     var folder: String? = nil
+    /// Set when the image is not arm64 (amd64, run with Rosetta).
+    var arch: String? = nil
 
     /// An agent started it and has since ended: likely forgotten.
     var leftBehind: Bool { agent != nil && !agentRunning && running }
@@ -186,7 +188,8 @@ final class Store {
             startedBy: labels["dev.portal.started-by"],
             agent: labels["dev.portal.agent"],
             agentRunning: labels["dev.portal.agent-running"] != "false",
-            folder: labels["dev.portal.cwd"]
+            folder: labels["dev.portal.cwd"],
+            arch: labels["dev.portal.arch"]
         )
     }
 

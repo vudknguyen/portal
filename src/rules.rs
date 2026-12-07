@@ -14,9 +14,12 @@
 //! Rules are in `$PORTAL_HOME/rules.json`, or the defaults below. Only
 //! containers an agent created are matched by `created_by: agent`: one a
 //! person made and an agent later restarted is still that person's. The
-//! label `dev.portal.keep=true` on a container or image keeps it from every
-//! rule; volumes are never touched. This module decides; the Docker API
-//! (`dockerapi`) gathers the facts and carries the plan out.
+//! label `dev.portal.keep=true` on a container, image or volume keeps it
+//! from every rule. Volumes hold data that may exist nowhere else, so a
+//! rule for them takes only volumes an agent made, only removes ones no
+//! container has used for a while, and is off until turned on. This module
+//! decides; the Docker API (`dockerapi`) gathers the facts and carries the
+//! plan out.
 
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -44,6 +47,9 @@ pub enum Images {
 pub enum Target {
     Containers { created_by: Who, project: Option<String> },
     Images(Images),
+    /// Volumes an agent made (never `Anyone`: one a person made may hold
+    /// the only copy of their data).
+    Volumes { created_by: Who },
     BuildCache { max_bytes: u64 },
 }
 
@@ -59,7 +65,8 @@ pub enum When {
     Idle(Duration),
     /// Made this long ago (images).
     Age(Duration),
-    /// No container made from it, and built or made this long ago (images).
+    /// No container made from it, and built or made this long ago (images);
+    /// no container has used it this long (volumes).
     Unused(Duration),
     /// Always (the build cache's limit says when).
     Always,
@@ -110,8 +117,25 @@ pub fn defaults() -> Value {
             { "name": "Remove half-built images", "images": "dangling", "when": { "age_hours": 1 }, "then": "remove" },
             { "name": "Remove images agents built, unused for a week", "images": "built-by-agent", "when": { "unused_days": 7 }, "then": "remove" },
             { "name": "Keep the build cache under 5 GB", "build_cache": { "max_gb": 5 }, "then": "prune" },
+            volume_rule(),
         ],
     })
+}
+
+/// Off until turned on: what it removes cannot be pulled or built again.
+fn volume_rule() -> Value {
+    json!({ "name": "Remove volumes agents made, unused for two weeks", "volumes": { "created_by": "agent" }, "when": { "unused_days": 14 }, "then": "remove", "enabled": false })
+}
+
+/// Saved rules, with the kinds of rule added since they were saved (off):
+/// so they show up to be turned on.
+pub fn with_new_kinds(mut value: Value) -> Value {
+    if let Some(rules) = value["rules"].as_array_mut() {
+        if !rules.iter().any(|r| r.get("volumes").is_some()) {
+            rules.push(volume_rule());
+        }
+    }
+    value
 }
 
 impl Rules {
@@ -170,13 +194,24 @@ impl Rule {
                 return Err("images are removed".into());
             }
             (Target::Images(images), when)
+        } else if let Some(volumes) = value["volumes"].as_object() {
+            let created_by = match volumes.get("created_by").and_then(Value::as_str) {
+                Some("agent") => Who::Agent,
+                Some(name) if name != "anyone" => Who::Named(name.to_string()),
+                _ => return Err("volumes: created_by agent or an agent's name; volumes people made are never removed".into()),
+            };
+            let when = when.filter(|w| matches!(w, When::Unused(_))).ok_or("when: unused_days")?;
+            if then != Action::Remove {
+                return Err("volumes are removed".into());
+            }
+            (Target::Volumes { created_by }, when)
         } else if let Some(max) = value["build_cache"]["max_gb"].as_f64() {
             if then != Action::Prune {
                 return Err("the build cache is pruned".into());
             }
             (Target::BuildCache { max_bytes: (max.max(0.0) * (1u64 << 30) as f64) as u64 }, When::Always)
         } else {
-            return Err("containers, images or build_cache: what the rule is for".into());
+            return Err("containers, images, volumes or build_cache: what the rule is for".into());
         };
         Ok(Rule { name, enabled: value["enabled"].as_bool().unwrap_or(true), target, when, then })
     }
@@ -214,12 +249,24 @@ pub struct ImageFacts {
     pub keep: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct VolumeFacts {
+    pub name: String,
+    /// The agent that made it, if one did.
+    pub created_by: Option<String>,
+    /// How long no container has used it; none while one does.
+    pub unused_for: Option<Duration>,
+    /// What it takes on the Mac's disk.
+    pub bytes: u64,
+    pub keep: bool,
+}
+
 /// One thing to do, and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub rule: String,
     pub action: Action,
-    /// `container`, `image` or `build-cache`.
+    /// `container`, `image`, `volume` or `build-cache`.
     pub kind: &'static str,
     pub id: String,
     pub what: String,
@@ -242,9 +289,17 @@ fn ago(d: Duration) -> String {
     }
 }
 
-/// What the rules say to do now. A container or image is handled by the
-/// first rule that takes it.
-pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts], cache_bytes: Option<u64>) -> Vec<Step> {
+fn size(b: u64) -> String {
+    match b {
+        0..0x10_0000 => format!("{} KB", b.div_ceil(1024)),
+        0x10_0000..0x4000_0000 => format!("{} MB", b >> 20),
+        _ => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+    }
+}
+
+/// What the rules say to do now. A container, image or volume is handled
+/// by the first rule that takes it.
+pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts], volumes: &[VolumeFacts], cache_bytes: Option<u64>) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     if !rules.enabled {
         return steps;
@@ -303,6 +358,23 @@ pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts],
                     }
                 }
             }
+            Target::Volumes { created_by } => {
+                let When::Unused(limit) = rule.when else { continue };
+                for v in volumes.iter().filter(|v| !v.keep) {
+                    let Some(agent) = v.created_by.as_deref() else { continue };
+                    let by = match created_by {
+                        Who::Anyone => false,
+                        Who::Agent => true,
+                        Who::Named(name) => agent.eq_ignore_ascii_case(name),
+                    };
+                    let Some(unused) = v.unused_for.filter(|d| by && *d >= limit) else { continue };
+                    let id = format!("volume:{}", v.name);
+                    if !taken(&steps, &id) {
+                        let why = format!("made by {agent}; no container has used it for {} ({})", ago(unused), size(v.bytes));
+                        steps.push(Step { rule: rule.name.clone(), action: Action::Remove, kind: "volume", id, what: v.name.clone(), why });
+                    }
+                }
+            }
             Target::BuildCache { max_bytes } => {
                 if let Some(size) = cache_bytes.filter(|size| size > max_bytes) {
                     let gb = |b: u64| if b >= 1 << 30 { format!("{:.1} GB", b as f64 / (1u64 << 30) as f64) } else { format!("{} MB", b >> 20) };
@@ -334,7 +406,8 @@ mod tests {
     #[test]
     fn defaults_parse() {
         let rules = Rules::parse(&defaults()).unwrap();
-        assert_eq!(rules.rules.len(), 5);
+        assert_eq!(rules.rules.len(), 6);
+        assert!(!rules.rules[5].enabled, "the volume rule starts off");
         assert_eq!(rules.rules[0].when, When::AgentGone(30 * MIN));
     }
 
@@ -345,6 +418,50 @@ mod tests {
         assert!(bad(json!({ "name": "x", "images": "dangling", "when": { "age_hours": 1 }, "then": "stop" })));
         assert!(bad(json!({ "name": "x", "containers": {}, "when": { "idle_minutes": 5 }, "then": "explode" })));
         assert!(bad(json!({ "containers": {}, "when": { "idle_minutes": 5 }, "then": "stop" })));
+        // Volumes: only an agent's, only removed, only when unused.
+        assert!(bad(json!({ "name": "x", "volumes": {}, "when": { "unused_days": 1 }, "then": "remove" })));
+        assert!(bad(json!({ "name": "x", "volumes": { "created_by": "anyone" }, "when": { "unused_days": 1 }, "then": "remove" })));
+        assert!(bad(json!({ "name": "x", "volumes": { "created_by": "agent" }, "when": { "age_hours": 1 }, "then": "remove" })));
+        assert!(bad(json!({ "name": "x", "volumes": { "created_by": "agent" }, "when": { "unused_days": 1 }, "then": "prune" })));
+    }
+
+    #[test]
+    fn volumes_an_agent_left() {
+        let mut value = defaults();
+        value["rules"][5]["enabled"] = json!(true);
+        let rules = Rules::parse(&value).unwrap();
+        let day = 24 * 60 * MIN;
+        let volume = |name: &str, by: Option<&str>, unused: Option<u64>| VolumeFacts {
+            name: name.into(),
+            created_by: by.map(String::from),
+            unused_for: unused.map(|d| day * d as u32),
+            bytes: 57 << 20,
+            keep: false,
+        };
+        let mut kept = volume("kept", Some("Codex"), Some(30));
+        kept.keep = true;
+        let volumes = [
+            volume("left", Some("Claude Code"), Some(15)),
+            volume("recent", Some("Claude Code"), Some(3)),
+            volume("in-use", Some("Claude Code"), None),
+            volume("mine", None, Some(90)),
+            kept,
+        ];
+        let steps = plan(&rules, &[], &[], &volumes, None);
+        let done: Vec<&str> = steps.iter().map(|s| s.what.as_str()).collect();
+        assert_eq!(done, ["left"]);
+        assert_eq!(steps[0].why, "made by Claude Code; no container has used it for 15 days (57 MB)");
+        // Off by default.
+        assert!(plan(&Rules::parse(&defaults()).unwrap(), &[], &[], &volumes, None).is_empty());
+    }
+
+    #[test]
+    fn saved_rules_get_the_volume_rule() {
+        let saved = json!({ "rules": [{ "name": "x", "images": "dangling", "when": { "age_hours": 1 }, "then": "remove" }] });
+        let rules = with_new_kinds(saved);
+        assert_eq!(rules["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(rules["rules"][1]["enabled"], false);
+        assert_eq!(with_new_kinds(rules.clone()), rules);
     }
 
     #[test]
@@ -363,7 +480,7 @@ mod tests {
         let mut old = agent_container("old");
         old.running = false;
         old.stopped_for = Some(25 * 60 * MIN);
-        let steps = plan(&rules, &[gone, fresh, mine, kept, old], &[], None);
+        let steps = plan(&rules, &[gone, fresh, mine, kept, old], &[], &[], None);
         let done: Vec<(&str, Action)> = steps.iter().map(|s| (s.id.as_str(), s.action)).collect();
         assert_eq!(done, [("gone", Action::Stop), ("old", Action::Remove)]);
         assert_eq!(steps[0].why, "Codex that started it ended 31 min ago");
@@ -379,10 +496,10 @@ mod tests {
             ImageFacts { id: "c".into(), tags: vec!["app:2".into()], age: 8 * day, built_by: Some("Claude Code".into()), built_ago: Some(8 * day), used: true, ..Default::default() },
             ImageFacts { id: "d".into(), tags: vec!["nginx:1".into()], age: 30 * day, ..Default::default() },
         ];
-        let steps = plan(&rules, &[], &images, Some(6 << 30));
+        let steps = plan(&rules, &[], &images, &[], Some(6 << 30));
         let done: Vec<&str> = steps.iter().map(|s| s.what.as_str()).collect();
         assert_eq!(done, ["a", "app:1", "build cache"]);
-        assert!(plan(&rules, &[], &[], Some(4 << 30)).is_empty());
+        assert!(plan(&rules, &[], &[], &[], Some(4 << 30)).is_empty());
     }
 
     #[test]
@@ -391,6 +508,6 @@ mod tests {
         value["enabled"] = json!(false);
         let mut gone = agent_container("gone");
         gone.agent_gone = Some(60 * MIN);
-        assert!(plan(&Rules::parse(&value).unwrap(), &[gone], &[], None).is_empty());
+        assert!(plan(&Rules::parse(&value).unwrap(), &[gone], &[], &[], None).is_empty());
     }
 }
