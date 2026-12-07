@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Portal's app icon: a P with a container (an isometric cube) in its
+       bowl. Drawn on a 100-unit grid, placed on Apple's 1024 template: an
+       824 px rounded square, centred, with its shadow inside the canvas.
+       Exported by scripts/mk-icon.sh. -->
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#332f3e"/>
+      <stop offset="1" stop-color="#1c1828"/>
+    </linearGradient>
+    <linearGradient id="letter" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e4e3e5"/>
+    </linearGradient>
+    <filter id="lift" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.32"/>
+    </filter>
+    <filter id="soft" x="-50%" y="-200%" width="200%" height="500%">
+      <feGaussianBlur stdDeviation="0.9"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ground)" filter="url(#lift)"/>
+  <g transform="translate(100 100) scale(9.3636) translate(-6 -6)">
+    <!-- The P, its corners just softened. -->
+    <path d="M26 20 H56 A22 22 0 0 1 56 64 H40 V82 H26 Z" fill="url(#letter)" stroke="url(#letter)" stroke-width="1.2" stroke-linejoin="round"/>
+    <!-- The container resting in the bowl. -->
+    <ellipse cx="56" cy="55.4" rx="10.5" ry="2" fill="#1c1828" opacity="0.22" filter="url(#soft)"/>
+    <polygon points="56,29 67.3,35.5 56,42 44.7,35.5" fill="#95e2dc"/>
+    <polygon points="44.7,35.5 56,42 56,55 44.7,48.5" fill="#4ecec5"/>
+    <polygon points="56,42 67.3,35.5 67.3,48.5 56,55" fill="#8236ff"/>
+    <path d="M44.7 35.5 L56 29 L67.3 35.5" fill="none" stroke="#ffffff" stroke-width="0.45" stroke-linejoin="round" opacity="0.7"/>
+  </g>
+</svg>
