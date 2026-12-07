@@ -3394,6 +3394,50 @@ fn respond_stream(mut out: &UnixStream, upgrade: bool, content_type: &str) -> bo
     out.write_all(head.as_bytes()).is_ok()
 }
 
+/// A client's input on an upgraded connection (`exec -i`, `attach` with
+/// stdin), which can be cut off when the command ends: `read` waits in short
+/// slices, and once `stop` is set it lets go of the connection and reports
+/// the end. The client learns the stream is over only when every copy of
+/// the socket here is closed, as macOS refuses `shutdown` on such a
+/// connection ("Socket is not connected"); a plain blocking read would keep
+/// its copy open for as long as the client's input stays open, forever if
+/// nothing more is typed, and the client would wait as long.
+struct Input {
+    reader: Option<BufReader<UnixStream>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Input {
+    fn new(reader: BufReader<UnixStream>) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (Input { reader: Some(reader), stop: stop.clone() }, stop)
+    }
+}
+
+impl Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            let Some(reader) = self.reader.as_mut() else { return Ok(0) };
+            if !reader.buffer().is_empty() {
+                return reader.read(buf);
+            }
+            if self.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                self.reader = None;
+                return Ok(0);
+            }
+            let mut ready = libc::pollfd { fd: reader.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            match unsafe { libc::poll(&mut ready, 1, 100) } {
+                // Input, its end, or an error: the read says which.
+                1.. => return reader.read(buf),
+                0 => {}
+                _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                _ => return Err(std::io::Error::last_os_error()),
+            }
+        }
+    }
+}
+
 /// What a handler did with the connection.
 enum Done {
     /// Answered; the connection can carry another request.
@@ -3479,11 +3523,11 @@ impl Api {
             return Done::Closed;
         }
         let Ok(output) = reader.get_ref().try_clone() else { return Done::Closed };
+        let (mut reader, stop) = Input::new(reader);
         if flag("stdin") {
             let api = API.get().unwrap().clone();
             let id = id.to_string();
             std::thread::spawn(move || {
-                let mut reader = reader;
                 // Input may arrive before the container starts.
                 if let Some(since) = since {
                     api.await_start(&id, since);
@@ -3510,6 +3554,8 @@ impl Api {
             }
             log.stream(from, true, tty, (flag("stdout"), flag("stderr")), &output);
         }
+        // The input side lets go of the connection too (see `Input`).
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = output.shutdown(std::net::Shutdown::Both);
         Done::Closed
     }
@@ -3566,7 +3612,8 @@ impl Api {
         } else if !respond_stream(reader.get_ref(), req.header("Upgrade").is_some(), "application/vnd.docker.raw-stream") {
             return Done::Closed;
         }
-        let stdin: Option<Box<dyn Read + Send>> = if wants_input { Some(Box::new(reader)) } else { None };
+        let (input, stop) = Input::new(reader);
+        let stdin: Option<Box<dyn Read + Send>> = if wants_input { Some(Box::new(input)) } else { None };
         let code = session.and_then(|session| {
             client::follow(session, stdin, None, |kind, data| {
                 if let (false, Some(mut out)) = (detach, client_out.as_ref()) {
@@ -3591,6 +3638,8 @@ impl Api {
             exec.session = None;
             exec.exit_code = code.map_or(126, i64::from);
         }
+        // The input side lets go of the connection too (see `Input`).
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(out) = client_out {
             let _ = out.shutdown(std::net::Shutdown::Both);
         }

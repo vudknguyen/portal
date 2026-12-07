@@ -110,7 +110,7 @@ stack_sleep
 check "sleep: docker exec wakes it" "woke" "$(in_stack loner echo woke)"
 # Clean-up rules: the defaults, and a bad rule is refused.
 api() { curl -s --unix-socket "${DOCKER_HOST#unix://}" "$@"; }
-check "rules: the defaults are there" 5 "$(api http://localhost/portal/rules | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["rules"]))' 2>/dev/null)"
+check "rules: the defaults are there" 6 "$(api http://localhost/portal/rules | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["rules"]))' 2>/dev/null)"
 check "rules: a rule that makes no sense is refused" 400 "$(api -o /dev/null -w '%{http_code}' -X PUT -d '{"rules":[{"name":"x","images":"dangling","when":{"age_hours":1},"then":"stop"}]}' http://localhost/portal/rules)"
 (cd "$work" && docker compose down >/dev/null 2>&1)
 check "compose down removes its containers" 0 "$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$work" 2>/dev/null | wc -l | tr -d ' ')"
