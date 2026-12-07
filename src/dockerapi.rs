@@ -1507,14 +1507,20 @@ impl Api {
                 if !paths::is_safe_name(&name) {
                     return Err((400, format!("invalid volume name: {name}")));
                 }
+                let meta_path = volume_dir(&name).join("meta.json");
+                let new = !volume_dir(&name).exists();
                 let disk = self.volume_disk(&name).map_err(|e| (500, e))?;
+                let mut meta: Value = std::fs::read(&meta_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({ "Labels": {} }));
                 // Made by mounting it (`docker run -v name:/data`): made by
-                // whoever made the container.
-                let meta = volume_dir(&name).join("meta.json");
-                if !meta.exists() {
-                    let by = self.inner.lock().unwrap().containers.get(id).and_then(|c| c.created_by.as_ref().map(Origin::to_json));
-                    write_json(&meta, &json!({ "Labels": {}, "CreatedBy": by }));
+                // whoever made the container. One that was there already,
+                // from before makers were kept, stays made by no one.
+                if new && meta.get("CreatedBy").is_none() {
+                    meta["CreatedBy"] = self.inner.lock().unwrap().containers.get(id).and_then(|c| c.created_by.as_ref().map(Origin::to_json)).unwrap_or(Value::Null);
                 }
+                // In use from now: the clean-up rules count unused time
+                // from the last start, however short the run.
+                meta["LastUsed"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+                write_json(&meta_path, &meta);
                 found.volumes.push(json!({ "disk": disk, "guest": target, "ro": read_only }));
                 found.names.push(name);
                 continue;
@@ -4405,9 +4411,10 @@ impl Api {
         Some((images, cache))
     }
 
-    /// The volumes, who made each and how long none has used it. That a
-    /// volume became unused is written down when first seen, so it lasts
-    /// across restarts; a volume back in use loses it.
+    /// The volumes, who made each and how long none has used it: since the
+    /// later of its last start (`LastUsed`, written as a container mounts
+    /// it) and the moment it was first seen with no container referring to
+    /// it (`UnusedSince`, kept across restarts, dropped once one does).
     fn volume_facts(&self) -> Vec<rules::VolumeFacts> {
         let used: Vec<String> = {
             let inner = self.inner.lock().unwrap();
@@ -4438,7 +4445,10 @@ impl Api {
             }
             facts.push(rules::VolumeFacts {
                 created_by: meta["CreatedBy"]["Agent"]["Name"].as_str().map(String::from),
-                unused_for: (!in_use).then(|| Duration::from_secs(now.saturating_sub(since.unwrap_or(now)))),
+                unused_for: (!in_use).then(|| {
+                    let last = since.unwrap_or(now).max(meta["LastUsed"].as_u64().unwrap_or(0));
+                    Duration::from_secs(now.saturating_sub(last))
+                }),
                 bytes: v["UsageData"]["Size"].as_u64().unwrap_or(0),
                 keep: meta["Labels"]["dev.portal.keep"] == "true",
                 name,
@@ -4467,7 +4477,9 @@ impl Api {
         let with_idle = rules.rules.iter().any(|r| matches!(r.when, rules::When::Idle(_)));
         let containers = self.container_facts(with_idle);
         let wants_images = rules.rules.iter().any(|r| matches!(r.target, rules::Target::Images(_) | rules::Target::BuildCache { .. }));
-        let volumes = if rules.rules.iter().any(|r| r.enabled && matches!(r.target, rules::Target::Volumes { .. })) { self.volume_facts() } else { Vec::new() };
+        // Kept current whether or not a volume rule is on, so turning one
+        // on never acts on an old record.
+        let volumes = self.volume_facts();
         let (found, cache, checked) = match (images && wants_images).then(|| self.image_facts()).flatten() {
             Some((found, cache)) => (found, cache, true),
             None => (Vec::new(), None, false),
