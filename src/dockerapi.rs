@@ -131,7 +131,40 @@ impl Log {
     /// Write output from position `from` on, as Docker's multiplexed stream
     /// (or raw for terminals). With `follow`, keeps going until the process
     /// ends or the reader goes away.
-    fn stream(&self, mut from: usize, follow: bool, raw: bool, kinds: (bool, bool), mut out: impl Write) {
+    fn stream(&self, from: usize, follow: bool, raw: bool, kinds: (bool, bool), out: impl Write) {
+        self.stream_at((from, 0), follow, raw, kinds, out)
+    }
+
+    /// Where the last `lines` lines of the chosen streams start: a chunk,
+    /// and how far into it. A last line with no newline yet counts, as with
+    /// Docker; an empty stream, or one with fewer lines, starts at the top.
+    fn tail(&self, lines: usize, kinds: (bool, bool)) -> (usize, usize) {
+        let g = self.chunks.lock().unwrap();
+        if lines == 0 {
+            return (g.0.len(), 0);
+        }
+        let wanted = |kind: u8| if kind == proto::STDERR { kinds.1 } else { kinds.0 };
+        let mut seen = 0;
+        // The newline ending the very last line does not start another.
+        let mut last = true;
+        for (i, (_, data)) in g.0.iter().enumerate().rev().filter(|(_, (kind, _))| wanted(*kind)) {
+            for (at, &byte) in data.iter().enumerate().rev() {
+                if std::mem::take(&mut last) && byte == b'\n' {
+                    continue;
+                }
+                if byte == b'\n' {
+                    seen += 1;
+                    if seen == lines {
+                        return (i, at + 1);
+                    }
+                }
+            }
+        }
+        (0, 0)
+    }
+
+    /// `stream`, from a point inside a chunk (see `tail`).
+    fn stream_at(&self, (mut from, mut skip): (usize, usize), follow: bool, raw: bool, kinds: (bool, bool), mut out: impl Write) {
         loop {
             let batch: Vec<(u8, Vec<u8>)> = {
                 let mut g = self.chunks.lock().unwrap();
@@ -144,7 +177,9 @@ impl Log {
                 g.0[from..].to_vec()
             };
             from += batch.len();
-            for (kind, data) in batch {
+            for (kind, mut data) in batch {
+                // A tail may start partway into the first chunk.
+                data.drain(..std::mem::take(&mut skip).min(data.len()));
                 let stream = if kind == proto::STDERR { 2u8 } else { 1u8 };
                 if data.is_empty() || (stream == 1 && !kinds.0) || (stream == 2 && !kinds.1) {
                     continue;
@@ -3991,8 +4026,14 @@ impl Api {
                         let inner = self.inner.lock().unwrap();
                         (inner.containers[&id].log.clone(), inner.containers[&id].body["Tty"].as_bool() == Some(true))
                     };
+                    let kinds = (flag("stdout"), flag("stderr"));
+                    // `--tail N`: the last N lines; "all", or none given, is everything.
+                    let start = match req.query.get("tail").map(String::as_str).filter(|t| *t != "all").map(str::parse::<i64>) {
+                        Some(Ok(lines)) if lines >= 0 => log.tail(lines as usize, kinds),
+                        _ => (0, 0),
+                    };
                     if respond_stream(reader.get_ref(), false, "application/vnd.docker.multiplexed-stream") {
-                        log.stream(0, flag("follow"), tty, (flag("stdout"), flag("stderr")), reader.get_ref());
+                        log.stream_at(start, flag("follow"), tty, kinds, reader.get_ref());
                     }
                     return (Done::Closed, None);
                 }
@@ -4642,5 +4683,35 @@ mod tests {
         for platform in ["linux/arm/v7", "linux/386", "linux/s390x", "windows/amd64"] {
             assert!(arch_of(platform).is_err(), "{platform}");
         }
+    }
+
+    /// `--tail`: lines counted across the chosen streams, from inside a
+    /// chunk, with a last line that has no newline yet counting as one.
+    #[test]
+    fn tail_counts_lines_across_chunks() {
+        use super::{proto, Log};
+        let log = Log::default();
+        for (kind, text) in [(proto::STDOUT, "a\nb"), (proto::STDOUT, "\nc\n"), (proto::STDERR, "x\n"), (proto::STDOUT, "d\ne")] {
+            log.push(kind, text.as_bytes());
+        }
+        let shown = |lines: usize, kinds: (bool, bool)| {
+            let mut out = Vec::new();
+            log.stream_at(log.tail(lines, kinds), false, true, kinds, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let both = (true, true);
+        assert_eq!(shown(1, both), "e");
+        assert_eq!(shown(2, both), "d\ne");
+        assert_eq!(shown(3, both), "x\nd\ne");
+        assert_eq!(shown(4, both), "c\nx\nd\ne");
+        assert_eq!(shown(5, both), "b\nc\nx\nd\ne");
+        assert_eq!(shown(99, both), "a\nb\nc\nx\nd\ne");
+        assert_eq!(shown(0, both), "");
+        assert_eq!(shown(3, (true, false)), "c\nd\ne");
+        assert_eq!(shown(1, (false, true)), "x\n");
+        // A last line that ends with its newline is still one line.
+        log.push(proto::STDOUT, b"\n");
+        assert_eq!(shown(1, both), "e\n");
+        assert_eq!(shown(2, both), "d\ne\n");
     }
 }

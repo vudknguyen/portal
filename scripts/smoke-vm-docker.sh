@@ -45,6 +45,10 @@ docker network rm portal-smoke-net >/dev/null 2>&1
 docker stop -t 2 portal-smoke-web >/dev/null 2>&1
 check "stop ends the container with SIGTERM" "exited 143" "$(docker inspect portal-smoke-web --format '{{.State.Status}} {{.State.ExitCode}}' 2>/dev/null)"
 check "logs are kept after exit" 0 "$(docker logs portal-smoke-web >/dev/null 2>&1; echo $?)"
+docker run --name portal-smoke-tail $img sh -c 'for i in 1 2 3 4 5; do echo line$i; done; sleep 0.3; echo oops >&2; sleep 0.3; printf last' >/dev/null 2>&1
+check "logs --tail shows the last lines of both streams" "oops last" "$(docker logs --tail 2 portal-smoke-tail 2>&1 | tr '\n' ' ')"
+check "logs --tail 0 shows nothing, and all shows everything" "0 7" "$(docker logs --tail 0 portal-smoke-tail 2>&1 | wc -c | tr -d ' ') $(docker logs --tail all portal-smoke-tail 2>&1 | grep -c .)"
+docker rm portal-smoke-tail >/dev/null 2>&1
 docker rm portal-smoke-web >/dev/null 2>&1
 check "localhost port released after stop" "" "$(curl -s -m 2 http://127.0.0.1:18473/)"
 
