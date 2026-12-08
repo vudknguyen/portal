@@ -167,10 +167,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
                 // With no sandboxes left the daemon has nothing to do, and
                 // its warm VMs only hold memory, so it stops too. It starts
-                // again on demand. It exits without replying.
-                let list = client::request(&json!({ "op": "list" }))?;
-                if list["sandboxes"].as_array().is_some_and(|s| s.is_empty()) {
-                    let _ = client::request(&json!({ "op": "shutdown" }));
+                // again on demand. It exits without replying. The containers'
+                // VMs go away just after they stop: give them a few seconds.
+                for _ in 0..50 {
+                    let list = client::request(&json!({ "op": "list" }))?;
+                    if list["sandboxes"].as_array().is_some_and(|s| s.is_empty()) {
+                        let _ = client::request(&json!({ "op": "shutdown" }));
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             }
             let _ = std::fs::remove_file(id_file());
