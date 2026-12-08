@@ -557,7 +557,7 @@ final class LogStream {
     /// Told, once, whether the log has more than is shown.
     var onEarlier: ((Bool) -> Void)?
 
-    private static let escapes = try! NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]")
+    static let escapes = try! NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]")
 
     func start(_ docker: Docker, container: String) {
         Thread { [self] in

@@ -50,11 +50,41 @@ type Reply = Result<(u16, Value), Fail>;
 /// A container's output, kept for `logs` and streamed to `attach`.
 #[derive(Default)]
 struct Log {
-    /// (stream kind, bytes) in arrival order, and whether the process ended.
-    chunks: Mutex<(Vec<(u8, Vec<u8>)>, bool, usize)>,
+    /// (stream kind, when it arrived in nanoseconds since 1970, bytes) in
+    /// arrival order, and whether the process ended. A time of 0 is not
+    /// known (output kept by a Portal that did not record times).
+    chunks: Mutex<(Vec<(u8, u64, Vec<u8>)>, bool, usize)>,
     changed: Condvar,
-    /// The same output on disk, as frames of kind, length (u32 LE), bytes.
+    /// The same output on disk, as frames of kind, length (u32 LE) and
+    /// bytes; a kind with its top bit set (`TIMED`) has the time (u64 LE)
+    /// between length and bytes.
     file: Mutex<Option<(PathBuf, File)>>,
+}
+
+/// On disk, a log frame's kind has this bit when the frame carries its time.
+const TIMED: u8 = 0x80;
+
+/// Which part of a log to show, beyond where it starts: Docker's
+/// `timestamps`, `since` and `until` (nanoseconds since 1970).
+#[derive(Clone, Copy, Default)]
+struct Window {
+    timestamps: bool,
+    since: u64,
+    until: Option<u64>,
+}
+
+/// Docker's time arguments: seconds since 1970, with an optional fraction
+/// ("1733650000.5"), as nanoseconds.
+fn unix_nanos(text: &str) -> Option<u64> {
+    let (secs, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let secs: u64 = secs.parse().ok()?;
+    let digits: String = fraction.chars().take(9).collect();
+    let nanos: u64 = if digits.is_empty() { 0 } else { format!("{digits:0<9}").parse().ok()? };
+    Some(secs * 1_000_000_000 + nanos)
+}
+
+fn now_nanos() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// How much of a container's output is kept, in memory and on disk.
@@ -68,10 +98,17 @@ impl Log {
         let mut rest = &old[..];
         while let Some((head, tail)) = rest.split_first_chunk::<5>() {
             let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            let (time, tail) = match head[0] & TIMED {
+                0 => (0, tail),
+                _ => match tail.split_first_chunk::<8>() {
+                    Some((time, tail)) => (u64::from_le_bytes(*time), tail),
+                    None => break,
+                },
+            };
             if len > tail.len() {
                 break; // a frame cut short by a crash
             }
-            log.push(head[0], &tail[..len]);
+            log.keep(head[0] & !TIMED, time, &tail[..len]);
             rest = &tail[len..];
         }
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
@@ -88,11 +125,9 @@ impl Log {
         if f.metadata().map_or(0, |m| m.len()) < 4 * LOG_KEPT as u64 {
             return;
         }
-        let mut bytes = Vec::with_capacity(g.2 + 5 * g.0.len());
-        for (kind, data) in g.0.iter().filter(|(_, d)| !d.is_empty()) {
-            bytes.push(*kind);
-            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(data);
+        let mut bytes = Vec::with_capacity(g.2 + 13 * g.0.len());
+        for (kind, time, data) in g.0.iter().filter(|(_, _, d)| !d.is_empty()) {
+            bytes.extend_from_slice(&Log::frame(*kind, *time, data));
         }
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &*path)).is_ok() {
@@ -102,22 +137,37 @@ impl Log {
         }
     }
 
-    fn push(&self, kind: u8, data: &[u8]) {
-        let mut g = self.chunks.lock().unwrap();
-        if let Some((_, file)) = self.file.lock().unwrap().as_mut() {
-            let mut frame = Vec::with_capacity(data.len() + 5);
-            frame.push(kind);
-            frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            frame.extend_from_slice(data);
-            let _ = file.write_all(&frame);
+    /// A frame as the file holds it.
+    fn frame(kind: u8, time: u64, data: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(data.len() + 13);
+        frame.push(if time == 0 { kind } else { kind | TIMED });
+        frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        if time != 0 {
+            frame.extend_from_slice(&time.to_le_bytes());
         }
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    /// New output, arriving now: kept, and written to the file.
+    fn push(&self, kind: u8, data: &[u8]) {
+        let time = now_nanos();
+        if let Some((_, file)) = self.file.lock().unwrap().as_mut() {
+            let _ = file.write_all(&Log::frame(kind, time, data));
+        }
+        self.keep(kind, time, data);
+    }
+
+    /// Output kept in memory only (read back from the file, or new).
+    fn keep(&self, kind: u8, time: u64, data: &[u8]) {
+        let mut g = self.chunks.lock().unwrap();
         g.2 += data.len();
-        g.0.push((kind, data.to_vec()));
+        g.0.push((kind, time, data.to_vec()));
         // Bound memory: forget the oldest output, keeping positions stable.
         let mut i = 0;
         while g.2 > LOG_KEPT && i < g.0.len() {
-            g.2 -= g.0[i].1.len();
-            g.0[i].1 = Vec::new();
+            g.2 -= g.0[i].2.len();
+            g.0[i].2 = Vec::new();
             i += 1;
         }
         self.changed.notify_all();
@@ -132,7 +182,7 @@ impl Log {
     /// (or raw for terminals). With `follow`, keeps going until the process
     /// ends or the reader goes away.
     fn stream(&self, from: usize, follow: bool, raw: bool, kinds: (bool, bool), out: impl Write) {
-        self.stream_at((from, 0), follow, raw, kinds, out)
+        self.stream_at((from, 0), follow, raw, kinds, Window::default(), out)
     }
 
     /// Where the last `lines` lines of the chosen streams start: a chunk,
@@ -147,7 +197,7 @@ impl Log {
         let mut seen = 0;
         // The newline ending the very last line does not start another.
         let mut last = true;
-        for (i, (_, data)) in g.0.iter().enumerate().rev().filter(|(_, (kind, _))| wanted(*kind)) {
+        for (i, (_, _, data)) in g.0.iter().enumerate().rev().filter(|(_, (kind, _, _))| wanted(*kind)) {
             for (at, &byte) in data.iter().enumerate().rev() {
                 if std::mem::take(&mut last) && byte == b'\n' {
                     continue;
@@ -163,10 +213,13 @@ impl Log {
         (0, 0)
     }
 
-    /// `stream`, from a point inside a chunk (see `tail`).
-    fn stream_at(&self, (mut from, mut skip): (usize, usize), follow: bool, raw: bool, kinds: (bool, bool), mut out: impl Write) {
+    /// `stream`, from a point inside a chunk (see `tail`), and only what
+    /// arrived in `window`, each line led by its time if asked.
+    fn stream_at(&self, (mut from, mut skip): (usize, usize), follow: bool, raw: bool, kinds: (bool, bool), window: Window, mut out: impl Write) {
+        // Whether each stream (stdout, stderr) is at the start of a line.
+        let mut line_start = [true, true];
         loop {
-            let batch: Vec<(u8, Vec<u8>)> = {
+            let batch: Vec<(u8, u64, Vec<u8>)> = {
                 let mut g = self.chunks.lock().unwrap();
                 while follow && g.0.len() <= from && !g.1 {
                     g = self.changed.wait(g).unwrap();
@@ -177,12 +230,29 @@ impl Log {
                 g.0[from..].to_vec()
             };
             from += batch.len();
-            for (kind, mut data) in batch {
+            for (kind, time, mut data) in batch {
                 // A tail may start partway into the first chunk.
                 data.drain(..std::mem::take(&mut skip).min(data.len()));
                 let stream = if kind == proto::STDERR { 2u8 } else { 1u8 };
-                if data.is_empty() || (stream == 1 && !kinds.0) || (stream == 2 && !kinds.1) {
+                if data.is_empty() || (stream == 1 && !kinds.0) || (stream == 2 && !kinds.1) || time < window.since {
                     continue;
+                }
+                if window.until.is_some_and(|until| time > until) {
+                    let _ = out.flush();
+                    return;
+                }
+                if window.timestamps {
+                    // Docker's form: RFC 3339 with nanoseconds, then a space.
+                    let stamp = rfc3339(UNIX_EPOCH + Duration::from_nanos(time)) + " ";
+                    let at_start = &mut line_start[usize::from(stream - 1)];
+                    let mut stamped = Vec::with_capacity(data.len() + stamp.len());
+                    for byte in data {
+                        if std::mem::replace(at_start, byte == b'\n') {
+                            stamped.extend_from_slice(stamp.as_bytes());
+                        }
+                        stamped.push(byte);
+                    }
+                    data = stamped;
                 }
                 let mut frame = Vec::with_capacity(data.len() + 8);
                 if !raw {
@@ -4340,8 +4410,12 @@ impl Api {
                         Some(Ok(lines)) if lines >= 0 => log.tail(lines as usize, kinds),
                         _ => (0, 0),
                     };
+                    // `-t`, `--since` and `--until` (the CLI sends times as
+                    // seconds since 1970; 0 means none).
+                    let time = |name: &str| req.query.get(name).and_then(|t| unix_nanos(t)).filter(|t| *t > 0);
+                    let window = Window { timestamps: flag("timestamps"), since: time("since").unwrap_or(0), until: time("until") };
                     if respond_stream(reader.get_ref(), false, "application/vnd.docker.multiplexed-stream") {
-                        log.stream_at(start, flag("follow"), tty, kinds, reader.get_ref());
+                        log.stream_at(start, flag("follow"), tty, kinds, window, reader.get_ref());
                     }
                     return (Done::Closed, None);
                 }
@@ -5005,7 +5079,7 @@ mod tests {
         }
         let shown = |lines: usize, kinds: (bool, bool)| {
             let mut out = Vec::new();
-            log.stream_at(log.tail(lines, kinds), false, true, kinds, &mut out);
+            log.stream_at(log.tail(lines, kinds), false, true, kinds, super::Window::default(), &mut out);
             String::from_utf8(out).unwrap()
         };
         let both = (true, true);
@@ -5022,5 +5096,41 @@ mod tests {
         log.push(proto::STDOUT, b"\n");
         assert_eq!(shown(1, both), "e\n");
         assert_eq!(shown(2, both), "d\ne\n");
+    }
+
+    /// `-t`, `--since` and `--until`, and times kept in the file.
+    #[test]
+    fn times_are_kept_and_shown() {
+        use super::{proto, Log, Window};
+        let log = Log::default();
+        log.keep(proto::STDOUT, 1_000_000_000, b"a\nb");
+        log.keep(proto::STDOUT, 2_000_000_000, b"c\n");
+        log.keep(proto::STDERR, 3_000_000_000, b"x\n");
+        let shown = |window: Window| {
+            let mut out = Vec::new();
+            log.stream_at((0, 0), false, true, (true, true), window, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let t = |s: u64| format!("1970-01-01T00:00:0{s}.000000000Z");
+        // A line that runs over two chunks takes the time of its start.
+        assert_eq!(shown(Window { timestamps: true, ..Window::default() }), format!("{} a\n{} bc\n{} x\n", t(1), t(1), t(3)));
+        assert_eq!(shown(Window { since: 2_000_000_000, ..Window::default() }), "c\nx\n");
+        assert_eq!(shown(Window { until: Some(2_000_000_000), ..Window::default() }), "a\nbc\n");
+        assert_eq!(super::unix_nanos("2.5"), Some(2_500_000_000));
+        assert_eq!(super::unix_nanos("7"), Some(7_000_000_000));
+
+        // Written with times, read back with them; old frames have none.
+        let dir = std::env::temp_dir().join(format!("portal-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let mut old = vec![proto::STDOUT];
+        old.extend_from_slice(&3u32.to_le_bytes());
+        old.extend_from_slice(b"old");
+        old.extend_from_slice(&Log::frame(proto::STDERR, 5_000_000_000, b"new"));
+        std::fs::write(&path, &old).unwrap();
+        let read = Log::open(path);
+        let chunks = read.chunks.lock().unwrap().0.clone();
+        assert_eq!(chunks, vec![(proto::STDOUT, 0, b"old".to_vec()), (proto::STDERR, 5_000_000_000, b"new".to_vec())]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -560,8 +560,8 @@ struct StackDetail: View {
     @Environment(Store.self) private var store
     let stack: String
     let select: (String) -> Void
-    /// PORTAL_TAB=service opens the other view first, for snapshots.
-    @State private var view = ProcessInfo.processInfo.environment["PORTAL_TAB"] == "service" ? "service" : "network"
+    /// PORTAL_TAB=service or logs opens that view first, for snapshots.
+    @State private var view = ProcessInfo.processInfo.environment["PORTAL_TAB"].flatMap { ["service", "logs"].contains($0) ? $0 : nil } ?? "network"
     /// The container "By service" is about.
     @State private var focus: String?
 
@@ -582,6 +582,7 @@ struct StackDetail: View {
                 Picker("", selection: $view) {
                     Text("By network").tag("network")
                     Text("By service").tag("service")
+                    Text("Logs").tag("logs")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -591,6 +592,9 @@ struct StackDetail: View {
             .padding(.vertical, 10)
             Divider()
             StackOrigin(members: members)
+            if view == "logs" {
+                StackLogs(docker: store.docker, members: members)
+            } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     // Containers from outside the stack that sit on its networks belong in the picture.
@@ -609,6 +613,7 @@ struct StackDetail: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: .textBackgroundColor))
+            }
         }
         // For the networks' address ranges.
         .onAppear { store.loadNetworks() }
@@ -926,6 +931,9 @@ final class TextPaneView: NSScrollView {
         text.autoresizingMask = [.width]
         text.isVerticallyResizable = true
         text.textContainer?.widthTracksTextView = true
+        // ⌘F searches what it shows.
+        text.usesFindBar = true
+        text.isIncrementalSearchingEnabled = true
         documentView = text
         hasVerticalScroller = true
         drawsBackground = true
@@ -935,6 +943,24 @@ final class TextPaneView: NSScrollView {
 
     private var attributes: [NSAttributedString.Key: Any] {
         [.font: text.font as Any, .foregroundColor: NSColor.labelColor]
+    }
+
+    /// Coloured text, shown from the end (the latest lines).
+    func setAttributed(_ string: NSAttributedString) {
+        text.textStorage?.setAttributedString(string)
+        text.scrollToEndOfDocument(nil)
+    }
+
+    /// Coloured text added at the end; see `append`.
+    func appendAttributed(_ string: NSAttributedString) {
+        guard let storage = text.textStorage else { return }
+        let atEnd = contentView.bounds.maxY >= text.frame.height - 40
+        storage.append(string)
+        let limit = 1_500_000
+        if storage.length > limit {
+            storage.deleteCharacters(in: NSRange(location: 0, length: storage.length - limit * 2 / 3))
+        }
+        if atEnd { text.scrollToEndOfDocument(nil) }
     }
 
     func set(_ string: String) {
