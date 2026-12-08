@@ -855,6 +855,16 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
                 false => Ok(Vec::new()),
             }
         }
+        // /dev/shm at the size Docker gives it (--shm-size, else 64 MB).
+        Some("shm") => {
+            let size: u64 = words.next().and_then(|w| w.parse().ok()).ok_or("shm <bytes>")?;
+            let flags = libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+            let data = cstr(&format!("mode=1777,size={size}"));
+            match unsafe { libc::mount(std::ptr::null(), c"/dev/shm".as_ptr(), std::ptr::null(), flags, data.as_ptr().cast()) } {
+                0 => Ok(Vec::new()),
+                _ => Err(format!("shm: {}", std::io::Error::last_os_error())),
+            }
+        }
         Some("hostname") => {
             let name = words.next().unwrap_or("");
             match unsafe { libc::sethostname(name.as_ptr() as *const _, name.len()) } {

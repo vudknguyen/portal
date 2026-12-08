@@ -194,6 +194,8 @@ struct Plan {
     readonly: bool,
     memory: Option<u64>,
     cpus: Option<u64>,
+    /// /dev/shm's size in bytes; None leaves it to whatever is mounted there.
+    shm: Option<u64>,
 }
 
 impl Plan {
@@ -225,6 +227,7 @@ impl Plan {
                 "tmpfs" => plan.mounts.push(Mount::Tmpfs { target: path(words.get(1))? }),
                 "readonly" => plan.readonly = true,
                 "memory" => plan.memory = words.get(1).and_then(|w| w.parse().ok()),
+                "shm" => plan.shm = words.get(1).and_then(|w| w.parse().ok()),
                 "cpus" => plan.cpus = words.get(1).and_then(|w| w.parse().ok()),
                 "" => {}
                 other => return Err(format!("unknown plan line: {other}")),
@@ -838,7 +841,9 @@ fn build(plan: &Plan) -> Result<(), String> {
         let _ = std::fs::create_dir_all(sub);
     }
     mount("devpts", "/dev/pts", "devpts", libc::MS_NOSUID | libc::MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620,gid=5")?;
-    mount("shm", "/dev/shm", "tmpfs", quiet, "mode=1777,size=65536k")?;
+    // Docker's: --shm-size, else 64 MB.
+    let shm = plan.shm.unwrap_or(64 << 20);
+    mount("shm", "/dev/shm", "tmpfs", quiet, &format!("mode=1777,size={shm}"))?;
     let _ = mount("mqueue", "/dev/mqueue", "mqueue", quiet, "");
     for (link, target) in [("ptmx", "pts/ptmx"), ("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
         let _ = symlink(target, format!("/dev/{link}"));

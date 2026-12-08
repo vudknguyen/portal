@@ -259,6 +259,12 @@ check "/dev has only the usual devices" "core fd full mqueue null ptmx pts rando
 check "--device adds one, at the path asked for" "a,e5" "$(docker run --rm --device /dev/fuse:/dev/myfuse $img stat -c '%t,%T' /dev/myfuse 2>/dev/null)"
 check "a privileged container sees the VM's devices" 1 "$(docker run --rm --privileged $img ls /dev 2>/dev/null | grep -c '^vda$')"
 check "a terminal still works" 1 "$(script -q /dev/null docker run --rm -t $img tty </dev/null 2>/dev/null | grep -c '/dev/pts/')"
+check "/dev/shm is 64 MB, as with Docker" 65536 "$(docker run --rm $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
+check "--shm-size sets it" 32768 "$(docker run --rm --shm-size 32m $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
+printf 'services:\n  s:\n    image: %s\n    shm_size: 16m\n    command: sleep 120\n' "$img" > "$work/shm.yaml"
+docker compose -p portal-smoke-shm -f "$work/shm.yaml" up -d >/dev/null 2>&1
+check "and shm_size in a stack" 16384 "$(docker compose -p portal-smoke-shm -f "$work/shm.yaml" exec -T s df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
+docker compose -p portal-smoke-shm -f "$work/shm.yaml" down -t 1 >/dev/null 2>&1
 
 # A stopped container's files, through a VM booted for the copy; /tmp is
 # on its root disk, as with Docker, so what was left there is kept.

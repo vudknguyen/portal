@@ -1276,6 +1276,17 @@ fn shareable() -> u64 {
         .fold(0u64, |bits, name| bits | 1 << CAPABILITIES.iter().position(|c| c == name).unwrap())
 }
 
+/// The size of a container's /dev/shm, as Docker gives it: --shm-size, else
+/// 64 MB. None when the container mounts something of its own there.
+fn shm_size(body: &Value) -> Option<u64> {
+    let host_config = &body["HostConfig"];
+    let at_shm = |target: &str| target.trim_end_matches('/') == "/dev/shm";
+    let own = host_config["Tmpfs"].as_object().is_some_and(|tmpfs| tmpfs.keys().any(|k| at_shm(k)))
+        || host_config["Binds"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|bind| bind.split(':').nth(1).is_some_and(at_shm))
+        || host_config["Mounts"].as_array().into_iter().flatten().any(|m| m["Target"].as_str().is_some_and(at_shm));
+    (!own).then(|| host_config["ShmSize"].as_u64().filter(|size| *size > 0).unwrap_or(64 << 20))
+}
+
 /// The /dev a container's VM gives it, for the daemon: None (the VM's
 /// whole /dev) for a privileged container, else the devices it asked for
 /// (`--device`), each from the VM's /dev to its path in the container.
@@ -1764,6 +1775,9 @@ impl Api {
             (500, why)
         };
         let _ = client::control(&sandbox, &format!("hostname {hostname}"));
+        if let Some(size) = shm_size(&body) {
+            client::control(&sandbox, &format!("shm {size}")).map_err(|e| abandon(e))?;
+        }
         let gateway = match network {
             true => client::control_reply(&sandbox, "gateway").map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default(),
             false => String::new(),
@@ -2177,6 +2191,9 @@ impl Api {
             return Err((400, "invalid host name".into()));
         }
         let mut plan = format!("cell-start\t{cell}\ndisk\t{}\nindex\t{}\nhostname\t{hostname}\n", link_in(&disk, &format!("{cell}.img"))?, pod.index);
+        if let Some(size) = shm_size(body) {
+            plan += &format!("shm\t{size}\n");
+        }
         for link in links {
             let device = pod.segments.iter().position(|segment| *segment == link.segment).ok_or((500, format!("the stack's VM is not on {}", link.network)))?;
             // VLAN n on the trunk, eth1 (see `switch`).
