@@ -334,7 +334,23 @@ fn loop_attach(file: &str) -> Result<(String, File), String> {
     const LOOP_SET_DIRECT_IO: libc::c_ulong = 0x4C08;
     const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
     const LO_FLAGS_AUTOCLEAR: u32 = 4;
-    let backing = File::options().read(true).write(true).open(file).map_err(|e| format!("{file}: {e}"))?;
+    // The same disk, attached again soon after its last user let it go (a
+    // container of the stack restarted): the Mac refuses to open it for
+    // writing ("Permission denied") until it has heard that the old handle
+    // closed, which the shared folder tells it in its own time. Wait that
+    // out, for up to three seconds.
+    let open = || File::options().read(true).write(true).open(file);
+    let mut backing = open();
+    for _ in 0..300 {
+        match &backing {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                backing = open();
+            }
+            _ => break,
+        }
+    }
+    let backing = backing.map_err(|e| format!("{file}: {e}"))?;
     let control = File::options().read(true).write(true).open("/dev/loop-control").map_err(|e| format!("loop-control: {e}"))?;
     for _ in 0..16 {
         let n = unsafe { libc::ioctl(control.as_raw_fd(), LOOP_CTL_GET_FREE as _) };

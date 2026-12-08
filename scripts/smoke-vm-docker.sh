@@ -102,6 +102,7 @@ web_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{e
 web_net=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)
 check "compose: a service on another network cannot reach it" "blocked" "$(in_stack loner wget -T 2 -q -O - "http://$web_ip:8080/" || echo blocked)"
 check "compose: a container outside the stack reaches it on its network" "served-by-web" "$(docker run --rm --network "$web_net" $img wget -T 5 -q -O - http://web:8080/ 2>/dev/null)"
+check "compose: one service restarts on its own, twice" "back back" "$(for n in 1 2; do (cd "$work" && docker compose restart loner >/dev/null 2>&1); in_stack loner echo back; done | tr '\n' ' ' | sed 's/ $//')"
 # An idle stack sleeps, and wakes for whoever uses it.
 project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)
 stack_sleep() { curl -s -o /dev/null --unix-socket "${DOCKER_HOST#unix://}" -X POST "http://localhost/portal/stacks/$project/sleep"; }
