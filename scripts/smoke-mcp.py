@@ -6,6 +6,11 @@ import os
 import subprocess
 import sys
 
+# Run against the suites' own Portal home (see scripts/test-home.sh).
+if "PORTAL_HOME" not in os.environ:
+    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    os.execvp("sh", ["sh", "-c", '. scripts/test-home.sh && exec python3 "$0" "$@"', os.path.abspath(__file__)] + sys.argv[1:])
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORTAL = os.path.join(ROOT, "target/release/portal")
 fails = 0

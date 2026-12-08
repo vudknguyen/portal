@@ -4,6 +4,7 @@
 # Docker settings folder (DOCKER_CONFIG), so your own contexts are not
 # touched. Portal is left running or stopped, as it was found.
 cd "$(dirname "$0")/.."
+. scripts/test-home.sh
 P=target/release/portal
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi; }

@@ -4,6 +4,7 @@
 # not (a clean one stops the containers; after any other they run on). Needs the `docker` image and internet access for the first pull. Only
 # DOCKER_HOST for this script is changed; your Docker contexts are not.
 cd "$(dirname "$0")/.."
+. scripts/test-home.sh
 P="$PWD/target/release/portal"
 home="${PORTAL_HOME:-$HOME/.portal}"
 fails=0
@@ -49,9 +50,9 @@ check "names are still taken" 1 "$(docker create --name portal-keep $img true 2>
 # has the details).
 docker run -d --name portal-crash $img sh -c 'echo saved > /f; sync; sleep 300' >/dev/null 2>&1
 sleep 1
-pkill -9 -f "$P daemon" 2>/dev/null
+pkill -9 -f "$P daemon home=$home( |\$)" 2>/dev/null
 sleep 2
-check "a container's VM outlives a dead daemon, and nothing else does" 1 "$(pgrep -f "$P runner" | wc -l | tr -d ' ')"
+check "a container's VM outlives a dead daemon, and nothing else does" 1 "$(pgrep -f "$P runner .*$home(/| |\$)" | wc -l | tr -d ' ')"
 eval "$($P docker up)"
 check "the container is still running" "running 0" "$(state portal-crash)"
 check "with its files" "saved" "$(docker exec portal-crash cat /f 2>/dev/null)"

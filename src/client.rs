@@ -26,6 +26,9 @@ fn connect_daemon() -> Result<UnixStream, String> {
         .map_err(|e| e.to_string())?;
     Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
         .arg("daemon")
+        // Not read: it says, in a process list, which home this daemon is
+        // for, as two can run at once (the usual one and a test suite's).
+        .arg(format!("home={}", paths::home().display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)

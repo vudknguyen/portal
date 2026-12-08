@@ -206,5 +206,9 @@ The `scripts/smoke*.sh` suites drive the real thing end to end:
 - `smoke-k8s.sh`: k3s;
 - and others for disks, restarts and the context.
 
-They run against the live `~/.portal`, stop Portal's Docker service when
-they finish, and only touch containers and volumes named `portal-smoke-*`.
+They run against a Portal home of their own, `~/.portal-test`
+(`scripts/test-home.sh`), with its own daemon and Docker settings, so they
+can run while Portal is in use: they never see or stop what is in
+`~/.portal`. A daemon outside the usual home takes its VMs' MAC
+addresses from a block of its own, so the two never clash on the Mac's
+NAT network.

@@ -5,6 +5,7 @@
 # (scripts/mk-containers-image.sh), docker, and internet access for pulls.
 # Only DOCKER_HOST for this script is changed; your Docker contexts are not.
 cd "$(dirname "$0")/.."
+. scripts/test-home.sh
 P="$PWD/target/release/portal"
 fails=0
 check() { # check <name> <expected> <actual>

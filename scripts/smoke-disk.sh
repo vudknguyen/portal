@@ -2,6 +2,7 @@
 # End-to-end checks for disk images, fork, snapshot and NAT networking.
 # Needs the alpine image: scripts/mk-image.sh alpine
 cd "$(dirname "$0")/.."
+. scripts/test-home.sh
 P=target/release/portal
 fails=0
 check() { # check <name> <expected> <actual>

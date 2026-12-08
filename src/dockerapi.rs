@@ -3434,7 +3434,8 @@ fn remote_volume(remote: &Remote, sandbox: &str) -> Result<(), String> {
     // goes away leaves behind: the mount lasts as long as both VMs do.
     use std::os::unix::process::CommandExt;
     let mut join = std::process::Command::new(std::env::current_exe().map_err(|e| why(e.to_string()))?);
-    join.arg("pipe").stdin(OwnedFd::from(mounting)).stdout(OwnedFd::from(serving)).stderr(std::process::Stdio::null());
+    // The home in its arguments says, in a process list, whose it is.
+    join.arg("pipe").arg(format!("home={}", crate::paths::home().display())).stdin(OwnedFd::from(mounting)).stdout(OwnedFd::from(serving)).stderr(std::process::Stdio::null());
     unsafe {
         join.pre_exec(|| {
             libc::setsid();

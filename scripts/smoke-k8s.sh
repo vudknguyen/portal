@@ -4,6 +4,7 @@
 # for the pulls. Takes a few minutes. Only DOCKER_HOST and KUBECONFIG for
 # this script are set; your Docker contexts and kubeconfig are not touched.
 cd "$(dirname "$0")/.."
+. scripts/test-home.sh
 P="$PWD/target/release/portal"
 fails=0
 check() { # check <name> <expected> <actual>
@@ -73,10 +74,10 @@ kubectl rollout status deploy/web --timeout=180s >/dev/null 2>&1; check "a 3-rep
 kubectl wait --for=condition=complete job/client --timeout=180s >/dev/null 2>&1; check "a job completes" 0 $?
 check "pods reach a service by name, a claimed volume, and the internet" "hello from kubernetes 1" "$(kubectl logs job/client 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
 check "the volume claim is bound" "Bound" "$(kubectl get pvc data --no-headers 2>/dev/null | awk '{ print $2 }')"
-kubectl port-forward svc/web 18477:80 >/dev/null 2>&1 &
+kubectl port-forward svc/web 18473:80 >/dev/null 2>&1 &
 forward=$!
 sleep 4
-check "kubectl port-forward reaches the service from the Mac" "hello from kubernetes" "$(curl -s -m 5 http://127.0.0.1:18477/)"
+check "kubectl port-forward reaches the service from the Mac" "hello from kubernetes" "$(curl -s -m 5 http://127.0.0.1:18473/)"
 kill $forward 2>/dev/null; wait $forward 2>/dev/null
 
 # The cluster lives on the container's disk, so it survives a stop.

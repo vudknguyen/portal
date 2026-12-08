@@ -2,6 +2,7 @@
 # End-to-end smoke test against a signed release build and the minimal image.
 # Usage: scripts/smoke.sh   (run scripts/mk-guest-assets.sh first)
 cd "$(dirname "$0")/.."
+. scripts/test-home.sh
 P=target/release/portal
 fails=0
 check() { # check <name> <expected> <actual>

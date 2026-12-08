@@ -123,8 +123,25 @@ impl Mac {
     }
 
     /// Locally administered, so it cannot collide with a real device's.
+    /// Each Portal home has its own block, so two daemons on one Mac (the
+    /// usual one and a test suite's) never hand out the same address.
     fn address(&self) -> String {
-        format!("02:50:4f:52:{:02x}:{:02x}", self.0 >> 8, self.0 & 0xff)
+        format!("02:50:4f:{:02x}:{:02x}:{:02x}", 0x52 + Mac::home_block(), self.0 >> 8, self.0 & 0xff)
+    }
+
+    /// 0 for the usual home (~/.portal), 1 to 15 for any other, from its path.
+    fn home_block() -> u8 {
+        static BLOCK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *BLOCK.get_or_init(|| {
+            let home = paths::home();
+            let usual = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".portal");
+            if home == usual {
+                return 0;
+            }
+            // FNV-1a: stable across runs, unlike the standard hasher.
+            let hash = home.to_string_lossy().bytes().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x01000193));
+            1 + (hash % 15) as u8
+        })
     }
 }
 
@@ -132,7 +149,8 @@ impl Mac {
     /// An address on the NAT network for this VM to fall back on, as
     /// `ADDRESS:GATEWAY`, counted down from the top of the range: macOS
     /// hands its own out from the bottom. Only the first VMs get one, so
-    /// the two cannot meet in ordinary use.
+    /// the two cannot meet in ordinary use. The usual home takes .254 down
+    /// to .155; any other home .154 down to .115.
     fn fallback(&self) -> Option<String> {
         static GATEWAY: std::sync::OnceLock<std::net::Ipv4Addr> = std::sync::OnceLock::new();
         // The network's address is 192.168.64.1 unless it has been changed
@@ -146,7 +164,8 @@ impl Mac {
                 .unwrap_or(std::net::Ipv4Addr::new(192, 168, 64, 1))
         });
         let [a, b, c, _] = gateway.octets();
-        (self.0 < 100).then(|| format!("{a}.{b}.{c}.{}:{gateway}", 254 - self.0))
+        let (top, count) = if Mac::home_block() == 0 { (254, 100) } else { (154, 40) };
+        (self.0 < count).then(|| format!("{a}.{b}.{c}.{}:{gateway}", top - self.0))
     }
 }
 

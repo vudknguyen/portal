@@ -13,9 +13,14 @@ import sys
 import termios
 import time
 
+# Run against the suites' own Portal home (see scripts/test-home.sh).
+if "PORTAL_HOME" not in os.environ:
+    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    os.execvp("sh", ["sh", "-c", '. scripts/test-home.sh && exec python3 "$0" "$@"', os.path.abspath(__file__)] + sys.argv[1:])
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORTAL = os.path.join(ROOT, "target/release/portal")
-os.environ["DOCKER_HOST"] = "unix://" + os.path.expanduser("~/.portal/docker.sock")
+os.environ["DOCKER_HOST"] = "unix://" + os.path.join(os.environ["PORTAL_HOME"], "docker.sock")
 fails = 0
 
 
