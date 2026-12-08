@@ -560,8 +560,8 @@ struct StackDetail: View {
     @Environment(Store.self) private var store
     let stack: String
     let select: (String) -> Void
-    /// PORTAL_TAB=service or logs opens that view first, for snapshots.
-    @State private var view = ProcessInfo.processInfo.environment["PORTAL_TAB"].flatMap { ["service", "logs"].contains($0) ? $0 : nil } ?? "network"
+    /// PORTAL_TAB=service, logs or resources opens that view first, for snapshots.
+    @State private var view = ProcessInfo.processInfo.environment["PORTAL_TAB"].flatMap { ["service", "logs", "resources"].contains($0) ? $0 : nil } ?? "network"
     /// The container "By service" is about.
     @State private var focus: String?
 
@@ -583,6 +583,7 @@ struct StackDetail: View {
                     Text("By network").tag("network")
                     Text("By service").tag("service")
                     Text("Logs").tag("logs")
+                    Text("Resources").tag("resources")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -594,6 +595,9 @@ struct StackDetail: View {
             StackOrigin(members: members)
             if view == "logs" {
                 StackLogs(docker: store.docker, members: members)
+            } else if view == "resources" {
+                StackResources(stack: stack, members: members)
+                    .id(stack)
             } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {

@@ -108,6 +108,15 @@ check "compose: a container outside the stack reaches it on its network" "served
 check "compose: one service restarts on its own, twice" "back back" "$(for n in 1 2; do (cd "$work" && docker compose restart loner >/dev/null 2>&1); in_stack loner echo back; done | tr '\n' ' ' | sed 's/ $//')"
 # An idle stack sleeps, and wakes for whoever uses it.
 project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$(cd "$work" && docker compose ps -q web)" 2>/dev/null)
+# The stack's VM as a whole: its memory, and which containers share it (not
+# admin, which asked for a capability a shared VM does not give).
+admin_id=$(cd "$work" && docker compose ps -q admin 2>/dev/null)
+web_id=$(cd "$work" && docker compose ps -q web 2>/dev/null)
+check "stack stats: the VM's memory, and the containers sharing it" "yes yes no" "$(curl -s -m 10 --unix-socket "${DOCKER_HOST#unix://}" "http://localhost/portal/stacks/$project/stats?stream=false" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+yes = lambda b: "yes" if b else "no"
+print(yes(d["memory_stats"]["limit"] > 0), yes(sys.argv[1] in d["Cells"]), yes(sys.argv[2] in d["Cells"]))' "$web_id" "$admin_id" 2>/dev/null)"
 stack_sleep() { curl -s -o /dev/null --unix-socket "${DOCKER_HOST#unix://}" -X POST "http://localhost/portal/stacks/$project/sleep"; }
 sleeping() { (cd "$work" && docker compose ps --format '{{.Status}}' 2>/dev/null) | grep -c sleeping; }
 stack_sleep

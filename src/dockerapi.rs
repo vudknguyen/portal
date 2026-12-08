@@ -3996,18 +3996,46 @@ impl Api {
     /// until the client leaves or the container is removed. A container
     /// that is not running reports zeros.
     fn stats(&self, id: &str, query: &HashMap<String, String>, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+        self.measure(query, reader, || {
+            let inner = self.inner.lock().unwrap();
+            let c = inner.containers.get(id)?;
+            // A sleeping stack is not woken to be measured.
+            let sandbox = c.sandbox.clone().filter(|target| c.status == Status::Running && !c.paused && !asleep(target));
+            Some((json!({ "id": id, "name": format!("/{}", c.name) }), sandbox))
+        })
+    }
+
+    /// `GET /portal/stacks/<project>/stats`: a stack's VM as a whole, in
+    /// the form of a container's stats, with what sets it apart: `Asleep`,
+    /// `Vm`, and `Cells`, the containers that share it (a stack's container
+    /// may have a VM of its own, which these figures leave out).
+    fn stack_stats(&self, project: &str, query: &HashMap<String, String>, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+        self.measure(query, reader, || {
+            let inner = self.inner.lock().unwrap();
+            let pod = inner.pods.get(project).filter(|pod| !pod.vm.is_empty())?;
+            let cells: Vec<&str> = pod.cells.iter().map(|(id, _)| id.as_str()).collect();
+            let sleeping = asleep(&pod.vm);
+            let extra = json!({ "name": project, "Vm": pod.vm, "Asleep": sleeping, "Cells": cells });
+            Some((extra, (!sleeping).then(|| pod.vm.clone())))
+        })
+    }
+
+    /// Stats as Docker streams them, a sample a second (or one), of what
+    /// `target` names: fields to add, and the sandbox to ask, when it can be
+    /// asked. It ends when `target` names nothing.
+    fn measure(
+        &self,
+        query: &HashMap<String, String>,
+        reader: BufReader<UnixStream>,
+        target: impl Fn() -> Option<(Value, Option<String>)>,
+    ) -> (Done, Option<BufReader<UnixStream>>) {
         let flag = |name: &str, default: bool| query.get(name).map_or(default, |v| v == "1" || v == "true");
         let (stream, one_shot) = (flag("stream", true), flag("one-shot", false));
         // (CPU use, when it was read) of the sample before, which a client
         // needs to turn running totals into a percentage.
         let mut before: Option<(Value, String)> = None;
         let mut sample = || -> Option<Value> {
-            let (name, sandbox) = {
-                let inner = self.inner.lock().unwrap();
-                let c = inner.containers.get(id)?;
-                // A sleeping stack is not woken to be measured.
-                (c.name.clone(), c.sandbox.clone().filter(|target| c.status == Status::Running && !c.paused && !asleep(target)))
-            };
+            let (extra, sandbox) = target()?;
             let used = sandbox.and_then(|sandbox| client::control_reply(&sandbox, "stats").ok()).map(|reply| String::from_utf8_lossy(&reply).into_owned());
             let mut now = usage(used.as_deref().unwrap_or(""));
             let read = rfc3339(SystemTime::now());
@@ -4016,8 +4044,9 @@ impl Api {
             now["precpu_stats"] = cpu;
             now["preread"] = json!(at);
             now["read"] = json!(read);
-            now["id"] = json!(id);
-            now["name"] = json!(format!("/{name}"));
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                now[key] = value.clone();
+            }
             Some(now)
         };
         if !stream {
@@ -4030,7 +4059,7 @@ impl Api {
             }
             return match first {
                 Some(value) => (Done::Reply(200, value), Some(reader)),
-                None => (Done::Reply(404, json!({ "message": format!("No such container: {id}") })), Some(reader)),
+                None => (Done::Reply(404, json!({ "message": "No such container or stack" })), Some(reader)),
             };
         }
         let mut out = reader.get_ref();
@@ -4310,6 +4339,7 @@ impl Api {
                 Ok((200, json!({ "Steps": steps.iter().map(rules::Step::to_json).collect::<Vec<_>>(), "ImagesChecked": checked })))
             })(),
             ("GET", ["portal", "cleanup", "log"]) => Ok((200, cleanup_log(200))),
+            ("GET", ["portal", "stacks", project, "stats"]) => return self.stack_stats(project, &req.query, reader),
             ("POST", ["portal", "stacks", project, op @ ("sleep" | "wake")]) => {
                 let done = if *op == "sleep" { self.sleep_stack(project) } else { self.wake_stack(project) };
                 done.map(|()| (204, Value::Null)).map_err(|e| (404, e))
