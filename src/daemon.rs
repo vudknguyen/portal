@@ -61,6 +61,9 @@ struct Spec {
     binds: Vec<(String, String, bool)>,
     /// Guest paths that get a memory-backed folder.
     tmpfs: Vec<String>,
+    /// A /dev with only the usual devices plus these (VM path, path in the
+    /// root), as Docker gives a container; None keeps the VM's whole /dev.
+    devices: Option<Vec<(String, String)>>,
     /// Hand memory the guest is not using back to macOS, and give it back to
     /// the guest (up to `mem_mb`) when it needs more.
     elastic: bool,
@@ -417,7 +420,22 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
     if let Some(bad) = tmpfs.iter().find(|path| !plain(path)) {
         return Err(format!("tmpfs: '{bad}' must be an absolute path without spaces or colons"));
     }
+    let devices = match req["devices"].as_array() {
+        None => None,
+        Some(list) => {
+            let mut found = Vec::new();
+            for entry in list {
+                let (vm, root) = (entry["vm"].as_str().unwrap_or(""), entry["root"].as_str().unwrap_or(""));
+                if !plain(vm) || !plain(root) || !vm.starts_with("/dev/") {
+                    return Err(format!("devices: '{vm}' must be under /dev, and both absolute paths without spaces or colons"));
+                }
+                found.push((vm.to_string(), root.to_string()));
+            }
+            Some(found)
+        }
+    };
     Ok(Spec {
+        devices,
         volumes: triple("volumes", "disk")?,
         binds: triple("binds", "source")?,
         tmpfs,
@@ -513,6 +531,12 @@ fn boot_once(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
     }
     for path in &spec.tmpfs {
         cmd.arg(format!("tmpfs={path}"));
+    }
+    if let Some(devices) = &spec.devices {
+        cmd.arg("dev=clean");
+        for (vm, root) in devices {
+            cmd.arg(format!("device={vm}:{root}"));
+        }
     }
     for (host, guest, read_only) in &spec.mounts {
         cmd.arg(format!("share={}:{guest}:{host}", mode(read_only)));

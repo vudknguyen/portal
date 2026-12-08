@@ -1276,6 +1276,26 @@ fn shareable() -> u64 {
         .fold(0u64, |bits, name| bits | 1 << CAPABILITIES.iter().position(|c| c == name).unwrap())
 }
 
+/// The /dev a container's VM gives it, for the daemon: None (the VM's
+/// whole /dev) for a privileged container, else the devices it asked for
+/// (`--device`), each from the VM's /dev to its path in the container.
+fn devices_of(host_config: &Value) -> Value {
+    if host_config["Privileged"].as_bool() == Some(true) {
+        return Value::Null;
+    }
+    let devices: Vec<Value> = host_config["Devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let vm = d["PathOnHost"].as_str()?;
+            let root = d["PathInContainer"].as_str().filter(|p| !p.is_empty()).unwrap_or(vm);
+            Some(json!({ "vm": vm, "root": root }))
+        })
+        .collect();
+    Value::Array(devices)
+}
+
 /// The capabilities a container's processes may hold, as a bit per number:
 /// the default set, changed by CapAdd and CapDrop. None for a privileged
 /// container, which keeps them all.
@@ -1894,6 +1914,9 @@ impl Api {
                 // `switch`): it can join more while it runs.
                 "boot_disk": disk, "l2": if links.is_empty() { vec![] } else { vec![crate::switch::trunk(&links.iter().map(|link| link.segment.clone()).collect::<Vec<_>>())] },
                 "mounts": mounts.shares, "volumes": disks, "binds": mounts.binds, "tmpfs": if tmpfs { &mounts.tmpfs[..] } else { &[] },
+                // Docker's /dev: the usual devices and those it asked for; a
+                // privileged container sees them all.
+                "devices": devices_of(host_config),
             }),
         )
         .inspect_err(|_| self.release_start(id))

@@ -4,6 +4,7 @@
 //!                 [cpus=N] [mem=MB] [disk=P [root=1]] [data=P]...
 //!                 [volume=ro|rw:GUEST_PATH:P]... [tmpfs=GUEST_PATH]...
 //!                 [bind=ro|rw:GUEST_SOURCE:GUEST_PATH]...
+//!                 [dev=clean [device=VM_PATH:PATH]...]
 //!                 [net=none|nat|filtered [allow=HOST,HOST...]] [mac=ADDRESS]
 //!                 [fallback=ADDRESS:GATEWAY] [dhcp=off]
 //!                 [share=ro|rw:GUEST_PATH:HOST_PATH]...
@@ -415,6 +416,13 @@ pub fn run(args: &[String]) -> ! {
     }
     for tmpfs in args.iter().filter_map(|a| a.strip_prefix("tmpfs=")) {
         cmdline.push_str(&format!("portal.tmpfs={tmpfs} "));
+    }
+    // dev=clean and device=VM_PATH:PATH: the /dev a Docker container sees.
+    if args.iter().any(|a| a == "dev=clean") {
+        cmdline.push_str("portal.dev=clean ");
+    }
+    for device in args.iter().filter_map(|a| a.strip_prefix("device=")) {
+        cmdline.push_str(&format!("portal.device={device} "));
     }
     // share=ro|rw:GUEST_PATH:HOST_PATH, any number of times.
     let mut shares = Vec::new();

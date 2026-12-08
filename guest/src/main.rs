@@ -59,7 +59,7 @@ fn discard() -> u64 {
 }
 
 fn log(msg: &str) {
-    if let Ok(mut c) = File::options().write(true).open("/dev/console") {
+    if let Ok(mut c) = File::options().write(true).open(dev("console")) {
         let _ = writeln!(c, "[guest] {msg}");
     }
 }
@@ -354,6 +354,85 @@ fn gateway() -> Option<String> {
 fn boot_option(key: &str) -> Option<String> {
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     cmdline.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('=').map(String::from))
+}
+
+/// The VM's own /dev, once a container's clean one has replaced it (see
+/// `clean_dev`): a descriptor only the agent holds.
+static VM_DEV: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// A path to the VM's device `name` (as under /dev), wherever /dev is.
+fn dev(name: &str) -> String {
+    match VM_DEV.load(std::sync::atomic::Ordering::Relaxed) {
+        -1 => format!("/dev/{name}"),
+        fd => format!("/proc/self/fd/{fd}/{name}"),
+    }
+}
+
+/// Give the container the /dev Docker gives one: a small memory-backed
+/// folder with null, zero, full, random, urandom, tty and ptmx, its
+/// terminals, shared memory and message queues, and the devices it asked
+/// for (`portal.device=VM_PATH:PATH`). The VM's own /dev, with its disks,
+/// consoles and vsock, goes out of sight; the agent keeps a way to it.
+fn clean_dev() -> Result<(), String> {
+    let os_err = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    let call = |rc: libc::c_int, what: &str| if rc == 0 { Ok(()) } else { Err(os_err(what)) };
+    let new = "/run/.portal-dev";
+    let at = |name: &str| cstr(&format!("{new}/{name}"));
+    unsafe {
+        let fd = libc::open(c"/dev".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return Err(os_err("open /dev"));
+        }
+        libc::mkdir(cstr(new).as_ptr(), 0o755);
+        let flags = libc::MS_NOSUID | libc::MS_NOEXEC;
+        call(libc::mount(c"tmpfs".as_ptr(), cstr(new).as_ptr(), c"tmpfs".as_ptr(), flags, c"mode=755,size=65536k".as_ptr().cast()), "mount")?;
+        for (name, major, minor) in [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0), ("ptmx", 5, 2)] {
+            call(libc::mknod(at(name).as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(major, minor)), name)?;
+            libc::chmod(at(name).as_ptr(), 0o666);
+        }
+        for (link, target) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2"), ("core", "/proc/kcore")] {
+            libc::symlink(cstr(target).as_ptr(), at(link).as_ptr());
+        }
+        // The terminals and shared memory the boot set up come along, with
+        // whatever is in them and any size a container asked for.
+        for name in ["pts", "shm"] {
+            libc::mkdir(at(name).as_ptr(), 0o755);
+            call(libc::mount(cstr(&format!("/dev/{name}")).as_ptr(), at(name).as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()), name)?;
+        }
+        libc::mkdir(at("mqueue").as_ptr(), 0o755);
+        libc::mount(c"mqueue".as_ptr(), at("mqueue").as_ptr(), c"mqueue".as_ptr(), flags | libc::MS_NODEV, std::ptr::null());
+        // --device: the same device, at the path asked for.
+        for option in boot_options("portal.device") {
+            let Some((vm, root)) = option.split_once(':') else { continue };
+            let from = format!("/proc/self/fd/{fd}/{}", vm.trim_start_matches("/dev/"));
+            let Ok(meta) = std::fs::metadata(&from) else {
+                log(&format!("--device {vm}: no such device in the VM"));
+                continue;
+            };
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if !meta.file_type().is_char_device() && !meta.file_type().is_block_device() {
+                log(&format!("--device {vm}: not a device"));
+                continue;
+            }
+            // A path under /dev lands in the new one; anywhere else, on the root disk.
+            let to = match root.strip_prefix("/dev/") {
+                Some(rest) => format!("{new}/{rest}"),
+                None => root.to_string(),
+            };
+            if let Some(parent) = std::path::Path::new(&to).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let kind = meta.mode() & libc::S_IFMT;
+            if libc::mknod(cstr(&to).as_ptr(), kind | (meta.mode() & 0o777), meta.rdev()) != 0 {
+                log(&os_err(&format!("--device {vm}")));
+            }
+        }
+        call(libc::umount2(c"/dev".as_ptr(), libc::MNT_DETACH), "hide the VM's /dev")?;
+        call(libc::mount(cstr(new).as_ptr(), c"/dev".as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()), "move /dev")?;
+        libc::rmdir(cstr(new).as_ptr());
+        VM_DEV.store(fd, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 fn cstr(s: &str) -> std::ffi::CString {
@@ -721,7 +800,7 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             const BLKROSET: libc::c_ulong = 0x125d;
             let on: libc::c_int = 1;
             let protected = boot_option("portal.root")
-                .and_then(|dev| File::open(format!("/dev/{dev}")).ok())
+                .and_then(|name| File::open(dev(&name)).ok())
                 .is_some_and(|disk| unsafe { libc::ioctl(disk.as_raw_fd(), BLKROSET as _, &on) } == 0);
             if protected { Ok(Vec::new()) } else { Err("readonly: cannot write-protect the root disk".into()) }
         }
@@ -1836,6 +1915,11 @@ fn main() {
     mount_tmpfs();
     mount_shares();
     mount_binds();
+    if boot_option("portal.dev").as_deref() == Some("clean") {
+        if let Err(e) = clean_dev() {
+            log(&format!("/dev: {e}"));
+        }
+    }
     if rosetta {
         if let Err(e) = register_rosetta() {
             log(&format!("rosetta: {e}"));
@@ -1915,7 +1999,7 @@ fn main() {
 /// console log.
 fn report_kernel(words: &[&str]) {
     use std::os::unix::fs::OpenOptionsExt;
-    let Ok(mut kmsg) = File::options().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg") else { return };
+    let Ok(mut kmsg) = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(dev("kmsg")) else { return };
     let mut record = vec![0u8; 8192];
     let mut found = Vec::new();
     while let Ok(n) = kmsg.read(&mut record) {
@@ -1934,7 +2018,7 @@ fn report_kernel(words: &[&str]) {
 /// where someone will look after a VM misbehaves.
 fn report_memory_kills() {
     use std::os::unix::fs::OpenOptionsExt;
-    let Ok(mut kmsg) = File::options().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg") else { return };
+    let Ok(mut kmsg) = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(dev("kmsg")) else { return };
     let mut record = vec![0u8; 8192];
     let mut kills = Vec::new();
     // Each read returns one record; it fails when there are no more.

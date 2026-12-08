@@ -205,9 +205,9 @@ check "a failed start of a --rm container ends, and removes it" "125 0" "$(docke
 
 # A read-only root, and copying files in and out.
 check "read-only root: the root refuses writes, tmpfs takes them" "tmpfs" "$(docker run --rm --read-only --tmpfs /scratch $img sh -c 'touch /x 2>/dev/null && echo root; touch /scratch/x && echo tmpfs' 2>/dev/null)"
-check "read-only root: no remount, no write to the disk as a device, no kernel hook" "held" "$(docker run --rm --read-only $img sh -c 'mount -o remount,rw /; touch /x && echo remounted; mknod /tmp/disk b 254 0; echo x | dd of=/tmp/disk conv=notrunc && echo raw; echo x | dd of=/dev/vda conv=notrunc && echo device; echo "|/bin/sh" > /proc/sys/kernel/core_pattern && echo hook; echo held' 2>/dev/null)"
+check "read-only root: no remount, no write to the disk as a device, no kernel hook" "held" "$(docker run --rm --read-only $img sh -c 'mount -o remount,rw /; touch /x && echo remounted; mknod /tmp/disk b 254 0; echo x | dd of=/tmp/disk conv=notrunc && echo raw; test -e /dev/vda && echo device; echo "|/bin/sh" > /proc/sys/kernel/core_pattern && echo hook; echo held' 2>/dev/null)"
 docker volume create portal-smoke-rov >/dev/null 2>&1
-check "read-only volume: no writable way around" "0 held" "$(docker run --rm -v portal-smoke-rov:/data:ro $img sh -c 'touch /data/x && echo written; mount -o remount,rw /data && echo remounted; echo x | dd of=/dev/vdb conv=notrunc && echo device; mknod /tmp/disk b 254 16 && echo x | dd of=/tmp/disk conv=notrunc && echo raw; dd if=/dev/vdb of=/dev/null count=1 && echo read; echo "$(grep -c portal-volume /proc/mounts) held"' 2>/dev/null)"
+check "read-only volume: no writable way around" "0 held" "$(docker run --rm -v portal-smoke-rov:/data:ro $img sh -c 'touch /data/x && echo written; mount -o remount,rw /data && echo remounted; test -e /dev/vdb && echo device; mknod /tmp/disk b 254 16 && echo x | dd of=/tmp/disk conv=notrunc && echo raw; dd if=/dev/vdb of=/dev/null count=1 && echo read; echo "$(grep -c portal-volume /proc/mounts) held"' 2>/dev/null)"
 docker volume rm portal-smoke-rov >/dev/null 2>&1
 
 # Capabilities: Docker's default set, changed by --cap-add and --cap-drop.
@@ -253,6 +253,12 @@ docker pause portal-smoke-cp >/dev/null 2>&1
 docker stop -t 1 portal-smoke-cp >/dev/null 2>&1
 check "a paused container can be stopped" "exited" "$(docker inspect portal-smoke-cp --format '{{.State.Status}}' 2>/dev/null)"
 check "a stopped container: zero stats, and top says it is not running" "0 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/containers/portal-smoke-cp/stats?stream=false&one-shot=true' | python3 -c 'import json, sys; print(json.load(sys.stdin)["memory_stats"]["usage"])' 2>/dev/null) $(docker top portal-smoke-cp 2>&1 | grep -c 'is not running')"
+# Docker's /dev: the usual devices and no more, unless privileged or asked for.
+check "/dev has only the usual devices" "core fd full mqueue null ptmx pts random shm stderr stdin stdout tty urandom zero" "$(docker run --rm $img ls /dev 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+check "--device adds one, at the path asked for" "a,e5" "$(docker run --rm --device /dev/fuse:/dev/myfuse $img stat -c '%t,%T' /dev/myfuse 2>/dev/null)"
+check "a privileged container sees the VM's devices" 1 "$(docker run --rm --privileged $img ls /dev 2>/dev/null | grep -c '^vda$')"
+check "a terminal still works" 1 "$(script -q /dev/null docker run --rm -t $img tty </dev/null 2>/dev/null | grep -c '/dev/pts/')"
+
 # A stopped container's files, through a VM booted for the copy; /tmp is
 # on its root disk, as with Docker, so what was left there is kept.
 check "docker cp out of a stopped container" "root" "$(docker cp portal-smoke-cp:/etc/passwd - 2>/dev/null | tar -xO 2>/dev/null | head -1 | cut -d: -f1)"
