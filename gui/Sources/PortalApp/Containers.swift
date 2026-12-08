@@ -560,8 +560,11 @@ struct StackDetail: View {
     @Environment(Store.self) private var store
     let stack: String
     let select: (String) -> Void
-    /// PORTAL_TAB=service, logs or resources opens that view first, for snapshots.
-    @State private var view = ProcessInfo.processInfo.environment["PORTAL_TAB"].flatMap { ["service", "logs", "resources"].contains($0) ? $0 : nil } ?? "network"
+    /// The stack's tab: network, logs or resources. PORTAL_TAB opens one
+    /// first, for snapshots (service: the network tab, by service).
+    @State private var tab = ProcessInfo.processInfo.environment["PORTAL_TAB"].flatMap { ["logs", "resources"].contains($0) ? $0 : nil } ?? "network"
+    /// In the network tab: by network, or by service.
+    @State private var view = ProcessInfo.processInfo.environment["PORTAL_TAB"] == "service" ? "service" : "network"
     /// The container "By service" is about.
     @State private var focus: String?
 
@@ -579,9 +582,8 @@ struct StackDetail: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                Picker("", selection: $view) {
-                    Text("By network").tag("network")
-                    Text("By service").tag("service")
+                Picker("", selection: $tab) {
+                    Text("Network").tag("network")
                     Text("Logs").tag("logs")
                     Text("Resources").tag("resources")
                 }
@@ -593,12 +595,28 @@ struct StackDetail: View {
             .padding(.vertical, 10)
             Divider()
             StackOrigin(members: members)
-            if view == "logs" {
+            if tab == "logs" {
                 StackLogs(docker: store.docker, members: members)
-            } else if view == "resources" {
+            } else if tab == "resources" {
                 StackResources(stack: stack, members: members)
                     .id(stack)
             } else {
+            // Two ways to look at the same networks.
+            HStack {
+                Picker("", selection: $view) {
+                    Text("By network").tag("network")
+                    Text("By service").tag("service")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+                .help("By network: each network and who is on it. By service: what one service can reach, and what reaches it")
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     // Containers from outside the stack that sit on its networks belong in the picture.
