@@ -462,6 +462,59 @@ fn interface_address(name: &str, ip: &str, mask: &str) -> Result<(), String> {
     }
 }
 
+/// Bring an interface up, without an address (a VLAN trunk).
+fn link_up(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ {
+        return Err(format!("bad interface name: {name}"));
+    }
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut req: libc::ifreq = std::mem::zeroed();
+        for (i, b) in name.bytes().enumerate() {
+            req.ifr_name[i] = b as _;
+        }
+        let mut ok = libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut req) == 0;
+        req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        ok = ok && libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &req) == 0;
+        let err = std::io::Error::last_os_error();
+        libc::close(fd);
+        if ok { Ok(()) } else { Err(format!("{name} up: {err}")) }
+    }
+}
+
+/// Add (cmd 0) VLAN `id` on `device`, named `<device>.<id>`, or delete
+/// (cmd 1) the VLAN interface `device`. The ioctl, not `ip`: the root the
+/// guest runs on is the container's, which may not have it.
+fn vlan_ioctl(cmd: i32, device: &str, id: i32) -> Result<(), String> {
+    #[repr(C)]
+    struct VlanArgs {
+        cmd: i32,
+        device1: [u8; 24],
+        vid: i32,
+        rest: [u8; 20],
+        qos: i16,
+    }
+    const SIOCSIFVLAN: libc::c_ulong = 0x8983;
+    if device.is_empty() || device.len() >= 24 {
+        return Err(format!("bad interface name: {device}"));
+    }
+    let mut args = VlanArgs { cmd, device1: [0; 24], vid: id, rest: [0; 20], qos: 0 };
+    args.device1[..device.len()].copy_from_slice(device.as_bytes());
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let ok = libc::ioctl(fd, SIOCSIFVLAN as _, &mut args) == 0;
+        let err = std::io::Error::last_os_error();
+        libc::close(fd);
+        if ok { Ok(()) } else { Err(format!("vlan {device}: {err}")) }
+    }
+}
+
 /// Add the default route through `gateway`.
 fn default_route(gateway: std::net::Ipv4Addr) -> Result<(), String> {
     let address = |ip: std::net::Ipv4Addr| -> libc::sockaddr {
@@ -703,6 +756,26 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             };
             interface_address(name, ip, mask).map(|()| Vec::new())
         }
+        // A Docker network joined over the trunk (see the host's `switch`),
+        // at boot or while the container runs, and left again.
+        Some("vlan") => {
+            let (Some(trunk), Some(id), Some(ip), Some(mask)) = (words.next(), words.next().and_then(|v| v.parse::<i32>().ok()), words.next(), words.next()) else {
+                return Err("vlan <trunk> <id> <address> <netmask>".into());
+            };
+            link_up(trunk)?;
+            let name = format!("{trunk}.{id}");
+            if !std::path::Path::new(&format!("/sys/class/net/{name}")).exists() {
+                vlan_ioctl(0, trunk, id)?;
+            }
+            interface_address(&name, ip, mask).map(|()| Vec::new())
+        }
+        Some("unvlan") => {
+            let name = words.next().unwrap_or("");
+            match std::path::Path::new(&format!("/sys/class/net/{name}")).exists() {
+                true => vlan_ioctl(1, name, 0).map(|()| Vec::new()),
+                false => Ok(Vec::new()),
+            }
+        }
         Some("hostname") => {
             let name = words.next().unwrap_or("");
             match unsafe { libc::sethostname(name.as_ptr() as *const _, name.len()) } {
@@ -760,7 +833,8 @@ fn cell_control(name: &str, command: &str) -> Result<Vec<u8>, String> {
     if let Some(path) = command.strip_prefix("stat\n") {
         return Ok(cell::stat_in(name, path));
     }
-    match command.split_whitespace().next() {
+    let mut words = command.split_whitespace();
+    match words.next() {
         Some("stats") => cell::usage(name).map(String::into_bytes),
         Some("top") => {
             let pids = cell::pids(name);
@@ -769,6 +843,11 @@ fn cell_control(name: &str, command: &str) -> Result<Vec<u8>, String> {
         }
         Some(op @ ("pause" | "unpause")) => cell::freeze(name, op == "pause"),
         Some("freeze") => cell::flush(name),
+        Some("net-add") => match (words.next(), words.next()) {
+            (Some(device), Some(address)) => cell::net_add(name, device, address),
+            _ => Err("net-add <VM device> <address>".into()),
+        },
+        Some("net-del") => cell::net_del(name, words.next().unwrap_or("")),
         Some("thaw") => Ok(Vec::new()),
         Some("gateway" | "address" | "settime") => control(command),
         _ => Err(format!("unknown control command for a container: {command}")),

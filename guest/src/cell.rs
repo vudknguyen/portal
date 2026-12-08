@@ -503,6 +503,49 @@ fn start_locked(plan: &Plan, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `net-add <VM device> <address>`: a running cell joins one more Docker
+/// network, the way `start` joins it to its first ones: over that
+/// network's bridge, as the next free `eth<k>` in the cell.
+pub fn net_add(cell: &str, device: &str, address: &str) -> Result<Vec<u8>, String> {
+    let _done = SETUP.lock().unwrap();
+    if device.is_empty() || device.len() > 12 || !device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+        return Err(format!("bad device: {device}"));
+    }
+    address.parse::<std::net::Ipv4Addr>().map_err(|_| format!("bad address: {address}"))?;
+    let pid = holder(cell)?;
+    let file = format!("{}/links", dir(cell));
+    let mut links: Vec<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(String::from).collect();
+    let Some(outside) = links.first().cloned() else { return Err(format!("container {cell} has no network")) };
+    let k = (0..).find(|k| !links.contains(&format!("{outside}n{k}"))).unwrap_or(0);
+    let bridge = bridge(device)?;
+    let ours = format!("{outside}n{k}");
+    veth(pid, &ours, &format!("eth{}", k + 1), &format!("{address}/24"))?;
+    ip(&["link", "set", &ours, "master", &bridge])?;
+    links.push(ours);
+    std::fs::write(&file, links.join("\n")).map_err(|e| e.to_string())?;
+    Ok(Vec::new())
+}
+
+/// `net-del <VM device>`: a running cell leaves the Docker network that
+/// VM device carries; the pair of links into the cell goes with it.
+pub fn net_del(cell: &str, device: &str) -> Result<Vec<u8>, String> {
+    let _done = SETUP.lock().unwrap();
+    let file = format!("{}/links", dir(cell));
+    let mut links: Vec<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(String::from).collect();
+    let bridge = format!("br-{device}");
+    let on_it = |link: &String| {
+        std::fs::read_link(format!("/sys/class/net/{link}/master")).is_ok_and(|master| master.file_name().is_some_and(|name| name.to_string_lossy() == bridge))
+    };
+    for link in links.iter().skip(1).filter(|link| on_it(link)) {
+        ip(&["link", "del", link])?;
+    }
+    // What is left: its way out (always first), and the links still there.
+    let out = links.first().cloned();
+    links.retain(|link| Some(link) == out.as_ref() || std::path::Path::new(&format!("/sys/class/net/{link}")).exists());
+    std::fs::write(&file, links.join("\n")).map_err(|e| e.to_string())?;
+    Ok(Vec::new())
+}
+
 /// `cell-stop <id>`: end everything in the cell and let go of its disk.
 pub fn stop(cell: &str) -> Result<Vec<u8>, String> {
     let _done = SETUP.lock().unwrap();

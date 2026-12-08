@@ -22,7 +22,8 @@
 //! image, once per image, cached under `$PORTAL_HOME/oci/<image id>/`. Each
 //! container gets a copy-on-write clone of that disk on its first start.
 //!
-//! Not done yet: joining a network while running.
+//! A container's Docker networks ride one trunk into its VM, a VLAN per
+//! network (see `switch`), so it joins or leaves one while it runs.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -1747,10 +1748,10 @@ impl Api {
             true => client::control_reply(&sandbox, "gateway").map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default(),
             false => String::new(),
         };
+        // The trunk comes after the NAT device, when there is one.
+        let trunk = usize::from(network);
         for (n, link) in links.iter().enumerate() {
-            // Segment devices come after the NAT one, when there is one.
-            let device = n + usize::from(network);
-            client::control(&sandbox, &format!("ifaddr eth{device} {} 255.255.255.0", link.address)).map_err(|e| abandon(e))?;
+            client::control(&sandbox, &format!("vlan eth{trunk} {} {} 255.255.255.0", n + 1, link.address)).map_err(|e| abandon(e))?;
         }
 
         // Published ports appear on localhost.
@@ -1889,7 +1890,9 @@ impl Api {
                 "op": "create", "image": "minimal", "pool": false, "elastic_memory": true, "keep": true,
                 "net": if network { "nat" } else { "none" }, "cpus": cpus, "mem_mb": mem_mb,
                 "rosetta": arch == "amd64",
-                "boot_disk": disk, "l2": links.iter().map(|link| link.segment.as_str()).collect::<Vec<_>>(),
+                // Its Docker networks over one trunk, VLAN n for the n-th (see
+                // `switch`): it can join more while it runs.
+                "boot_disk": disk, "l2": if links.is_empty() { vec![] } else { vec![crate::switch::trunk(&links.iter().map(|link| link.segment.clone()).collect::<Vec<_>>())] },
                 "mounts": mounts.shares, "volumes": disks, "binds": mounts.binds, "tmpfs": if tmpfs { &mounts.tmpfs[..] } else { &[] },
             }),
         )
@@ -2555,26 +2558,130 @@ impl Api {
             if links.iter().any(|link| link.segment == segment) {
                 continue;
             }
-            let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
-            let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
-            let mut inner = self.inner.lock().unwrap();
-            let taken: Vec<&str> = inner
-                .containers
-                .values()
-                .flat_map(|c| &c.links)
-                .filter(|link| link.segment == segment)
-                .map(|link| link.address.as_str())
-                .collect();
-            let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
-                inner.containers.get_mut(id).unwrap().links.clear();
-                return Err((500, format!("network {name} has no free addresses")));
-            };
-            // Reserve it now, so a concurrent start picks another.
-            let link = Link { network: name, segment, address, aliases };
-            inner.containers.get_mut(id).unwrap().links.push(link.clone());
-            links.push(link);
+            match self.reserve_link(id, &network, name, aliases) {
+                Ok(link) => links.push(link),
+                Err(e) => {
+                    if let Some(c) = self.inner.lock().unwrap().containers.get_mut(id) {
+                        c.links.clear();
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(links)
+    }
+
+    /// A free address for the container on `network`, reserved at once (in
+    /// its links), so a concurrent start or connect picks another.
+    fn reserve_link(&self, id: &str, network: &Value, name: String, aliases: Vec<String>) -> Result<Link, Fail> {
+        let segment = network["Id"].as_str().unwrap_or("bridge").to_string();
+        let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
+        let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
+        let mut inner = self.inner.lock().unwrap();
+        let taken: Vec<&str> = inner.containers.values().flat_map(|c| &c.links).filter(|link| link.segment == segment).map(|link| link.address.as_str()).collect();
+        let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
+            return Err((500, format!("network {name} has no free addresses")));
+        };
+        let link = Link { network: name, segment, address, aliases };
+        inner.containers.get_mut(id).ok_or(not_found(id))?.links.push(link.clone());
+        Ok(link)
+    }
+
+    /// `docker network connect` or `disconnect` while the container runs:
+    /// its VM's trunk joins the network's segment, or its VLAN there goes
+    /// (see `switch`), and the container gets or loses its interface on it.
+    /// In a Compose stack's VM the trunk is the stack's, which keeps the
+    /// segment for the others; the cell gets or loses its link to it.
+    fn network_live(&self, id: &str, network: &Value, connect: bool, endpoint: &Value) -> Reply {
+        let name = network["Name"].as_str().unwrap_or("").to_string();
+        let segment = network["Id"].as_str().unwrap_or("bridge").to_string();
+        let (container, sandbox, paused, none, linked) = {
+            let inner = self.inner.lock().unwrap();
+            let c = inner.containers.get(id).ok_or(not_found(id))?;
+            let linked = c.links.iter().find(|link| link.segment == segment).cloned();
+            (c.name.clone(), c.sandbox.clone().unwrap_or_default(), c.paused, c.body["HostConfig"]["NetworkMode"] == "none", linked)
+        };
+        if paused {
+            return Err((409, format!("Container {container} is paused, unpause the container before changing its networks")));
+        }
+        if none {
+            return Err((409, format!("container {container} runs with --network none, which cannot join a network")));
+        }
+        let (vm, cell) = match sandbox.split_once('@') {
+            Some((vm, cell)) => (vm.to_string(), Some(cell.to_string())),
+            None => (sandbox.clone(), None),
+        };
+        let mut endpoints = {
+            let inner = self.inner.lock().unwrap();
+            networks_of(&inner.containers[id])
+        };
+        endpoints.retain(|existing, _| *existing != name && *existing != segment);
+        if connect {
+            if linked.is_some() {
+                return Err((403, format!("endpoint with name {container} already exists in network {name}")));
+            }
+            let aliases = endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+            let link = self.reserve_link(id, network, name.clone(), aliases)?;
+            let undo = |why: String| -> Fail {
+                if let Some(c) = self.inner.lock().unwrap().containers.get_mut(id) {
+                    c.links.retain(|other| other.segment != link.segment);
+                }
+                (500, why)
+            };
+            let Some(vlan) = crate::switch::join(&vm, &segment) else {
+                return Err(undo(format!("container {container} started before Portal could change a running container's networks; restart it once, then connect it")));
+            };
+            let done = match &cell {
+                Some(_) => {
+                    // The stack's trunk: the next VLAN on it, for every cell.
+                    let mut inner = self.inner.lock().unwrap();
+                    if let Some(pod) = inner.pods.values_mut().find(|pod| pod.vm == vm) {
+                        if !pod.segments.contains(&segment) {
+                            pod.segments.push(segment.clone());
+                        }
+                    }
+                    drop(inner);
+                    client::control(&sandbox, &format!("net-add eth1.{vlan} {}", link.address))
+                }
+                None => client::control(&vm, &format!("vlan eth1 {vlan} {} 255.255.255.0", link.address)),
+            };
+            if let Err(e) = done {
+                if cell.is_none() {
+                    crate::switch::leave(&vm, &segment);
+                }
+                return Err(undo(e));
+            }
+            endpoints.insert(name, if endpoint.is_object() { endpoint.clone() } else { json!({}) });
+        } else {
+            if linked.is_none() {
+                return Err((403, format!("container {container} is not connected to network {name}")));
+            }
+            if let Some(vlan) = crate::switch::vlan(&vm, &segment) {
+                match &cell {
+                    Some(_) => {
+                        client::control(&sandbox, &format!("net-del eth1.{vlan}")).map_err(|e| (500, e))?;
+                    }
+                    None => {
+                        client::control(&vm, &format!("unvlan eth1.{vlan}")).map_err(|e| (500, e))?;
+                        crate::switch::leave(&vm, &segment);
+                    }
+                }
+            }
+            if let Some(c) = self.inner.lock().unwrap().containers.get_mut(id) {
+                c.links.retain(|other| other.segment != segment);
+            }
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(c) = inner.containers.get_mut(id) {
+                c.body["NetworkingConfig"]["EndpointsConfig"] = Value::Object(endpoints);
+                c.save();
+            }
+        }
+        self.changed.notify_all();
+        // Everyone's /etc/hosts: the name arrives on the network, or goes.
+        self.refresh_hosts();
+        Ok((200, Value::Null))
     }
 
     /// Follow a container's main process on its session: output goes to the
@@ -4276,8 +4383,8 @@ impl Api {
                 }
                 None => Err((404, format!("network {key} not found"))),
             },
-            // A network is a device the VM is built with, so a container
-            // joins or leaves one while it is not running.
+            // A stopped container's networks are what its next start joins;
+            // a running one joins or leaves at once (see `network_live`).
             ("POST", ["networks", key, action @ ("connect" | "disconnect")]) => {
                 let container = body["Container"].as_str().unwrap_or("");
                 match (self.network(key), resolve(container)) {
@@ -4288,7 +4395,8 @@ impl Api {
                         let mut inner = self.inner.lock().unwrap();
                         let c = inner.containers.get_mut(&id).unwrap();
                         if c.status == Status::Running {
-                            Err((409, format!("container {} is running; Portal changes a container's networks only while it is stopped", c.name)))
+                            drop(inner);
+                            self.network_live(&id, &network, *action == "connect", &body["EndpointConfig"])
                         } else {
                             let mut endpoints = networks_of(c);
                             endpoints.retain(|existing, _| *existing != name && existing != key);

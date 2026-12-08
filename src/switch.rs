@@ -14,6 +14,9 @@
 //! go to other VMs without the tag, or with the tag their trunk knows the
 //! segment by.
 //!
+//! A trunk can join a segment while its VM runs: it becomes the next VLAN.
+//! One it leaves keeps its number, unused, so the others keep theirs.
+//!
 //! Frames are flooded to every other port on the segment. Segments are a
 //! handful of VMs, so learning which address lives where is not worth it yet.
 
@@ -21,8 +24,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 struct Port {
-    /// The segments it is on: one for a plain port, several for a trunk.
-    segments: Vec<String>,
+    /// The segments it is on: one for a plain port, several for a trunk,
+    /// VLAN n for the n-th. An empty name is a segment it left.
+    segments: Arc<Mutex<Vec<String>>>,
     trunk: bool,
     sandbox: String,
     socket: Arc<OwnedFd>,
@@ -63,6 +67,7 @@ pub fn plug(segment: &str, sandbox: &str, socket: OwnedFd) {
         None => (vec![segment.to_string()], false),
     };
     let socket = Arc::new(socket);
+    let segments = Arc::new(Mutex::new(segments));
     PORTS.lock().unwrap().push(Port { segments: segments.clone(), trunk, sandbox: sandbox.to_string(), socket: socket.clone() });
     let sandbox = sandbox.to_string();
     std::thread::spawn(move || {
@@ -75,23 +80,26 @@ pub fn plug(segment: &str, sandbox: &str, socket: OwnedFd) {
             }
             let n = n as usize;
             // Which segment, and the frame as it is on that segment.
-            let (segment, plain): (&str, Vec<u8>) = if trunk {
+            let (segment, plain): (String, Vec<u8>) = if trunk {
                 if n < 18 || frame[12..14] != VLAN {
                     continue;
                 }
                 let vlan = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
-                let Some(segment) = segments.get(usize::from(vlan).wrapping_sub(1)) else { continue };
+                let Some(segment) = segments.lock().unwrap().get(usize::from(vlan).wrapping_sub(1)).cloned() else { continue };
                 (segment, [&frame[..12], &frame[16..n]].concat())
             } else {
-                (&segments[0], frame[..n].to_vec())
+                (segments.lock().unwrap()[0].clone(), frame[..n].to_vec())
             };
+            if segment.is_empty() {
+                continue;
+            }
             let others: Vec<(Arc<OwnedFd>, Option<u16>)> = PORTS
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|p| p.sandbox != sandbox)
                 .filter_map(|p| {
-                    let at = p.segments.iter().position(|s| s == segment)?;
+                    let at = p.segments.lock().unwrap().iter().position(|s| *s == segment)?;
                     Some((p.socket.clone(), p.trunk.then_some(at as u16 + 1)))
                 })
                 .collect();
@@ -112,6 +120,40 @@ pub fn plug(segment: &str, sandbox: &str, socket: OwnedFd) {
             }
         }
     });
+}
+
+/// A running sandbox's trunk joins `segment`: the VLAN it is on there,
+/// a new one unless it is on it already. None: the sandbox has no trunk.
+pub fn join(sandbox: &str, segment: &str) -> Option<u16> {
+    let ports = PORTS.lock().unwrap();
+    let port = ports.iter().find(|p| p.sandbox == sandbox && p.trunk)?;
+    let mut segments = port.segments.lock().unwrap();
+    let at = match segments.iter().position(|s| s == segment) {
+        Some(at) => at,
+        None => {
+            segments.push(segment.to_string());
+            segments.len() - 1
+        }
+    };
+    u16::try_from(at + 1).ok().filter(|vlan| *vlan < 4095)
+}
+
+/// The VLAN a sandbox's trunk is on `segment` with, if it is.
+pub fn vlan(sandbox: &str, segment: &str) -> Option<u16> {
+    let ports = PORTS.lock().unwrap();
+    let port = ports.iter().find(|p| p.sandbox == sandbox && p.trunk)?;
+    let at = port.segments.lock().unwrap().iter().position(|s| s == segment)?;
+    u16::try_from(at + 1).ok()
+}
+
+/// A running sandbox's trunk leaves `segment`; its VLAN stays unused.
+pub fn leave(sandbox: &str, segment: &str) {
+    let ports = PORTS.lock().unwrap();
+    for port in ports.iter().filter(|p| p.sandbox == sandbox && p.trunk) {
+        for s in port.segments.lock().unwrap().iter_mut().filter(|s| *s == segment) {
+            s.clear();
+        }
+    }
 }
 
 /// Disconnect a sandbox from its segment.
