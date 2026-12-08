@@ -17,7 +17,7 @@ struct PortalApp: App {
         MenuBarExtra {
             MenuContent().environment(store)
         } label: {
-            Image(systemName: store.connected ? "shippingbox.fill" : "shippingbox")
+            Image(nsImage: store.connected ? MenuBarIcon.connected : MenuBarIcon.disconnected)
         }
     }
 }

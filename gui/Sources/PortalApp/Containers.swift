@@ -753,7 +753,7 @@ struct ContainerDetail: View {
             .padding(.vertical, 8)
             Divider()
             if tab == "Logs" {
-                LogView(docker: store.docker, container: container.id)
+                LogPane(docker: store.docker, container: container.id, name: container.name)
             } else if tab == "Network" {
                 ConnectionsView(container: container, select: select)
             } else if tab == "Processes" {
@@ -843,15 +843,44 @@ struct TextPane: NSViewRepresentable {
     }
 }
 
+/// A container's log, latest lines first in mind: a note above it says when
+/// there is earlier output than the pane holds.
+struct LogPane: View {
+    let docker: Docker
+    let container: String
+    let name: String
+    @State private var earlier = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if earlier {
+                Text("Showing the latest \(LogStream.shown.formatted()) lines. Earlier output: docker logs \(name)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                Divider()
+            }
+            LogView(docker: docker, container: container) { earlier = $0 }
+                .id(container)
+        }
+        .onChange(of: container) { earlier = false }
+    }
+}
+
 struct LogView: NSViewRepresentable {
     let docker: Docker
     let container: String
+    var onEarlier: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> LogStream { LogStream() }
 
     func makeNSView(context: Context) -> TextPaneView {
         let view = TextPaneView()
         context.coordinator.onText = { [weak view] in view?.append($0) }
+        context.coordinator.onEarlier = onEarlier
         context.coordinator.start(docker, container: container)
         return view
     }

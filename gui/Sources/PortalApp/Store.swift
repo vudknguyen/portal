@@ -535,20 +535,36 @@ final class Store {
 }
 
 /// A container's output, followed live and handed to the view in batches.
+/// Only the latest `shown` lines are fetched: a log can be far more than a
+/// text view should hold, and the newest output is what is looked for.
 final class LogStream {
+    static let shown = 10_000
     private var connection: Connection?
     private let lock = NSLock()
     private var waiting = ""
     private var flushScheduled = false
     private var stopped = false
     var onText: ((String) -> Void)?
+    /// Told, once, whether the log has more than is shown.
+    var onEarlier: ((Bool) -> Void)?
 
     private static let escapes = try! NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]")
 
     func start(_ docker: Docker, container: String) {
         Thread { [self] in
             let terminal = ((try? docker.object("/containers/\(container)/json"))?["Config"] as? [String: Any])?["Tty"] as? Bool ?? false
-            guard let stream = try? docker.open("/containers/\(container)/logs?stdout=1&stderr=1&follow=1") else { return }
+            guard let stream = try? docker.open("/containers/\(container)/logs?stdout=1&stderr=1&follow=1&tail=\(LogStream.shown)") else { return }
+            // Whether anything came before: one line more than is shown.
+            Thread { [self] in
+                guard let check = try? docker.open("/containers/\(container)/logs?stdout=1&stderr=1&tail=\(LogStream.shown + 1)") else { return }
+                var decoder = LogDecoder(raw: terminal)
+                var lines = 0
+                while let data = check.next() {
+                    lines += decoder.feed(data).utf8.reduce(0) { $1 == 10 ? $0 + 1 : $0 }
+                }
+                let earlier = lines > LogStream.shown
+                DispatchQueue.main.async { self.onEarlier?(earlier) }
+            }.start()
             lock.lock()
             connection = stream
             let late = stopped
@@ -592,6 +608,7 @@ final class LogStream {
         connection = nil
         lock.unlock()
         onText = nil
+        onEarlier = nil
     }
 }
 
