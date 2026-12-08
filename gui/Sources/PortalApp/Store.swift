@@ -39,6 +39,12 @@ struct ContainerItem: Identifiable, Hashable {
     /// The coding agent that did, and whether that run of it still goes.
     var agent: String? = nil
     var agentRunning = true
+    /// That agent's session, when Portal could tell (`claude --resume <id>`).
+    var session: String? = nil
+    /// When it was last started, as Docker writes it (sorts as text).
+    var startedAt: String? = nil
+    /// Who created it, in the same form as `startedBy`.
+    var createdBy: String? = nil
     /// The folder it was started from.
     var folder: String? = nil
     /// Set when the image is not arm64 (amd64, run with Rosetta).
@@ -188,6 +194,9 @@ final class Store {
             startedBy: labels["dev.portal.started-by"],
             agent: labels["dev.portal.agent"],
             agentRunning: labels["dev.portal.agent-running"] != "false",
+            session: labels["dev.portal.agent-session"],
+            startedAt: labels["dev.portal.started-at"],
+            createdBy: labels["dev.portal.created-by"],
             folder: labels["dev.portal.cwd"],
             arch: labels["dev.portal.arch"]
         )

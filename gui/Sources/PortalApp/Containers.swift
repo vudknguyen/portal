@@ -131,7 +131,7 @@ struct AgentBadge: View {
         .font(.caption)
         .foregroundStyle(.secondary)
         .lineLimit(1)
-        .help(gone ? "Started by \(agent), which has since ended; Clean-up rules may stop it" : "Started by \(agent), which is still running")
+        .help(gone ? "Started by \(agent), which has since ended; Clean-up rules may stop it" : "Started by \(agent)")
     }
 }
 
@@ -163,8 +163,10 @@ struct StackRow: View {
     var body: some View {
         let running = members.filter(\.running).count
         let sleeping = members.contains(where: \.sleeping)
-        // The member started last says who the stack is running for.
+        // Who the stack is running for, or who started it last when it is
+        // stopped; one left behind by its agent first, as that wants notice.
         let agentMember = members.first { $0.leftBehind } ?? members.first { $0.agent != nil && $0.running }
+            ?? (running == 0 ? StackOrigin.latest(members) : nil)
         HStack(spacing: 8) {
             Button(action: toggle) {
                 Image(systemName: collapsed ? "chevron.right" : "chevron.down").font(.caption.weight(.semibold)).frame(width: 12)
@@ -588,6 +590,7 @@ struct StackDetail: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             Divider()
+            StackOrigin(members: members)
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     // Containers from outside the stack that sit on its networks belong in the picture.
@@ -609,6 +612,125 @@ struct StackDetail: View {
         }
         // For the networks' address ranges.
         .onAppear { store.loadNetworks() }
+    }
+}
+
+/// Who started a stack: the agent or app, the command and the folder, for
+/// each different "who" among its services, the latest first. Usually that
+/// is one line (`docker compose up`); a service restarted from elsewhere
+/// adds one naming it. Who created the stack is added when that was
+/// someone else.
+struct StackOrigin: View {
+    let members: [ContainerItem]
+
+    /// The service started last that has a record of who did it.
+    static func latest(_ members: [ContainerItem]) -> ContainerItem? {
+        members.filter { $0.startedBy != nil }.max { ($0.startedAt ?? "") < ($1.startedAt ?? "") }
+    }
+
+    private struct Group: Identifiable {
+        let id: String
+        let members: [ContainerItem]
+        var first: ContainerItem { members[0] }
+        var when: String { members.compactMap(\.startedAt).max() ?? "" }
+    }
+
+    var body: some View {
+        let groups = Dictionary(grouping: members.filter { $0.startedBy != nil }) { "\($0.startedBy ?? "")\u{0}\($0.folder ?? "")\u{0}\($0.session ?? "")" }
+            .map { Group(id: $0.key, members: $0.value.sorted { ($0.service ?? $0.name) < ($1.service ?? $1.name) }) }
+            .sorted { $0.when > $1.when }
+        let starters = Set(members.compactMap(\.startedBy))
+        let creators = Set(members.compactMap(\.createdBy)).subtracting(starters).sorted()
+        if !groups.isEmpty || !creators.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(groups) { group in
+                    line(group, of: groups.count)
+                }
+                ForEach(creators, id: \.self) { creator in
+                    let (who, command) = Self.split(creator)
+                    HStack(spacing: 6) {
+                        Text("Created by").foregroundStyle(.secondary)
+                        Text(who)
+                        Text(command).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                    .font(.caption)
+                    .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider()
+        }
+    }
+
+    private func line(_ group: Group, of count: Int) -> some View {
+        let c = group.first
+        let (who, command) = Self.split(c.startedBy ?? "")
+        let running = group.members.contains(where: \.running)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: c.agent != nil ? "sparkles" : "terminal").foregroundStyle(.secondary)
+                Text(count == 1 ? "Started by" : "\(group.members.map { $0.service ?? $0.name }.joined(separator: ", ")) started by")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(who).fontWeight(.medium).lineLimit(1)
+                if c.agent != nil {
+                    // Whether that run of the agent still goes.
+                    Text(c.agentRunning ? "· running" : (running ? "· gone, left it running" : "· ended"))
+                        .foregroundStyle(c.agentRunning || !running ? Color.secondary : Color.orange)
+                        .help(c.agentRunning ? "That run of \(c.agent ?? "") is still going" : "That run of \(c.agent ?? "") has ended")
+                }
+                Spacer(minLength: 8)
+                if let when = Self.ago(group.when) {
+                    Text(when).foregroundStyle(.secondary).help(group.when)
+                }
+            }
+            HStack(spacing: 10) {
+                // The app itself (Portal) names no command but itself.
+                if command != who {
+                    Text(command).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                }
+                // An app's own folder (/) says nothing.
+                if let folder = c.folder, !folder.isEmpty, folder != "/" {
+                    Button {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder)
+                    } label: {
+                        Label((folder as NSString).abbreviatingWithTildeInPath, systemImage: "folder")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .buttonStyle(.link)
+                    .help("Show \(folder) in the Finder")
+                }
+                if let session = c.session {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(session, forType: .string)
+                    } label: {
+                        Label("session " + session.prefix(8), systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.link)
+                    .help("Copy the session ID, \(session): `claude --resume \(session)` returns to it")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 22)
+        }
+        .font(.callout)
+    }
+
+    /// "Claude Code in Terminal: docker compose up -d" → who, and the command.
+    static func split(_ startedBy: String) -> (String, String) {
+        guard let colon = startedBy.range(of: ": ") else { return (startedBy, "") }
+        return (String(startedBy[..<colon.lowerBound]), String(startedBy[colon.upperBound...]))
+    }
+
+    /// "2 hours ago", from Docker's time (fractions of a second left out).
+    static func ago(_ time: String) -> String? {
+        guard time.count >= 19, let date = ISO8601DateFormatter().date(from: time.prefix(19) + "Z") else { return nil }
+        return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
     }
 }
 

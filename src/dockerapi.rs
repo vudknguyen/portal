@@ -1343,14 +1343,21 @@ fn hostname_of(c: &Container) -> String {
 /// `dev.portal.started-by` (who and the command), `dev.portal.agent`,
 /// `dev.portal.agent-session`, `dev.portal.agent-running` (whether that run
 /// of the agent is still going: `docker ps --filter
-/// label=dev.portal.agent-running=false` lists what agents left behind) and
-/// `dev.portal.cwd`. They are not stored with the labels it was created
-/// with, which Compose compares.
+/// label=dev.portal.agent-running=false` lists what agents left behind),
+/// `dev.portal.cwd`, `dev.portal.started-at` (when, as in `State.StartedAt`)
+/// and `dev.portal.created-by` (who created it, when known). They are not
+/// stored with the labels it was created with, which Compose compares.
 fn labels(c: &Container) -> serde_json::Map<String, Value> {
     let mut labels = c.body["Labels"].as_object().cloned().unwrap_or_default();
     // Not arm64: it runs with Rosetta.
     if c.arch != "arm64" {
         labels.insert("dev.portal.arch".into(), json!(c.arch));
+    }
+    if let Some(created) = &c.created_by {
+        labels.insert("dev.portal.created-by".into(), json!(created.describe()));
+    }
+    if let Some(started) = c.started {
+        labels.insert("dev.portal.started-at".into(), json!(rfc3339(started)));
     }
     if let Some(origin) = &c.origin {
         labels.insert("dev.portal.started-by".into(), json!(origin.describe()));
