@@ -247,6 +247,12 @@ docker pause portal-smoke-cp >/dev/null 2>&1
 docker stop -t 1 portal-smoke-cp >/dev/null 2>&1
 check "a paused container can be stopped" "exited" "$(docker inspect portal-smoke-cp --format '{{.State.Status}}' 2>/dev/null)"
 check "a stopped container: zero stats, and top says it is not running" "0 1" "$(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/containers/portal-smoke-cp/stats?stream=false&one-shot=true' | python3 -c 'import json, sys; print(json.load(sys.stdin)["memory_stats"]["usage"])' 2>/dev/null) $(docker top portal-smoke-cp 2>&1 | grep -c 'is not running')"
+# A stopped container's files, through a VM booted for the copy (not
+# /tmp: Portal's is in memory, and empty once the container stops).
+check "docker cp out of a stopped container" "root" "$(docker cp portal-smoke-cp:/etc/passwd - 2>/dev/null | tar -xO 2>/dev/null | head -1 | cut -d: -f1)"
+echo stays > "$work/stays"
+docker cp "$work/stays" portal-smoke-cp:/stays >/dev/null 2>&1
+check "docker cp into a stopped container keeps the file" "stays" "$(docker cp portal-smoke-cp:/stays - 2>/dev/null | tar -xO 2>/dev/null)"
 docker rm -f portal-smoke-ro portal-smoke-cp >/dev/null 2>&1
 
 # What is in use is kept: an image, a network, a volume.
