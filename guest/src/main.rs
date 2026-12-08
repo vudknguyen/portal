@@ -380,12 +380,20 @@ fn switch_root(dev: &str) -> Result<(), String> {
         if !mounted {
             return Err(os_err("mount root disk"));
         }
-        for dir in ["dev", "proc", "sys", "tmp", "run"] {
+        for dir in ["dev", "proc", "sys", "run"] {
             let (from, to) = (cstr(&format!("/{dir}")), cstr(&format!("/newroot/{dir}")));
             libc::mkdir(to.as_ptr(), 0o755);
             if libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) != 0 {
                 return Err(os_err(&format!("move /{dir}")));
             }
+        }
+        // /tmp is the root disk's own, as with Docker: what a program
+        // leaves there is still there after a stop and a start. The
+        // memory-backed one the boot used goes; a disk without a /tmp gets
+        // one anyone can write to (sticky, as usual).
+        libc::umount2(c"/tmp".as_ptr(), libc::MNT_DETACH);
+        if libc::mkdir(c"/newroot/tmp".as_ptr(), 0o1777) == 0 {
+            libc::chmod(c"/newroot/tmp".as_ptr(), 0o1777);
         }
         if libc::chdir(c"/newroot".as_ptr()) != 0
             || libc::mount(c".".as_ptr(), c"/".as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()) != 0
