@@ -243,11 +243,11 @@ pub fn run(args: Vec<String>) {
             eprintln!("invalid VM configuration: {}", e.localizedDescription());
             std::process::exit(1);
         }
-        if mode != "bench" {
-            if let Err(e) = config.validateSaveRestoreSupportWithError() {
-                eprintln!("save/restore unsupported: {}", e.localizedDescription());
-                std::process::exit(1);
-            }
+        if mode != "bench"
+            && let Err(e) = config.validateSaveRestoreSupportWithError()
+        {
+            eprintln!("save/restore unsupported: {}", e.localizedDescription());
+            std::process::exit(1);
         }
         // Main-queue VM: all calls and callbacks happen on the main thread.
         let vm = VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config);

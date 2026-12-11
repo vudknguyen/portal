@@ -310,7 +310,7 @@ impl Server {
                 out.extend_from_slice(&(fs.f_type as u32).to_le_bytes());
                 out.extend_from_slice(&(fs.f_bsize as u32).to_le_bytes());
                 for field in [fs.f_blocks, fs.f_bfree, fs.f_bavail, fs.f_files, fs.f_ffree] {
-                    out.extend_from_slice(&(field as u64).to_le_bytes());
+                    out.extend_from_slice(&field.to_le_bytes());
                 }
                 out.extend_from_slice(&[0u8; 8]);
                 out.extend_from_slice(&(fs.f_namelen as u32).to_le_bytes());

@@ -1088,7 +1088,7 @@ mod nft {
         buf.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
         buf.extend_from_slice(&kind.to_ne_bytes());
         buf.extend_from_slice(data);
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }
@@ -1121,7 +1121,8 @@ mod nft {
         out.extend_from_slice(body);
     }
 
-    fn expr(buf: &mut Vec<u8>, name: &str, data: Option<&dyn Fn(&mut Vec<u8>)>) {
+    type Fill<'a> = dyn Fn(&mut Vec<u8>) + 'a;
+    fn expr(buf: &mut Vec<u8>, name: &str, data: Option<&Fill<'_>>) {
         nested(buf, 1, |b| {
             attr(b, 1, &text(name));
             if let Some(data) = data {

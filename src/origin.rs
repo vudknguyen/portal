@@ -61,15 +61,15 @@ pub fn of(pid: i32) -> Option<Origin> {
             break;
         }
         let Some(process) = Process::read(at) else { break };
-        if origin.agent.is_none() {
-            if let Some(name) = agent_name(&process.path, &process.argv) {
-                origin.agent = Some(Agent {
-                    name: name.to_string(),
-                    pid: at,
-                    started: process.started,
-                    session: session(&process.argv),
-                });
-            }
+        if origin.agent.is_none()
+            && let Some(name) = agent_name(&process.path, &process.argv)
+        {
+            origin.agent = Some(Agent {
+                name: name.to_string(),
+                pid: at,
+                started: process.started,
+                session: session(&process.argv),
+            });
         }
         if let Some(app) = app_name(&process.path) {
             // The outermost app: Cursor, not its helper.
@@ -280,7 +280,7 @@ fn command_line(argv: &[String], path: &str) -> String {
         let word = if i == 0 {
             match base(arg) {
                 _ if plugin.is_some() => continue,
-                name if name.is_empty() => base(path).to_string(),
+                "" => base(path).to_string(),
                 name => name.to_string(),
             }
         } else if i == 1 && plugin.is_some() {

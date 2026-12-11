@@ -742,11 +742,11 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
     };
     // keep: true has the sandbox outlive this daemon.
     sandbox.req = req.clone();
-    if req["keep"].as_bool() == Some(true) {
-        if let Err(e) = sandbox.keep() {
-            sandbox.stop();
-            return Err(e);
-        }
+    if req["keep"].as_bool() == Some(true)
+        && let Err(e) = sandbox.keep()
+    {
+        sandbox.stop();
+        return Err(e);
     }
     let reply = json!({
         "id": sandbox.id,
@@ -1156,10 +1156,10 @@ pub fn run() -> ! {
         }
     }
     // They were the Docker API's, so it serves again without being asked.
-    if !adopted.is_empty() {
-        if let Err(e) = crate::dockerapi::serve(&state) {
-            eprintln!("[portald] docker api: {e}");
-        }
+    if !adopted.is_empty()
+        && let Err(e) = crate::dockerapi::serve(&state)
+    {
+        eprintln!("[portald] docker api: {e}");
     }
     // No spare VM is booted in advance: Docker containers never use one.
     // With PORTAL_POOL set, the first `create` of a kind starts one for the next.

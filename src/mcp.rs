@@ -314,10 +314,10 @@ pub fn run() -> ! {
                 "error": { "code": -32700, "message": format!("parse error: {e}") }
             })),
         };
-        if let Some(reply) = reply {
-            if writeln!(stdout, "{reply}").and_then(|_| stdout.flush()).is_err() {
-                break;
-            }
+        if let Some(reply) = reply
+            && writeln!(stdout, "{reply}").and_then(|_| stdout.flush()).is_err()
+        {
+            break;
         }
     }
     std::process::exit(0);

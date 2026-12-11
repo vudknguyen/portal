@@ -91,9 +91,8 @@ fn is_internal(ip: IpAddr) -> bool {
                 && (s[5] == 0xffff || s[5] == 0)
                 && (s[6], s[7]) != (0, 0)
                 && (s[6], s[7]) != (0, 1)
+                || s[0] == 0x64 && s[1] == 0xff9b
             {
-                Some(v4(s[6], s[7]))
-            } else if s[0] == 0x64 && s[1] == 0xff9b {
                 Some(v4(s[6], s[7]))
             } else if s[0] == 0x2002 {
                 Some(v4(s[1], s[2]))

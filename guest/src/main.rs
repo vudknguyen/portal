@@ -1738,10 +1738,8 @@ fn session(conn: File) {
             if make {
                 make_dirs(&cwd);
             }
-            if make || enter {
-                if libc::chdir(cwd.as_ptr()) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+            if (make || enter) && libc::chdir(cwd.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
             }
             // The agent is exempt from out-of-memory kills; what it runs is not.
             let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);

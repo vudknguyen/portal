@@ -81,10 +81,10 @@ unsafe fn find_surface(layer: &AnyObject, depth: usize, log: bool) -> Option<Ret
             let class: Retained<NSString> = msg_send![layer, className];
             eprintln!("[layers] {}{} contents={}", "  ".repeat(depth), class, contents.is_some());
         }
-        if let Some(c) = contents {
-            if CFGetTypeID(Retained::as_ptr(&c) as *const c_void) == IOSurfaceGetTypeID() {
-                return Some(c);
-            }
+        if let Some(c) = contents
+            && CFGetTypeID(Retained::as_ptr(&c) as *const c_void) == IOSurfaceGetTypeID()
+        {
+            return Some(c);
         }
         let subs: Option<Retained<NSArray<AnyObject>>> = msg_send![layer, sublayers];
         for sub in subs.iter().flat_map(|a| a.iter()) {
@@ -118,7 +118,7 @@ fn capture_iosurface(view: &VZVirtualMachineView, path: &str, log: bool) {
         let mut lit = 0usize;
         for y in 0..h {
             let row = std::slice::from_raw_parts(base.add(y * stride), w * 4);
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 // BGRA -> RGBA
                 rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 if px[0] as u16 + px[1] as u16 + px[2] as u16 > 48 {

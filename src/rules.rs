@@ -137,10 +137,10 @@ fn volume_rule() -> Value {
 /// Saved rules, with the kinds of rule added since they were saved (off):
 /// so they show up to be turned on.
 pub fn with_new_kinds(mut value: Value) -> Value {
-    if let Some(rules) = value["rules"].as_array_mut() {
-        if !rules.iter().any(|r| r.get("volumes").is_some()) {
-            rules.push(volume_rule());
-        }
+    if let Some(rules) = value["rules"].as_array_mut()
+        && !rules.iter().any(|r| r.get("volumes").is_some())
+    {
+        rules.push(volume_rule());
     }
     value
 }

@@ -149,10 +149,9 @@ static WAKING: Mutex<()> = Mutex::new(());
 static TRAFFIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The VM and its socket device, for waking it from any thread.
-static MACHINE: std::sync::OnceLock<(
-    Arc<MainOnly<Retained<VZVirtualMachine>>>,
-    Arc<MainOnly<Retained<VZVirtioSocketDevice>>>,
-)> = std::sync::OnceLock::new();
+type Shared<T> = Arc<MainOnly<Retained<T>>>;
+static MACHINE: std::sync::OnceLock<(Shared<VZVirtualMachine>, Shared<VZVirtioSocketDevice>)> =
+    std::sync::OnceLock::new();
 /// Where the sleep is marked for others to see: `<id>.asleep` next to the
 /// socket, present while the VM sleeps.
 static MARK: std::sync::OnceLock<String> = std::sync::OnceLock::new();

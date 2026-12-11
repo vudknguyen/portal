@@ -47,13 +47,16 @@ const ENGINE_SOCKET: &str = "/run/docker.sock";
 type Fail = (u16, String);
 type Reply = Result<(u16, Value), Fail>;
 
+/// One piece of output: stream kind, arrival time (ns since 1970), bytes.
+type Chunk = (u8, u64, Vec<u8>);
+
 /// A container's output, kept for `logs` and streamed to `attach`.
 #[derive(Default)]
 struct Log {
     /// (stream kind, when it arrived in nanoseconds since 1970, bytes) in
     /// arrival order, and whether the process ended. A time of 0 is not
     /// known (output kept by a Portal that did not record times).
-    chunks: Mutex<(Vec<(u8, u64, Vec<u8>)>, bool, usize)>,
+    chunks: Mutex<(Vec<Chunk>, bool, usize)>,
     changed: Condvar,
     /// The same output on disk, as frames of kind, length (u32 LE) and
     /// bytes; a kind with its top bit set (`TIMED`) has the time (u64 LE)
@@ -130,10 +133,10 @@ impl Log {
             bytes.extend_from_slice(&Log::frame(*kind, *time, data));
         }
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &*path)).is_ok() {
-            if let Ok(new) = std::fs::OpenOptions::new().append(true).open(&*path) {
-                *f = new;
-            }
+        if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &*path)).is_ok()
+            && let Ok(new) = std::fs::OpenOptions::new().append(true).open(&*path)
+        {
+            *f = new;
         }
     }
 
@@ -405,7 +408,7 @@ impl Container {
             restarts: 0,
             asked_to_stop: false,
             paused: false,
-            left_running: Some(state["Run"].clone()).filter(|_| state["Status"] == "running"),
+            left_running: (state["Status"] == "running").then(|| state["Run"].clone()),
             origin: Origin::from_json(&state["Origin"]),
             created_by: Origin::from_json(&state["CreatedBy"]),
             id,
@@ -2111,7 +2114,7 @@ impl Api {
         };
         let _ = client::control(&sandbox, &format!("hostname {hostname}"));
         if let Some(size) = shm_size(&body) {
-            client::control(&sandbox, &format!("shm {size}")).map_err(|e| abandon(e))?;
+            client::control(&sandbox, &format!("shm {size}")).map_err(&abandon)?;
         }
         let gateway = match network {
             true => client::control_reply(&sandbox, "gateway")
@@ -2123,7 +2126,7 @@ impl Api {
         let trunk = usize::from(network);
         for (n, link) in links.iter().enumerate() {
             client::control(&sandbox, &format!("vlan eth{trunk} {} {} 255.255.255.0", n + 1, link.address))
-                .map_err(|e| abandon(e))?;
+                .map_err(&abandon)?;
         }
 
         // Published ports appear on localhost.
@@ -2153,12 +2156,12 @@ impl Api {
 
         self.refresh_hosts_with(Some((&id, &sandbox, &gateway)));
         if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
-            client::control(&sandbox, "readonly").map_err(|e| abandon(e))?;
+            client::control(&sandbox, "readonly").map_err(&abandon)?;
         }
         // Last of the setup: after it the VM's disks cannot be opened.
-        let caps = capabilities(host_config).map_err(|e| abandon(e))?;
+        let caps = capabilities(host_config).map_err(&abandon)?;
         if caps.is_some() {
-            client::control(&sandbox, "confine").map_err(|e| abandon(e))?;
+            client::control(&sandbox, "confine").map_err(&abandon)?;
         }
 
         // The container's main process.
@@ -2325,7 +2328,7 @@ impl Api {
             self.changed.notify_all();
         }
         for remote in &remotes {
-            remote_volume(remote, &sandbox).map_err(|e| abandon(e))?;
+            remote_volume(remote, &sandbox).map_err(&abandon)?;
         }
         Ok((sandbox, mounts.names))
     }
@@ -2474,10 +2477,10 @@ impl Api {
             let mut shares: Vec<PathBuf> = folders.to_vec();
             for (names, body) in &members {
                 for name in names {
-                    if let Some(segment) = self.network(name).and_then(|n| n["Id"].as_str().map(String::from)) {
-                        if !all_segments.contains(&segment) {
-                            all_segments.push(segment);
-                        }
+                    if let Some(segment) = self.network(name).and_then(|n| n["Id"].as_str().map(String::from))
+                        && !all_segments.contains(&segment)
+                    {
+                        all_segments.push(segment);
                     }
                 }
                 for folder in bind_dirs(body) {
@@ -2944,11 +2947,11 @@ impl Api {
         let Some(origin) = origin else { return };
         let mut inner = self.inner.lock().unwrap();
         let Some(id) = inner.resolve(key) else { return };
-        if let Some(c) = inner.containers.get_mut(&id) {
-            if c.origin.as_ref() != Some(&origin) {
-                c.origin = Some(origin);
-                c.save();
-            }
+        if let Some(c) = inner.containers.get_mut(&id)
+            && c.origin.as_ref() != Some(&origin)
+        {
+            c.origin = Some(origin);
+            c.save();
         }
     }
 
@@ -3106,13 +3109,13 @@ impl Api {
                     self.refresh_hosts();
                 }
                 // Every 10 minutes, the disk space freed meanwhile goes back.
-                if round % 120 == 0 {
+                if round.is_multiple_of(120) {
                     let api = self.clone();
                     std::thread::spawn(move || api.discard_all());
                 }
                 let minutes =
                     std::env::var("PORTAL_SLEEP_MINUTES").ok().and_then(|m| m.parse::<u64>().ok()).unwrap_or(10);
-                if minutes == 0 || round % 6 != 0 {
+                if minutes == 0 || !round.is_multiple_of(6) {
                     continue;
                 }
                 let limit = Duration::from_secs(minutes * 60);
@@ -3143,10 +3146,10 @@ impl Api {
                     let idle = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm }))
                         .ok()
                         .and_then(|r| r["seconds"].as_u64());
-                    if idle.is_some_and(|secs| secs >= limit.as_secs()) {
-                        if let Err(e) = self.sleep_stack(&project) {
-                            eprintln!("[docker] {project}: cannot sleep: {e}");
-                        }
+                    if idle.is_some_and(|secs| secs >= limit.as_secs())
+                        && let Err(e) = self.sleep_stack(&project)
+                    {
+                        eprintln!("[docker] {project}: cannot sleep: {e}");
                     }
                 }
             }
@@ -3280,10 +3283,10 @@ impl Api {
                 Some(_) => {
                     // The stack's trunk: the next VLAN on it, for every cell.
                     let mut inner = self.inner.lock().unwrap();
-                    if let Some(pod) = inner.pods.values_mut().find(|pod| pod.vm == vm) {
-                        if !pod.segments.contains(&segment) {
-                            pod.segments.push(segment.clone());
-                        }
+                    if let Some(pod) = inner.pods.values_mut().find(|pod| pod.vm == vm)
+                        && !pod.segments.contains(&segment)
+                    {
+                        pod.segments.push(segment.clone());
                     }
                     drop(inner);
                     client::control(&sandbox, &format!("net-add eth1.{vlan} {}", link.address))
@@ -3361,10 +3364,10 @@ impl Api {
                 let report = client::control_reply(&sandbox, "stats")
                     .map(|r| String::from_utf8_lossy(&r).into_owned())
                     .unwrap_or_default();
-                if oom_kills(&report) > 0 {
-                    if let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id) {
-                        c.oom_killed = true;
-                    }
+                if oom_kills(&report) > 0
+                    && let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id)
+                {
+                    c.oom_killed = true;
                 }
             }
             if keeps_data && !vm_gone {
@@ -3405,7 +3408,7 @@ impl Api {
                     let _ = daemon::handle(&self.daemon, &json!({ "op": "resume", "id": sandbox }));
                     repause.push(id.clone());
                 }
-                let session = Some(&sandbox).filter(|_| alive.contains(&vm)).and_then(|sandbox| {
+                let session = alive.contains(&vm).then_some(&sandbox).and_then(|sandbox| {
                     let mut session = client::connect(sandbox).ok()?;
                     let mut hello = Vec::new();
                     proto::write_frame(&mut hello, proto::ATTACH, &[]).unwrap();
@@ -3882,14 +3885,14 @@ impl Api {
         // A kill is answered once the container has exited, as Docker does.
         // It must work even when the guest no longer answers: after a
         // moment, the VM itself goes.
-        if let (libc::SIGKILL, Some(sandbox)) = (signal, sandbox) {
-            if !self.wait_exit(&id, Some(Duration::from_secs(3))) {
-                match sandbox.split_once('@') {
-                    Some((vm, cell)) => drop(client::control(vm, &format!("cell-stop {cell}"))),
-                    None => drop(daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }))),
-                }
-                self.wait_exit(&id, Some(Duration::from_secs(5)));
+        if let (libc::SIGKILL, Some(sandbox)) = (signal, sandbox)
+            && !self.wait_exit(&id, Some(Duration::from_secs(3)))
+        {
+            match sandbox.split_once('@') {
+                Some((vm, cell)) => drop(client::control(vm, &format!("cell-stop {cell}"))),
+                None => drop(daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }))),
             }
+            self.wait_exit(&id, Some(Duration::from_secs(5)));
         }
         Ok((204, Value::Null))
     }
@@ -4431,10 +4434,11 @@ impl Api {
             Ok(id) => id,
             Err(e) => return fail(reader.get_ref(), e),
         };
-        if req.method == "POST" && req.path.trim_matches('/') == "build" {
-            if let Some(origin) = req.origin() {
-                record_build(&origin, build_tags(req));
-            }
+        if req.method == "POST"
+            && req.path.trim_matches('/') == "build"
+            && let Some(origin) = req.origin()
+        {
+            record_build(&origin, build_tags(req));
         }
         // BuildKit's builds go over gRPC, tags and all; which images it
         // tagged meanwhile, the engine's events say afterwards.
@@ -5687,9 +5691,7 @@ impl Api {
     /// The images and the build cache's size, when the engine is up (it is
     /// not started for this). Also forgets builds of tags that are gone.
     fn image_facts(&self) -> Option<(Vec<rules::ImageFacts>, Option<u64>)> {
-        if self.engine.lock().unwrap().id.is_none() {
-            return None;
-        }
+        self.engine.lock().unwrap().id.as_ref()?;
         let (status, body) = self.engine_request("GET", "/images/json").ok()?;
         let listed: Vec<Value> = serde_json::from_slice(&body).ok().filter(|_| status == 200)?;
         let used: Vec<String> = self.inner.lock().unwrap().containers.values().map(|c| c.image_id.clone()).collect();
@@ -5833,8 +5835,7 @@ impl Api {
                 ("container", rules::Action::Stop) => self.stop(&step.id, &none).map(drop).map_err(|(_, e)| e),
                 ("container", rules::Action::Remove) => self.remove(&step.id, &none).map(drop).map_err(|(_, e)| e),
                 ("container", rules::Action::Sleep) => {
-                    let project =
-                        self.inner.lock().unwrap().containers.get(&step.id).and_then(stack_of).map(String::from);
+                    let project = self.inner.lock().unwrap().containers.get(&step.id).and_then(stack_of);
                     match project {
                         Some(project) if slept.contains(&project) => continue,
                         Some(project) => {
