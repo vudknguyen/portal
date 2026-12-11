@@ -18,7 +18,10 @@ struct SettingsView: View {
     var body: some View {
         Form {
             SwiftUI.Section {
-                Picker("Stack memory ceiling", selection: Binding(get: { store.stackMemoryDefault }, set: { store.setStackMemoryDefault($0) })) {
+                Picker(
+                    "Stack memory ceiling",
+                    selection: Binding(get: { store.stackMemoryDefault }, set: { store.setStackMemoryDefault($0) })
+                ) {
                     Text("Portal's default (\(memoryText(store.builtinStackMemory)))").tag(Int?.none)
                     Divider()
                     ForEach(memoryChoices(upTo: store.macMemory), id: \.self) { mb in
@@ -27,10 +30,12 @@ struct SettingsView: View {
                 }
                 .disabled(!store.connected)
             } footer: {
-                Text("The most memory a Compose stack's VM can take, unless the stack sets its own (in the app, or with the label dev.portal.stack-memory). A VM takes from your Mac only what its programs use, so a higher ceiling costs little until they need it. A stack gets a new ceiling when it starts again.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(
+                    "The most memory a Compose stack's VM can take, unless the stack sets its own (in the app, or with the label dev.portal.stack-memory). A VM takes from your Mac only what its programs use, so a higher ceiling costs little until they need it. A stack gets a new ceiling when it starts again."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)
@@ -72,9 +77,11 @@ struct StackMemorySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Memory for \(stack)").font(.headline)
-            Text("The most memory the stack's VM can take. It takes from your Mac only what its programs use, so a higher ceiling costs little until they need it.")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "The most memory the stack's VM can take. It takes from your Mac only what its programs use, so a higher ceiling costs little until they need it."
+            )
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
             Picker("Ceiling", selection: $choice) {
                 Text("As the stack or your default says").tag(Int?.none)
                 Divider()
@@ -83,10 +90,12 @@ struct StackMemorySheet: View {
                 }
             }
             .frame(maxWidth: 320)
-            Text("It has \(memoryText(current)) now. A new ceiling takes effect when the stack starts again: its containers stop, and start in a new VM.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "It has \(memoryText(current)) now. A new ceiling takes effect when the stack starts again: its containers stop, and start in a new VM."
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
             HStack {
                 SettingsLink { Text("Default for all stacks…") }
                 Spacer()

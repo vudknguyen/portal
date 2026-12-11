@@ -31,7 +31,10 @@ final class StackLogFeed {
         var following = false
         var running = false
         var connection: Connection?
-        init(id: String, service: Int) { self.id = id; self.service = service }
+        init(id: String, service: Int) {
+            self.id = id
+            self.service = service
+        }
     }
 
     private let docker: Docker
@@ -56,17 +59,24 @@ final class StackLogFeed {
         for (n, c) in containers.enumerated() {
             let member = Member(id: c.id, service: c.service)
             member.running = c.running
-            lock.lock(); members[c.id] = member; lock.unlock()
+            lock.lock()
+            members[c.id] = member
+            lock.unlock()
             group.enter()
             Thread { [self] in
-                let found = fetch(member, path: "/containers/\(c.id)/logs?stdout=1&stderr=1&timestamps=1&tail=\(Self.history)")
-                lock.lock(); history[n] = found; lock.unlock()
+                let found = fetch(
+                    member, path: "/containers/\(c.id)/logs?stdout=1&stderr=1&timestamps=1&tail=\(Self.history)")
+                lock.lock()
+                history[n] = found
+                lock.unlock()
                 group.leave()
             }.start()
         }
         group.notify(queue: .main) { [self] in
             guard !stopped else { return }
-            lock.lock(); let history = history; lock.unlock()
+            lock.lock()
+            let history = history
+            lock.unlock()
             // Merged by time; a stable sort keeps each service's own order.
             let merged = history.enumerated()
                 .flatMap { n, lines in lines.enumerated().map { (n, $0.offset, $0.element) } }
@@ -74,7 +84,10 @@ final class StackLogFeed {
                 .map(\.2)
             lines = Array(merged.suffix(Self.kept))
             onLines?(lines, true)
-            lock.lock(); loaded = true; let all = Array(members.values); lock.unlock()
+            lock.lock()
+            loaded = true
+            let all = Array(members.values)
+            lock.unlock()
             for member in all { follow(member) }
         }
     }
@@ -83,14 +96,19 @@ final class StackLogFeed {
     /// again.
     func update(_ containers: [(id: String, service: Int, running: Bool)]) {
         lock.lock()
-        guard loaded, !stopped else { lock.unlock(); return }
+        guard loaded, !stopped else {
+            lock.unlock()
+            return
+        }
         var started: [Member] = []
         for c in containers {
-            let member = members[c.id] ?? {
-                let new = Member(id: c.id, service: c.service)
-                members[c.id] = new
-                return new
-            }()
+            let member =
+                members[c.id]
+                ?? {
+                    let new = Member(id: c.id, service: c.service)
+                    members[c.id] = new
+                    return new
+                }()
             if c.running && !member.running { started.append(member) }
             member.running = c.running
         }
@@ -100,23 +118,37 @@ final class StackLogFeed {
 
     private func follow(_ member: Member) {
         lock.lock()
-        guard !member.following, !stopped else { lock.unlock(); return }
+        guard !member.following, !stopped else {
+            lock.unlock()
+            return
+        }
         member.following = true
         let since = member.last.isEmpty ? "" : "&since=" + Self.justAfter(member.last)
         lock.unlock()
         Thread { [self] in
-            _ = fetch(member, path: "/containers/\(member.id)/logs?stdout=1&stderr=1&timestamps=1&follow=1" + since, live: true)
-            lock.lock(); member.following = false; member.connection = nil; lock.unlock()
+            _ = fetch(
+                member, path: "/containers/\(member.id)/logs?stdout=1&stderr=1&timestamps=1&follow=1" + since,
+                live: true)
+            lock.lock()
+            member.following = false
+            member.connection = nil
+            lock.unlock()
         }.start()
     }
 
     /// Read a log request to its end: its lines, or (live) each line handed
     /// to the pane as it comes.
     private func fetch(_ member: Member, path: String, live: Bool = false) -> [Line] {
-        let terminal = ((try? docker.object("/containers/\(member.id)/json"))?["Config"] as? [String: Any])?["Tty"] as? Bool ?? false
+        let terminal =
+            ((try? docker.object("/containers/\(member.id)/json"))?["Config"] as? [String: Any])?["Tty"] as? Bool
+            ?? false
         guard let stream = try? docker.open(path) else { return [] }
         lock.lock()
-        if stopped { lock.unlock(); stream.cancel(); return [] }
+        if stopped {
+            lock.unlock()
+            stream.cancel()
+            return []
+        }
         if live { member.connection = stream }
         lock.unlock()
         var decoder = LogDecoder(raw: terminal)
@@ -131,7 +163,9 @@ final class StackLogFeed {
                 batch.append(Self.line(raw, service: member.service))
             }
             guard let latest = batch.last else { continue }
-            lock.lock(); member.last = max(member.last, latest.time); lock.unlock()
+            lock.lock()
+            member.last = max(member.last, latest.time)
+            lock.unlock()
             if live { deliver(batch) } else { found += batch }
         }
         return found
@@ -139,8 +173,10 @@ final class StackLogFeed {
 
     /// "TIME text" → a line, its terminal colours and carriage returns gone.
     private static func line(_ raw: String, service: Int) -> Line {
-        let (time, text) = raw.firstIndex(of: " ").map { (String(raw[..<$0]), String(raw[raw.index(after: $0)...])) } ?? ("", raw)
-        let clean = LogStream.escapes.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+        let (time, text) =
+            raw.firstIndex(of: " ").map { (String(raw[..<$0]), String(raw[raw.index(after: $0)...])) } ?? ("", raw)
+        let clean = LogStream.escapes.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
         return Line(time: time, service: service, text: clean.replacingOccurrences(of: "\r", with: ""))
     }
 
@@ -151,7 +187,10 @@ final class StackLogFeed {
         var seconds = Int(date.timeIntervalSince1970)
         let digits = time.dropFirst(20).prefix { $0.isNumber }
         var nanos = (Int(String(digits).padding(toLength: 9, withPad: "0", startingAt: 0)) ?? 0) + 1
-        if nanos >= 1_000_000_000 { seconds += 1; nanos -= 1_000_000_000 }
+        if nanos >= 1_000_000_000 {
+            seconds += 1
+            nanos -= 1_000_000_000
+        }
         return "\(seconds).\(String(format: "%09d", nanos))"
     }
 
@@ -243,7 +282,10 @@ struct StackLogPane: NSViewRepresentable {
     let times: Bool
 
     static func colour(_ n: Int) -> NSColor {
-        let colours: [NSColor] = [.systemBlue, .systemGreen, .systemOrange, .systemPink, .systemPurple, .systemTeal, .systemYellow, .systemRed, .systemIndigo, .systemBrown, .systemMint, .systemCyan]
+        let colours: [NSColor] = [
+            .systemBlue, .systemGreen, .systemOrange, .systemPink, .systemPurple, .systemTeal, .systemYellow,
+            .systemRed, .systemIndigo, .systemBrown, .systemMint, .systemCyan,
+        ]
         return colours[n % colours.count]
     }
 
@@ -301,7 +343,10 @@ struct StackLogPane: NSViewRepresentable {
     /// Docker's UTC time as the Mac's clock reads it, to the millisecond.
     private static func local(_ time: String) -> String {
         guard time.count >= 20, let date = parse.date(from: time.prefix(19) + "Z") else { return time }
-        let millis = Double(String(time.dropFirst(20).prefix(3)).padding(toLength: 3, withPad: "0", startingAt: 0)).map { $0 / 1000 } ?? 0
+        let millis =
+            Double(String(time.dropFirst(20).prefix(3)).padding(toLength: 3, withPad: "0", startingAt: 0)).map {
+                $0 / 1000
+            } ?? 0
         return format.string(from: date.addingTimeInterval(millis))
     }
 
@@ -314,13 +359,19 @@ struct StackLogPane: NSViewRepresentable {
         let out = NSMutableAttributedString()
         for line in lines where !coordinator.hidden.contains(line.service) {
             let name = line.service < coordinator.services.count ? coordinator.services[line.service] : "?"
-            out.append(NSAttributedString(string: name.padding(toLength: width, withPad: " ", startingAt: 0) + " | ",
-                                          attributes: [.font: bold, .foregroundColor: colour(line.service)]))
+            out.append(
+                NSAttributedString(
+                    string: name.padding(toLength: width, withPad: " ", startingAt: 0) + " | ",
+                    attributes: [.font: bold, .foregroundColor: colour(line.service)]))
             if coordinator.times {
                 let shown = local(line.time)
-                out.append(NSAttributedString(string: shown + "  ", attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
+                out.append(
+                    NSAttributedString(
+                        string: shown + "  ", attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
             }
-            out.append(NSAttributedString(string: line.text + "\n", attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+            out.append(
+                NSAttributedString(
+                    string: line.text + "\n", attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
         }
         return out
     }

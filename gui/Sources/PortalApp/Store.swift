@@ -125,7 +125,9 @@ final class Store {
         monitor.start()
         // "Up 3 minutes" goes stale without an event; a slow tick fixes it.
         ticker = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            guard let self, self.connected, NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized }) else { return }
+            guard let self, self.connected, NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized }) else {
+                return
+            }
             self.refresh()
         }
     }
@@ -175,7 +177,9 @@ final class Store {
     private static func container(_ c: [String: Any]) -> ContainerItem {
         let labels = c["Labels"] as? [String: String] ?? [:]
         let ports = (c["Ports"] as? [[String: Any]] ?? []).compactMap { p -> PortBinding? in
-            guard let host = p["PublicPort"] as? Int, let inside = p["PrivatePort"] as? Int, host > 0 else { return nil }
+            guard let host = p["PublicPort"] as? Int, let inside = p["PrivatePort"] as? Int, host > 0 else {
+                return nil
+            }
             return PortBinding(host: host, container: inside)
         }
         let attached = (c["NetworkSettings"] as? [String: Any])?["Networks"] as? [String: [String: Any]] ?? [:]
@@ -190,10 +194,15 @@ final class Store {
             project: labels["com.docker.compose.project"],
             command: c["Command"] as? String ?? "",
             service: labels["com.docker.compose.service"],
-            dependsOn: (labels["com.docker.compose.depends_on"] ?? "").split(separator: ",").compactMap { $0.split(separator: ":").first.map(String.init) },
-            networks: attached.map { Attachment(network: $0.key, address: $0.value["IPAddress"] as? String ?? "") }.sorted { $0.network < $1.network },
+            dependsOn: (labels["com.docker.compose.depends_on"] ?? "").split(separator: ",").compactMap {
+                $0.split(separator: ":").first.map(String.init)
+            },
+            networks: attached.map { Attachment(network: $0.key, address: $0.value["IPAddress"] as? String ?? "") }
+                .sorted { $0.network < $1.network },
             imageID: c["ImageID"] as? String ?? "",
-            volumes: (c["Mounts"] as? [[String: Any]] ?? []).filter { $0["Type"] as? String == "volume" }.compactMap { $0["Name"] as? String },
+            volumes: (c["Mounts"] as? [[String: Any]] ?? []).filter { $0["Type"] as? String == "volume" }.compactMap {
+                $0["Name"] as? String
+            },
             startedBy: labels["dev.portal.started-by"],
             agent: labels["dev.portal.agent"],
             agentRunning: labels["dev.portal.agent-running"] != "false",
@@ -209,39 +218,54 @@ final class Store {
     func loadImages() {
         guard connected, !loadingImages else { return }
         loadingImages = true
-        run({
-            try self.docker.list("/images/json").flatMap { image -> [ImageItem] in
-                let id = image["Id"] as? String ?? ""
-                let tags = (image["RepoTags"] as? [String] ?? []).filter { $0 != "<none>:<none>" }
-                let size = (image["Size"] as? NSNumber)?.int64Value ?? 0
-                let created = Date(timeIntervalSince1970: (image["Created"] as? NSNumber)?.doubleValue ?? 0)
-                return (tags.isEmpty ? ["<untagged>"] : tags).map { ImageItem(id: id + $0, name: $0, imageID: id, size: size, created: created) }
-            }
-        }, then: { images in
-            self.loadingImages = false
-            if let images { self.images = images.sorted { $0.name < $1.name } }
-        })
+        run(
+            {
+                try self.docker.list("/images/json").flatMap { image -> [ImageItem] in
+                    let id = image["Id"] as? String ?? ""
+                    let tags = (image["RepoTags"] as? [String] ?? []).filter { $0 != "<none>:<none>" }
+                    let size = (image["Size"] as? NSNumber)?.int64Value ?? 0
+                    let created = Date(timeIntervalSince1970: (image["Created"] as? NSNumber)?.doubleValue ?? 0)
+                    return (tags.isEmpty ? ["<untagged>"] : tags).map {
+                        ImageItem(id: id + $0, name: $0, imageID: id, size: size, created: created)
+                    }
+                }
+            },
+            then: { images in
+                self.loadingImages = false
+                if let images { self.images = images.sorted { $0.name < $1.name } }
+            })
     }
 
     func loadVolumes() {
-        run({
-            let volumes = try self.docker.object("/volumes")["Volumes"] as? [[String: Any]] ?? []
-            return volumes.map {
-                VolumeItem(
-                    name: $0["Name"] as? String ?? "", created: String(($0["CreatedAt"] as? String ?? "").prefix(10)), path: $0["Mountpoint"] as? String ?? "",
-                    size: (($0["UsageData"] as? [String: Any])?["Size"] as? NSNumber)?.int64Value ?? 0
-                )
-            }
-        }, then: { if let volumes = $0 { self.volumes = volumes.sorted { $0.name < $1.name } } })
+        run(
+            {
+                let volumes = try self.docker.object("/volumes")["Volumes"] as? [[String: Any]] ?? []
+                return volumes.map {
+                    VolumeItem(
+                        name: $0["Name"] as? String ?? "",
+                        created: String(($0["CreatedAt"] as? String ?? "").prefix(10)),
+                        path: $0["Mountpoint"] as? String ?? "",
+                        size: (($0["UsageData"] as? [String: Any])?["Size"] as? NSNumber)?.int64Value ?? 0
+                    )
+                }
+            }, then: { if let volumes = $0 { self.volumes = volumes.sorted { $0.name < $1.name } } })
     }
 
     func loadNetworks() {
-        run({
-            try self.docker.list("/networks").map { n in
-                let ipam = (n["IPAM"] as? [String: Any])?["Config"] as? [[String: Any]]
-                return NetworkItem(id: n["Id"] as? String ?? "", name: n["Name"] as? String ?? "", driver: n["Driver"] as? String ?? "", subnet: ipam?.first?["Subnet"] as? String ?? "")
-            }
-        }, then: { if let networks = $0 { self.networks = networks.sorted { ($0.builtin ? 0 : 1, $0.name) < ($1.builtin ? 0 : 1, $1.name) } } })
+        run(
+            {
+                try self.docker.list("/networks").map { n in
+                    let ipam = (n["IPAM"] as? [String: Any])?["Config"] as? [[String: Any]]
+                    return NetworkItem(
+                        id: n["Id"] as? String ?? "", name: n["Name"] as? String ?? "",
+                        driver: n["Driver"] as? String ?? "", subnet: ipam?.first?["Subnet"] as? String ?? "")
+                }
+            },
+            then: {
+                if let networks = $0 {
+                    self.networks = networks.sorted { ($0.builtin ? 0 : 1, $0.name) < ($1.builtin ? 0 : 1, $1.name) }
+                }
+            })
     }
 
     /// Do `job` off the main thread; hand its result (nil if it failed, with
@@ -267,10 +291,12 @@ final class Store {
     func perform(_ verb: String, on container: ContainerItem) {
         busy.insert(container.id)
         let query = verb == "start" ? "" : "?t=5"
-        run({ try self.docker.call("POST", "/containers/\(container.id)/\(verb)\(query)") }, then: { _ in
-            self.busy.remove(container.id)
-            self.refresh()
-        })
+        run(
+            { try self.docker.call("POST", "/containers/\(container.id)/\(verb)\(query)") },
+            then: { _ in
+                self.busy.remove(container.id)
+                self.refresh()
+            })
     }
 
     /// Start or stop a Compose stack, one container after another: started
@@ -314,20 +340,24 @@ final class Store {
 
     func remove(_ container: ContainerItem) {
         busy.insert(container.id)
-        run({ try self.docker.call("DELETE", "/containers/\(container.id)?force=1") }, then: { _ in
-            self.busy.remove(container.id)
-            self.refresh()
-        })
+        run(
+            { try self.docker.call("DELETE", "/containers/\(container.id)?force=1") },
+            then: { _ in
+                self.busy.remove(container.id)
+                self.refresh()
+            })
     }
 
     func remove(_ image: ImageItem) {
         // An image without a name goes by its ID.
         let named = image.name == "<untagged>" ? image.imageID : image.name
         let name = named.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? named
-        run({ try self.docker.call("DELETE", "/images/\(name)") }, then: { _ in
-            self.loadingImages = false
-            self.loadImages()
-        })
+        run(
+            { try self.docker.call("DELETE", "/images/\(name)") },
+            then: { _ in
+                self.loadingImages = false
+                self.loadImages()
+            })
     }
 
     /// Pull an image by name, reporting progress in `pulling`.
@@ -335,7 +365,8 @@ final class Store {
         guard pulling == nil else { return }
         let name = reference.trimmingCharacters(in: .whitespaces)
         // Without a tag Docker would fetch every tag of the image.
-        let tagged = name.split(separator: "/").last?.contains(":") == true || name.contains("@") ? name : name + ":latest"
+        let tagged =
+            name.split(separator: "/").last?.contains(":") == true || name.contains("@") ? name : name + ":latest"
         pulling = "Pulling \(tagged)…"
         work.async {
             var failure: String?
@@ -348,7 +379,9 @@ final class Store {
                     while let end = pending.firstIndex(of: 10) {
                         let line = pending[pending.startIndex..<end]
                         pending.removeSubrange(pending.startIndex...end)
-                        guard let said = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+                        guard let said = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                            continue
+                        }
                         if let error = said["error"] as? String { failure = error }
                         if let status = said["status"] as? String {
                             let progress = (said["progress"] as? String).map { " " + $0 } ?? ""
@@ -370,34 +403,49 @@ final class Store {
 
     /// A new container from an image, started with the image's own command.
     func run(_ image: ImageItem) {
-        run({
-            let made = try JSONSerialization.jsonObject(with: self.docker.call("POST", "/containers/create", body: ["Image": image.name, "Tty": true, "OpenStdin": true])) as? [String: Any]
-            guard let id = made?["Id"] as? String else { throw DockerError(message: "Portal did not create the container") }
-            try self.docker.call("POST", "/containers/\(id)/start")
-        }, then: { _ in self.refresh() })
+        run(
+            {
+                let made =
+                    try JSONSerialization.jsonObject(
+                        with: self.docker.call(
+                            "POST", "/containers/create", body: ["Image": image.name, "Tty": true, "OpenStdin": true]))
+                    as? [String: Any]
+                guard let id = made?["Id"] as? String else {
+                    throw DockerError(message: "Portal did not create the container")
+                }
+                try self.docker.call("POST", "/containers/\(id)/start")
+            }, then: { _ in self.refresh() })
     }
 
     /// Remove what nothing uses: "images", "volumes" or "networks".
     func prune(_ kind: String) {
         let filters = ["images": "{\"dangling\":[\"false\"]}", "volumes": "{\"all\":[\"true\"]}"][kind]
-        let query = filters.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) }.map { "?filters=" + $0 } ?? ""
-        run({ try self.docker.call("POST", "/\(kind)/prune\(query)") }, then: { _ in
-            switch kind {
-            case "images":
-                self.loadingImages = false
-                self.loadImages()
-            case "volumes": self.loadVolumes()
-            default: self.loadNetworks()
-            }
-        })
+        let query =
+            filters.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) }.map { "?filters=" + $0 }
+            ?? ""
+        run(
+            { try self.docker.call("POST", "/\(kind)/prune\(query)") },
+            then: { _ in
+                switch kind {
+                case "images":
+                    self.loadingImages = false
+                    self.loadImages()
+                case "volumes": self.loadVolumes()
+                default: self.loadNetworks()
+                }
+            })
     }
 
     func createVolume(_ name: String) {
-        run({ try self.docker.call("POST", "/volumes/create", body: ["Name": name]) }, then: { _ in self.loadVolumes() })
+        run(
+            { try self.docker.call("POST", "/volumes/create", body: ["Name": name]) }, then: { _ in self.loadVolumes() }
+        )
     }
 
     func createNetwork(_ name: String) {
-        run({ try self.docker.call("POST", "/networks/create", body: ["Name": name]) }, then: { _ in self.loadNetworks() })
+        run(
+            { try self.docker.call("POST", "/networks/create", body: ["Name": name]) },
+            then: { _ in self.loadNetworks() })
     }
 
     func remove(_ volume: VolumeItem) {
@@ -409,11 +457,14 @@ final class Store {
     }
 
     func inspect(_ container: ContainerItem, then: @escaping (String) -> Void) {
-        run({
-            let object = try JSONSerialization.jsonObject(with: self.docker.call("GET", "/containers/\(container.id)/json"))
-            let pretty = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            return String(decoding: pretty, as: UTF8.self)
-        }, then: { then($0 ?? "") })
+        run(
+            {
+                let object = try JSONSerialization.jsonObject(
+                    with: self.docker.call("GET", "/containers/\(container.id)/json"))
+                let pretty = try JSONSerialization.data(
+                    withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+                return String(decoding: pretty, as: UTF8.self)
+            }, then: { then($0 ?? "") })
     }
 
     /// The container's processes as a table, the way `docker top` prints it.
@@ -422,10 +473,14 @@ final class Store {
             let top = try? self.docker.object("/containers/\(container.id)/top")
             let rows = [top?["Titles"] as? [String] ?? []] + (top?["Processes"] as? [[String]] ?? [])
             let columns = rows.map(\.count).max() ?? 0
-            let widths = (0..<columns).map { column in rows.map { $0.count > column ? $0[column].count : 0 }.max() ?? 0 }
+            let widths = (0..<columns).map { column in rows.map { $0.count > column ? $0[column].count : 0 }.max() ?? 0
+            }
             let text = rows.map { row in
                 // The last column, the command, is as long as it is.
-                row.enumerated().map { $0.offset == columns - 1 ? $0.element : $0.element.padding(toLength: widths[$0.offset] + 2, withPad: " ", startingAt: 0) }.joined()
+                row.enumerated().map {
+                    $0.offset == columns - 1
+                        ? $0.element : $0.element.padding(toLength: widths[$0.offset] + 2, withPad: " ", startingAt: 0)
+                }.joined()
             }.joined(separator: "\n")
             DispatchQueue.main.async { then(top == nil ? "" : text) }
         }
@@ -443,18 +498,20 @@ final class Store {
     private(set) var cleaning = false
 
     func loadCleanup(images: Bool = false) {
-        run({
-            let rules = try self.docker.object("/portal/rules")
-            let plan = try self.docker.object("/portal/cleanup" + (images ? "?images=1" : ""))
-            let log = try self.docker.list("/portal/cleanup/log")
-            return (rules, plan, log)
-        }, then: { loaded in
-            guard let (rules, plan, log) = loaded else { return }
-            self.rules = rules
-            self.cleanupPlan = plan["Steps"] as? [[String: Any]] ?? []
-            self.cleanupImagesChecked = plan["ImagesChecked"] as? Bool ?? false
-            self.cleanupLog = log.reversed()
-        })
+        run(
+            {
+                let rules = try self.docker.object("/portal/rules")
+                let plan = try self.docker.object("/portal/cleanup" + (images ? "?images=1" : ""))
+                let log = try self.docker.list("/portal/cleanup/log")
+                return (rules, plan, log)
+            },
+            then: { loaded in
+                guard let (rules, plan, log) = loaded else { return }
+                self.rules = rules
+                self.cleanupPlan = plan["Steps"] as? [[String: Any]] ?? []
+                self.cleanupImagesChecked = plan["ImagesChecked"] as? Bool ?? false
+                self.cleanupLog = log.reversed()
+            })
     }
 
     /// Replace the rules; Portal refuses rules that make no sense, and the
@@ -467,17 +524,21 @@ final class Store {
     func cleanNow(images: Bool) {
         guard !cleaning else { return }
         cleaning = true
-        run({ try self.docker.call("POST", "/portal/cleanup" + (images ? "?images=1" : "")) }, then: { _ in
-            self.cleaning = false
-            self.loadCleanup(images: images)
-            self.refresh()
-        })
+        run(
+            { try self.docker.call("POST", "/portal/cleanup" + (images ? "?images=1" : "")) },
+            then: { _ in
+                self.cleaning = false
+                self.loadCleanup(images: images)
+                self.refresh()
+            })
     }
 
     /// Put a stack's VM to sleep, or wake it.
     func sleep(stack: String, _ asleep: Bool) {
         let name = stack.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? stack
-        run({ try self.docker.call("POST", "/portal/stacks/\(name)/\(asleep ? "sleep" : "wake")") }, then: { _ in self.refresh() })
+        run(
+            { try self.docker.call("POST", "/portal/stacks/\(name)/\(asleep ? "sleep" : "wake")") },
+            then: { _ in self.refresh() })
     }
 
     // MARK: Settings
@@ -503,7 +564,11 @@ final class Store {
 
     /// Change the default ceiling; nil goes back to Portal's own.
     func setStackMemoryDefault(_ mb: Int?) {
-        run({ try self.docker.object("/portal/settings", method: "PUT", body: ["StackMemoryMB": mb as Any? ?? NSNull()]) },
+        run(
+            {
+                try self.docker.object(
+                    "/portal/settings", method: "PUT", body: ["StackMemoryMB": mb as Any? ?? NSNull()])
+            },
             then: { if let saved = $0 { self.settings = saved } })
     }
 
@@ -511,10 +576,15 @@ final class Store {
     /// says), and restart the stack for it, when asked.
     func setStackMemory(_ stack: String, _ mb: Int?, restart: Bool) {
         let name = stack.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? stack
-        run({ try self.docker.object("/portal/stacks/\(name)/settings", method: "PUT", body: ["MemoryMB": mb as Any? ?? NSNull()]) }, then: { saved in
-            if let saved { self.settings = saved }
-            if restart && saved != nil { self.restart(stack: stack) }
-        })
+        run(
+            {
+                try self.docker.object(
+                    "/portal/stacks/\(name)/settings", method: "PUT", body: ["MemoryMB": mb as Any? ?? NSNull()])
+            },
+            then: { saved in
+                if let saved { self.settings = saved }
+                if restart && saved != nil { self.restart(stack: stack) }
+            })
     }
 
     /// Stop a stack's containers and start them again, in a new VM.
@@ -522,10 +592,12 @@ final class Store {
         guard !restarting.contains(stack) else { return }
         restarting.insert(stack)
         let name = stack.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? stack
-        run({ try self.docker.call("POST", "/portal/stacks/\(name)/restart") }, then: { _ in
-            self.restarting.remove(stack)
-            self.refresh()
-        })
+        run(
+            { try self.docker.call("POST", "/portal/stacks/\(name)/restart") },
+            then: { _ in
+                self.restarting.remove(stack)
+                self.refresh()
+            })
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refresh() }
     }
 
@@ -536,7 +608,9 @@ final class Store {
         var places = [Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/portal").path]
         if let named = ProcessInfo.processInfo.environment["PORTAL_BIN"] { places.insert(named, at: 0) }
         let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        places += (path.split(separator: ":").map(String.init) + ["/usr/local/bin", "/opt/homebrew/bin"]).map { $0 + "/portal" }
+        places += (path.split(separator: ":").map(String.init) + ["/usr/local/bin", "/opt/homebrew/bin"]).map {
+            $0 + "/portal"
+        }
         return places.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
@@ -556,7 +630,8 @@ final class Store {
         let said = errors.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         if process.terminationStatus != 0 {
-            throw DockerError(message: String(decoding: said, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+            throw DockerError(
+                message: String(decoding: said, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
         }
     }
 
@@ -580,11 +655,11 @@ final class Store {
     /// A shell inside a container, in the user's Terminal.
     func openTerminal(_ container: ContainerItem) {
         let script = """
-        #!/bin/sh
-        export DOCKER_HOST='unix://\(docker.socketPath)'
-        clear
-        exec docker exec -it \(container.id) sh -c 'command -v bash >/dev/null && exec bash || exec sh'
-        """
+            #!/bin/sh
+            export DOCKER_HOST='unix://\(docker.socketPath)'
+            clear
+            exec docker exec -it \(container.id) sh -c 'command -v bash >/dev/null && exec bash || exec sh'
+            """
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("portal-\(container.shortID).command")
         do {
             try script.write(to: file, atomically: true, encoding: .utf8)
@@ -614,11 +689,19 @@ final class LogStream {
 
     func start(_ docker: Docker, container: String) {
         Thread { [self] in
-            let terminal = ((try? docker.object("/containers/\(container)/json"))?["Config"] as? [String: Any])?["Tty"] as? Bool ?? false
-            guard let stream = try? docker.open("/containers/\(container)/logs?stdout=1&stderr=1&follow=1&tail=\(LogStream.shown)") else { return }
+            let terminal =
+                ((try? docker.object("/containers/\(container)/json"))?["Config"] as? [String: Any])?["Tty"] as? Bool
+                ?? false
+            guard
+                let stream = try? docker.open(
+                    "/containers/\(container)/logs?stdout=1&stderr=1&follow=1&tail=\(LogStream.shown)")
+            else { return }
             // Whether anything came before: one line more than is shown.
             Thread { [self] in
-                guard let check = try? docker.open("/containers/\(container)/logs?stdout=1&stderr=1&tail=\(LogStream.shown + 1)") else { return }
+                guard
+                    let check = try? docker.open(
+                        "/containers/\(container)/logs?stdout=1&stderr=1&tail=\(LogStream.shown + 1)")
+                else { return }
                 var decoder = LogDecoder(raw: terminal)
                 var lines = 0
                 while let data = check.next() {
@@ -716,7 +799,9 @@ final class UsageStream {
         let busy = number("cpu_stats", "cpu_usage", "total_usage") - number("precpu_stats", "cpu_usage", "total_usage")
         let all = number("cpu_stats", "system_cpu_usage") - number("precpu_stats", "system_cpu_usage")
         let memory = { (bytes: Double) in ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory) }
-        let cpu = all > 0 && number("precpu_stats", "system_cpu_usage") > 0 ? String(format: "CPU %.1f%% · ", busy / all * number("cpu_stats", "online_cpus") * 100) : ""
+        let cpu =
+            all > 0 && number("precpu_stats", "system_cpu_usage") > 0
+            ? String(format: "CPU %.1f%% · ", busy / all * number("cpu_stats", "online_cpus") * 100) : ""
         return "\(cpu)\(memory(number("memory_stats", "usage"))) of \(memory(limit))"
     }
 
