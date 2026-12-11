@@ -46,7 +46,8 @@ usage:
   portal ls                                                list sandboxes
   portal rm ID...                                          destroy sandboxes
   portal mcp                                               MCP server on stdio
-  portal daemon | shutdown                                 run or stop portald";
+  portal daemon | shutdown                                 run or stop portald
+  portal --version                                         print the version";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("portal: {msg}");
@@ -255,6 +256,7 @@ fn main() {
             }
         }
         "-h" | "--help" | "help" => println!("{USAGE}"),
+        "-V" | "--version" | "version" => println!("portal {}", env!("CARGO_PKG_VERSION")),
         other => fail(format!("unknown command {other}\n{USAGE}")),
     }
 }
