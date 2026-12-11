@@ -1068,6 +1068,14 @@ fn usage() -> String {
     let used = total.saturating_sub(kb("MemAvailable") + kb("Balloon"));
     out += &format!("mem {} {} {}\n", total << 10, used << 10, kb("Cached") << 10);
     out += &format!("pids {}\n", processes().len());
+    let vmstat = read("/proc/vmstat");
+    let kills = vmstat.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse::<u64>().ok()).unwrap_or(0);
+    out += &format!("oom {kills}\n");
+    // What it asked the Mac for (see `memory_manager`), when it asks.
+    let held = HELD_MB.load(Ordering::SeqCst);
+    if held > 0 {
+        out += &format!("held {}\n", held << 20);
+    }
     for line in read("/proc/net/dev").lines().skip(2) {
         let Some((name, rest)) = line.split_once(':') else { continue };
         let n = numbers(rest);
@@ -1258,6 +1266,8 @@ fn meminfo(field: &str) -> u64 {
 /// Set by `trim`: the next report asks for just what is in use, even
 /// though that is less than before.
 static TRIM: AtomicBool = AtomicBool::new(false);
+/// The memory, in MB, that `memory_manager` last asked the Mac for.
+static HELD_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn memory_manager(max_mb: u64) {
     const HEADROOM_MB: u64 = 512;
@@ -1288,6 +1298,7 @@ fn memory_manager(max_mb: u64) {
                 return;
             }
             target = want;
+            HELD_MB.store(want, Ordering::SeqCst);
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }

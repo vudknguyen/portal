@@ -295,6 +295,9 @@ struct Container {
     finished: Option<SystemTime>,
     status: Status,
     exit_code: i64,
+    /// Its VM's kernel ran out of memory and killed one of its processes,
+    /// in its last run (Docker's `State.OOMKilled`).
+    oom_killed: bool,
     /// The VM this container runs in, while it runs.
     sandbox: Option<String>,
     /// The main process's session: signals and stdin are written here.
@@ -345,7 +348,7 @@ impl Container {
         let state = json!({
             "Id": self.id, "Name": self.name, "Body": self.body, "Image": self.image, "ImageId": self.image_id,
             "ImageConfig": self.image_config, "Architecture": self.arch, "Created": millis(self.created), "Started": self.started.map(millis),
-            "Finished": self.finished.map(millis), "ExitCode": self.exit_code,
+            "Finished": self.finished.map(millis), "ExitCode": self.exit_code, "OOMKilled": self.oom_killed,
             "Status": match self.status { Status::Created => "created", Status::Running => "running", Status::Exited => "exited" },
             "Origin": self.origin.as_ref().map(Origin::to_json),
             "CreatedBy": self.created_by.as_ref().map(Origin::to_json),
@@ -381,6 +384,7 @@ impl Container {
             finished: time(&state["Finished"]),
             status: if state["Status"] == "created" { Status::Created } else { Status::Exited },
             exit_code: state["ExitCode"].as_i64().unwrap_or(0),
+            oom_killed: state["OOMKilled"].as_bool().unwrap_or(false),
             sandbox: None,
             session: None,
             log: Log::open(dir.join("log")),
@@ -482,7 +486,7 @@ impl Inner {
             .pods
             .iter()
             .filter(|(_, pod)| !pod.vm.is_empty())
-            .map(|(project, pod)| (project.clone(), json!({ "Vm": pod.vm, "Segments": pod.segments, "Shares": pod.shares, "Cells": pod.cells })))
+            .map(|(project, pod)| (project.clone(), json!({ "Vm": pod.vm, "Segments": pod.segments, "Shares": pod.shares, "Cells": pod.cells, "MemoryMB": pod.memory_mb, "MemorySource": pod.memory_source })))
             .collect();
         write_json(&paths::home().join("pods.json"), &Value::Object(pods));
     }
@@ -667,6 +671,11 @@ struct Pod {
     last_used: Instant,
     /// It slept while /etc/hosts changed for its containers.
     hosts_stale: bool,
+    /// The most memory it can have, in MB, fixed when it booted, and where
+    /// that came from (see `stack_ceiling`); 0 for one an earlier Portal
+    /// booted without saying.
+    memory_mb: u64,
+    memory_source: String,
 }
 
 /// Whether a container's VM sleeps (see the runner's `sleep`).
@@ -688,6 +697,75 @@ fn stack_dir(project: &str) -> PathBuf {
     paths::home().join("stacks").join(project)
 }
 const STACK_IN_VM: &str = "/run/portal-stack";
+
+/// Portal's settings, as the app changes them (see `PUT /portal/settings`):
+/// `StackMemoryMB`, the memory ceiling of a stack's VM unless the stack
+/// says otherwise, and `Stacks`, by project, each with its own `MemoryMB`.
+fn settings() -> Value {
+    std::fs::read(paths::home().join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+/// The ceiling a stack's VM gets unless set otherwise. Its memory is
+/// elastic: it takes from the Mac what its programs use, not this; a
+/// higher ceiling costs the Mac about 1.5% of it while it runs.
+const STACK_MEMORY_MB: u64 = 4096;
+
+/// The Mac's memory, in MB.
+fn mac_memory_mb() -> u64 {
+    let (mut bytes, mut size) = (0u64, std::mem::size_of::<u64>());
+    let found = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut size, std::ptr::null_mut(), 0) } == 0;
+    if found { bytes >> 20 } else { 16384 }
+}
+
+/// A size such as `8g`, `6144m` or `512M`, in MB; a bare number is MB.
+fn megabytes(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.strip_suffix('b').unwrap_or(&text);
+    let (number, scale) = match text.chars().last()? {
+        'g' => (&text[..text.len() - 1], 1024.0),
+        'm' => (&text[..text.len() - 1], 1.0),
+        't' => (&text[..text.len() - 1], 1024.0 * 1024.0),
+        _ => (text, 1.0),
+    };
+    let mb = number.trim().parse::<f64>().ok().filter(|n| *n > 0.0)? * scale;
+    Some(mb as u64)
+}
+
+/// The memory ceiling, in MB, of a stack's VM for the containers whose
+/// create requests are `bodies`, and where it comes from: the stack's own
+/// setting in the app (`stack`), the label `dev.portal.stack-memory` on a
+/// service (`label`, the largest), `PORTAL_STACK_MEMORY` where the daemon
+/// started (`environment`), the app's default (`settings`), or Portal's
+/// (`default`). It is at least what the services' own limits add up to,
+/// and some for the VM (`limits`), and at most the Mac's memory (`mac`).
+fn stack_ceiling<'a>(project: &str, bodies: impl Iterator<Item = &'a Value>) -> (u64, &'static str) {
+    let (mut limits, mut label) = (0, None::<u64>);
+    for body in bodies {
+        limits += body["HostConfig"]["Memory"].as_u64().filter(|&m| m > 0).map_or(0, |m| m >> 20);
+        if let Some(mb) = body["Labels"]["dev.portal.stack-memory"].as_str().and_then(megabytes) {
+            label = Some(label.map_or(mb, |other| other.max(mb)));
+        }
+    }
+    let saved = settings();
+    let environment = std::env::var("PORTAL_STACK_MEMORY").ok().and_then(|mb| megabytes(&mb));
+    let (chosen, source) = if let Some(mb) = saved["Stacks"][project]["MemoryMB"].as_u64() {
+        (mb, "stack")
+    } else if let Some(mb) = label {
+        (mb, "label")
+    } else if let Some(mb) = environment {
+        (mb, "environment")
+    } else if let Some(mb) = saved["StackMemoryMB"].as_u64() {
+        (mb, "settings")
+    } else {
+        (STACK_MEMORY_MB, "default")
+    };
+    let (floor, most) = (limits + 256, mac_memory_mb());
+    match chosen.max(512) {
+        mb if mb < floor && floor <= most => (floor, "limits"),
+        mb if mb > most => (most, "mac"),
+        mb => (mb, source),
+    }
+}
 
 /// The Compose project whose VM a container shares, when it can share one.
 /// `PORTAL_STACK_VM=0` gives every container a VM of its own. A container
@@ -1429,6 +1507,9 @@ fn labels(c: &Container) -> serde_json::Map<String, Value> {
     if let Some(started) = c.started {
         labels.insert("dev.portal.started-at".into(), json!(rfc3339(started)));
     }
+    if c.oom_killed {
+        labels.insert("dev.portal.oom-killed".into(), json!("true"));
+    }
     if let Some(origin) = &c.origin {
         labels.insert("dev.portal.started-by".into(), json!(origin.describe()));
         labels.insert("dev.portal.cwd".into(), json!(origin.cwd));
@@ -1463,7 +1544,7 @@ fn inspect(c: &Container) -> Value {
         "Args": argv.get(1..),
         "State": {
             "Status": state_name(c), "Running": c.status == Status::Running, "Paused": c.paused, "Restarting": false,
-            "OOMKilled": false, "Dead": false, "Pid": if c.status == Status::Running { 1 } else { 0 },
+            "OOMKilled": c.oom_killed, "Dead": false, "Pid": if c.status == Status::Running { 1 } else { 0 },
             "ExitCode": c.exit_code, "Error": "",
             "StartedAt": c.started.map_or(zero.clone(), rfc3339), "FinishedAt": c.finished.map_or(zero, rfc3339),
         },
@@ -1634,6 +1715,7 @@ impl Api {
             finished: None,
             status: Status::Created,
             exit_code: 0,
+            oom_killed: false,
             sandbox: None,
             session: None,
             log: {
@@ -1926,6 +2008,7 @@ impl Api {
             };
             c.status = Status::Running;
             c.exit_code = 0;
+            c.oom_killed = false;
             c.started = Some(SystemTime::now());
             c.finished = None;
             c.sandbox = Some(sandbox.clone());
@@ -2159,7 +2242,6 @@ impl Api {
             };
             let mut all_segments: Vec<String> = segments.to_vec();
             let mut shares: Vec<PathBuf> = folders.to_vec();
-            let mut memory_mb = 0;
             for (names, body) in &members {
                 for name in names {
                     if let Some(segment) = self.network(name).and_then(|n| n["Id"].as_str().map(String::from)) {
@@ -2173,9 +2255,8 @@ impl Api {
                         shares.push(folder);
                     }
                 }
-                memory_mb += body["HostConfig"]["Memory"].as_u64().filter(|&m| m > 0).map_or(256, |m| m >> 20);
             }
-            let memory_mb = std::env::var("PORTAL_STACK_MEMORY").ok().and_then(|mb| mb.parse().ok()).unwrap_or(memory_mb.clamp(2048, 16384)).max(512);
+            let (memory_mb, memory_source) = stack_ceiling(project, members.iter().map(|(_, body)| body));
             let cpus = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
             let dir = stack_dir(project);
             std::fs::create_dir_all(&dir).map_err(|e| (500, format!("{}: {e}", dir.display())))?;
@@ -2190,9 +2271,11 @@ impl Api {
                     cells: vec![(id.to_string(), 1)],
                     last_used: Instant::now(),
                     hosts_stale: false,
+                    memory_mb,
+                    memory_source: memory_source.to_string(),
                 },
             );
-            eprintln!("[docker] {project}: starting the stack's VM ({} networks, {} folders, {memory_mb} MB)", all_segments.len(), shares.len());
+            eprintln!("[docker] {project}: starting the stack's VM ({} networks, {} folders, up to {memory_mb} MB: {memory_source})", all_segments.len(), shares.len());
             let created = daemon::handle(
                 &self.daemon,
                 &json!({
@@ -2417,6 +2500,7 @@ impl Api {
             let c = inner.containers.get_mut(id).ok_or((500, "the container was removed".to_string()))?;
             c.status = Status::Running;
             c.exit_code = 0;
+            c.oom_killed = false;
             c.started = Some(SystemTime::now());
             c.finished = None;
             c.sandbox = Some(target.clone());
@@ -2563,6 +2647,81 @@ impl Api {
     fn wake_stack(&self, project: &str) -> Result<(), String> {
         let vm = self.inner.lock().unwrap().pods.get(project).map(|pod| pod.vm.clone()).filter(|vm| !vm.is_empty()).ok_or(format!("no stack {project} runs"))?;
         daemon::handle(&self.daemon, &json!({ "op": "wake", "id": vm })).map(drop)
+    }
+
+    /// Portal's settings (see `settings`), with what they fall back on:
+    /// `DefaultStackMemoryMB`, Portal's own, and `MacMemoryMB`, the most.
+    fn settings_view(&self) -> Value {
+        let mut view = settings();
+        view["DefaultStackMemoryMB"] = json!(STACK_MEMORY_MB);
+        view["MacMemoryMB"] = json!(mac_memory_mb());
+        view
+    }
+
+    /// `PUT /portal/settings` and `/portal/stacks/<project>/settings`: the
+    /// fields given change, a null one goes back to its default. Only
+    /// `StackMemoryMB`, and a stack's `MemoryMB`, so far. A stack's VM
+    /// keeps its ceiling until it starts again.
+    fn change_settings(&self, project: Option<&str>, body: &Value) -> Reply {
+        let key = if project.is_some() { "MemoryMB" } else { "StackMemoryMB" };
+        let value = &body[key];
+        let mb = match value {
+            Value::Null => None,
+            v => Some(v.as_u64().filter(|mb| (512..=mac_memory_mb()).contains(mb)).ok_or((400, format!("{key}: a number of MB from 512 to {}", mac_memory_mb())))?),
+        };
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _saving = SAVING.lock().unwrap();
+        let mut saved = settings();
+        let place = match project {
+            Some(project) => {
+                if !saved["Stacks"].is_object() {
+                    saved["Stacks"] = json!({});
+                }
+                let stacks = saved["Stacks"].as_object_mut().unwrap();
+                stacks.entry(project.to_string()).or_insert_with(|| json!({}))
+            }
+            None => &mut saved,
+        };
+        match mb {
+            Some(mb) => place[key] = json!(mb),
+            None => drop(place.as_object_mut().and_then(|o| o.remove(key))),
+        }
+        if let Some(stacks) = saved["Stacks"].as_object_mut() {
+            stacks.retain(|_, stack| stack.as_object().is_some_and(|o| !o.is_empty()));
+        }
+        write_json(&paths::home().join("settings.json"), &saved);
+        Ok((200, self.settings_view()))
+    }
+
+    /// Stop the containers in a stack's VM, so that it goes, and start them
+    /// again in the order they started before: a new VM, with what the
+    /// settings say now (its memory ceiling).
+    fn restart_stack(self: &Arc<Self>, project: &str) -> Result<(), Fail> {
+        let mut members: Vec<(Option<SystemTime>, String)> = {
+            let inner = self.inner.lock().unwrap();
+            let pod = inner.pods.get(project).filter(|pod| !pod.vm.is_empty()).ok_or((404, format!("no stack {project} runs")))?;
+            pod.cells.iter().filter_map(|(id, _)| inner.containers.get(id)).map(|c| (c.started, c.id.clone())).collect()
+        };
+        members.sort();
+        std::thread::scope(|scope| {
+            for (_, id) in &members {
+                scope.spawn(|| self.stop(id, &HashMap::new()));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut inner = self.inner.lock().unwrap();
+        while inner.pods.contains_key(project) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err((500, format!("the {project} stack's VM did not stop")));
+            }
+            inner = self.changed.wait_timeout(inner, left).unwrap().0;
+        }
+        drop(inner);
+        for (_, id) in &members {
+            self.start(id)?;
+        }
+        Ok(())
     }
 
     /// The stacks, for the app: project, VM, asleep, seconds idle, and who
@@ -2826,6 +2985,15 @@ impl Api {
             };
             // The VM is about to be destroyed, and its disks outlive it: have
             // the guest write out what it still holds in memory.
+            // Killed (SIGKILL): by the kernel, for want of memory?
+            if code == 137 && !vm_gone {
+                let report = client::control_reply(&sandbox, "stats").map(|r| String::from_utf8_lossy(&r).into_owned()).unwrap_or_default();
+                if oom_kills(&report) > 0 {
+                    if let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id) {
+                        c.oom_killed = true;
+                    }
+                }
+            }
             if keeps_data && !vm_gone {
                 let _ = client::control(&sandbox, "freeze");
             }
@@ -2950,6 +3118,8 @@ impl Api {
                         cells,
                         last_used: Instant::now(),
                         hosts_stale: false,
+                        memory_mb: pod["MemoryMB"].as_u64().unwrap_or(0),
+                        memory_source: pod["MemorySource"].as_str().unwrap_or("").to_string(),
                     },
                 );
             }
@@ -3437,7 +3607,7 @@ fn default_memory() -> u64 {
 /// Docker's statistics for a container, from what its VM's agent reported
 /// (see `usage` in the guest); all zeros for an empty report.
 fn usage(report: &str) -> Value {
-    let (mut cpu, mut memory, mut pids) = ([0u64; 5], [0u64; 3], 0);
+    let (mut cpu, mut memory, mut pids, mut held) = ([0u64; 5], [0u64; 3], 0, None);
     let (mut networks, mut disks) = (serde_json::Map::new(), Vec::new());
     for line in report.lines() {
         let mut words = line.split(' ');
@@ -3448,6 +3618,7 @@ fn usage(report: &str) -> Value {
             ("cpu", 5) => cpu.copy_from_slice(&n),
             ("mem", 3) => memory.copy_from_slice(&n),
             ("pids", 1) => pids = n[0],
+            ("held", 1) => held = Some(n[0]),
             ("net", 8) => drop(networks.insert(name.to_string(), json!({
                 "rx_bytes": n[0], "rx_packets": n[1], "rx_errors": n[2], "rx_dropped": n[3],
                 "tx_bytes": n[4], "tx_packets": n[5], "tx_errors": n[6], "tx_dropped": n[7],
@@ -3466,11 +3637,22 @@ fn usage(report: &str) -> Value {
             "throttling_data": { "periods": 0, "throttled_periods": 0, "throttled_time": 0 },
         },
         // In use leaves out what the VM holds only as a cache of files.
-        "memory_stats": { "usage": memory[1], "limit": memory[0], "stats": { "file": memory[2], "inactive_file": 0 } },
+        // Portal's own: processes its kernel killed for want of memory, and
+        // what an elastic VM holds of the Mac's memory now.
+        "memory_stats": {
+            "usage": memory[1], "limit": memory[0], "stats": { "file": memory[2], "inactive_file": 0 },
+            "oom_kills": oom_kills(report), "held": held,
+        },
         "pids_stats": { "current": pids },
         "blkio_stats": { "io_service_bytes_recursive": disks },
         "networks": networks, "num_procs": 0, "storage_stats": {},
     })
+}
+
+/// How many processes the kernel killed for want of memory, by the
+/// "oom" line of a report (see `usage` in the guest).
+fn oom_kills(report: &str) -> u64 {
+    report.lines().find_map(|l| l.strip_prefix("oom ")?.trim().parse().ok()).unwrap_or(0)
 }
 
 /// When a process started, as `ps` writes it in the Mac's time zone: the
@@ -4015,7 +4197,13 @@ impl Api {
             let pod = inner.pods.get(project).filter(|pod| !pod.vm.is_empty())?;
             let cells: Vec<&str> = pod.cells.iter().map(|(id, _)| id.as_str()).collect();
             let sleeping = asleep(&pod.vm);
-            let extra = json!({ "name": project, "Vm": pod.vm, "Asleep": sleeping, "Cells": cells });
+            // The ceiling it has, and the one it would get if it started now.
+            let members = inner.containers.values().filter(|c| c.body["Labels"]["com.docker.compose.project"] == project && stack_of(c).is_some());
+            let (next, next_source) = stack_ceiling(project, members.map(|c| &c.body));
+            let extra = json!({
+                "name": project, "Vm": pod.vm, "Asleep": sleeping, "Cells": cells,
+                "Ceiling": { "MB": pod.memory_mb, "Source": pod.memory_source, "NextMB": next, "NextSource": next_source },
+            });
             Some((extra, (!sleeping).then(|| pod.vm.clone())))
         })
     }
@@ -4340,6 +4528,10 @@ impl Api {
             })(),
             ("GET", ["portal", "cleanup", "log"]) => Ok((200, cleanup_log(200))),
             ("GET", ["portal", "stacks", project, "stats"]) => return self.stack_stats(project, &req.query, reader),
+            ("GET", ["portal", "settings"]) => Ok((200, self.settings_view())),
+            ("PUT", ["portal", "settings"]) => self.change_settings(None, &body),
+            ("PUT", ["portal", "stacks", project, "settings"]) => self.change_settings(Some(project), &body),
+            ("POST", ["portal", "stacks", project, "restart"]) => self.restart_stack(project).map(|()| (204, Value::Null)),
             ("POST", ["portal", "stacks", project, op @ ("sleep" | "wake")]) => {
                 let done = if *op == "sleep" { self.sleep_stack(project) } else { self.wake_stack(project) };
                 done.map(|()| (204, Value::Null)).map_err(|e| (404, e))

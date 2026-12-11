@@ -18,6 +18,19 @@ struct Usage {
     var sent: Double = 0
     var read: Double = 0
     var written: Double = 0
+    /// Processes its kernel killed for want of memory.
+    var oomKills = 0
+    /// What an elastic VM holds of the Mac's memory now.
+    var held: Double = 0
+}
+
+/// A stack VM's memory ceiling: what it booted with, and what it would
+/// get if it started now, in MB, each with where it came from.
+struct Ceiling: Equatable {
+    var mb = 0
+    var source = ""
+    var next = 0
+    var nextSource = ""
 }
 
 /// Stats streams for a stack's VM and each of its containers, a sample a
@@ -26,6 +39,7 @@ struct Usage {
 final class StackUsage {
     private(set) var vm: Usage?
     private(set) var asleep = false
+    private(set) var ceiling: Ceiling?
     /// The containers that share the stack's VM.
     private(set) var cells: Set<String> = []
     private(set) var services: [String: Usage] = [:]
@@ -83,12 +97,17 @@ final class StackUsage {
                     last = (totals, now)
                     let asleep = sample["Asleep"] as? Bool
                     let cells = sample["Cells"] as? [String]
+                    let ceiling = (sample["Ceiling"] as? [String: Any]).map { c in
+                        Ceiling(mb: (c["MB"] as? NSNumber)?.intValue ?? 0, source: c["Source"] as? String ?? "",
+                                next: (c["NextMB"] as? NSNumber)?.intValue ?? 0, nextSource: c["NextSource"] as? String ?? "")
+                    }
                     DispatchQueue.main.async { [self] in
                         guard !stopped else { return }
                         if key.isEmpty {
                             vm = usage
                             self.asleep = asleep ?? false
                             self.cells = Set(cells ?? [])
+                            if self.ceiling != ceiling { self.ceiling = ceiling }
                         } else {
                             services[key] = usage
                         }
@@ -117,6 +136,8 @@ final class StackUsage {
         usage.memory = number(sample, "memory_stats", "usage")
         usage.limit = number(sample, "memory_stats", "limit")
         usage.pids = Int(number(sample, "pids_stats", "current"))
+        usage.oomKills = Int(number(sample, "memory_stats", "oom_kills"))
+        usage.held = number(sample, "memory_stats", "held")
         return usage
     }
 
@@ -143,6 +164,7 @@ struct StackResources: View {
     let stack: String
     let members: [ContainerItem]
     @State private var usage: StackUsage?
+    @State private var changing = false
 
     /// Its services in the order (and so the colours) of the Logs view.
     private var services: [String] { Array(Set(members.map { $0.service ?? $0.name })).sorted() }
@@ -151,7 +173,7 @@ struct StackResources: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let usage {
-                    vmCard(usage)
+                    vmSection(usage)
                     table(usage)
                 } else {
                     ProgressView().frame(maxWidth: .infinity)
@@ -165,6 +187,7 @@ struct StackResources: View {
             let model = StackUsage(docker: store.docker, stack: stack)
             model.follow(members.map(\.id))
             usage = model
+            store.loadSettings()
         }
         .onChange(of: members.map(\.id)) { usage?.follow(members.map(\.id)) }
         .onDisappear { usage?.stop() }
@@ -176,84 +199,158 @@ struct StackResources: View {
 
     // MARK: The VM
 
-    @ViewBuilder
-    private func vmCard(_ usage: StackUsage) -> some View {
-        let shared = members.filter { usage.cells.contains($0.id) }
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "cpu").foregroundStyle(.secondary)
-                Text("The stack's VM").font(.headline)
-                if let vm = usage.vm, vm.limit > 0 {
-                    Text("\(vm.cpus) CPUs · \(bytes(vm.limit))").foregroundStyle(.secondary)
+    /// The stack's VM as a whole: a line for memory against its ceiling, a
+    /// line for CPU, and what needs attention under them.
+    private func vmSection(_ usage: StackUsage) -> some View {
+        let vm = usage.vm.flatMap { $0.limit > 0 ? $0 : nil }
+        // The ceiling as it booted; the kernel's own count is a little less.
+        let ceiling = usage.ceiling.flatMap { $0.mb > 0 ? Double($0.mb) * 1_048_576 : nil } ?? vm?.limit ?? 0
+        return VStack(alignment: .leading, spacing: 12) {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 12) {
+                GridRow {
+                    rowLabel("Memory")
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 12) {
+                            if let vm, !usage.asleep {
+                                memoryBar(vm: vm, ceiling: ceiling, usage: usage)
+                                Text("\(bytes(vm.memory)) in use of up to \(bytes(ceiling))")
+                                    .monospacedDigit()
+                                    .fixedSize()
+                            } else {
+                                Text(ceiling > 0 ? "Up to \(bytes(ceiling))" : "—").monospacedDigit()
+                                Spacer()
+                            }
+                            Button("Change…") { changing = true }
+                                .controlSize(.small)
+                                .disabled(usage.ceiling == nil)
+                        }
+                        if let vm, !usage.asleep, vm.held > 0 {
+                            Text("Taking \(bytes(max(vm.held, vm.memory))) from your Mac; it takes more only as its programs need it.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                Spacer()
-                if usage.asleep {
-                    Label("Asleep", systemImage: "moon.zzz.fill").foregroundStyle(.indigo)
-                    Button("Wake") { store.sleep(stack: stack, false) }
-                } else if let vm = usage.vm, vm.limit > 0 {
-                    // Of the whole VM, not of one CPU.
-                    Text("CPU \(percent(vm.cpu / Double(max(vm.cpus, 1)))) of all \(vm.cpus)")
-                        .monospacedDigit()
-                        .help("How busy the VM's CPUs are, all together")
-                    Sparkline(values: (usage.history[""] ?? []).map { $0 / Double(max(vm.cpus, 1)) }, colour: .accentColor)
-                        .frame(width: 80, height: 18)
+                GridRow {
+                    rowLabel("CPU")
+                    if usage.asleep {
+                        HStack(spacing: 8) {
+                            Label("Asleep", systemImage: "moon.zzz.fill").foregroundStyle(.indigo)
+                            Text("It uses no CPU, and wakes when one of its ports or containers is used.")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Wake") { store.sleep(stack: stack, false) }.controlSize(.small)
+                        }
+                    } else if let vm {
+                        HStack(spacing: 10) {
+                            Sparkline(values: (usage.history[""] ?? []).map { $0 / Double(max(vm.cpus, 1)) }, colour: .accentColor)
+                                .frame(width: 120, height: 16)
+                            // Of the whole VM, not of one CPU.
+                            Text("\(percent(vm.cpu / Double(max(vm.cpus, 1)))) of \(vm.cpus) CPUs")
+                                .monospacedDigit()
+                                .help("How busy the VM's CPUs are, all together")
+                        }
+                    } else {
+                        Text("Not running.").foregroundStyle(.secondary)
+                    }
                 }
             }
-            if usage.asleep {
-                Text("It uses no CPU while asleep, and wakes by itself when one of its ports or containers is used.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else if let vm = usage.vm, vm.limit > 0 {
-                memoryBar(vm: vm, shared: shared, usage: usage)
-            } else if usage.vm != nil {
-                Text("Not running.").foregroundStyle(.secondary)
-            }
+            notices(usage, vm: vm, ceiling: ceiling)
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.06)))
+        .sheet(isPresented: $changing) {
+            StackMemorySheet(stack: stack, current: usage.ceiling?.mb ?? Int(ceiling / 1_048_576), chosen: store.stackMemory(stack))
+                .environment(store)
+        }
     }
 
-    /// The VM's memory: each service's part in its colour, what the VM
-    /// itself uses (its kernel, Portal's agent) in grey, and what is free.
-    private func memoryBar(vm: Usage, shared: [ContainerItem], usage: StackUsage) -> some View {
-        let parts = shared.compactMap { c in usage.services[c.id].map { (c, $0.memory) } }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
-        let services = parts.reduce(0) { $0 + $1.1 }
-        let itself = max(vm.memory - services, 0)
-        let fraction = { (bytes: Double) in CGFloat(min(bytes / vm.limit, 1)) }
-        return VStack(alignment: .leading, spacing: 6) {
-            GeometryReader { geometry in
-                HStack(spacing: 1) {
-                    ForEach(parts, id: \.0.id) { c, bytes in
-                        Rectangle().fill(colour(c)).frame(width: max(geometry.size.width * fraction(bytes) - 1, 1))
-                            .help("\(c.service ?? c.name): \(self.bytes(bytes))")
-                    }
-                    Rectangle().fill(Color.secondary.opacity(0.5)).frame(width: max(geometry.size.width * fraction(itself) - 1, 0))
-                        .help("The VM itself (its kernel and Portal's agent): \(self.bytes(itself))")
-                    Spacer(minLength: 0)
-                }
-            }
-            .frame(height: 12)
-            .background(Color.secondary.opacity(0.12))
-            .clipShape(RoundedRectangle(cornerRadius: 3))
-            HStack(spacing: 12) {
-                Text("\(bytes(vm.memory)) of \(bytes(vm.limit)) in use · \(bytes(max(vm.limit - vm.memory, 0))) free")
-                    .monospacedDigit()
-                Spacer()
-                ForEach(parts.prefix(4), id: \.0.id) { c, bytes in
-                    HStack(spacing: 4) {
-                        Circle().fill(colour(c)).frame(width: 7, height: 7)
-                        Text("\(c.service ?? c.name) \(self.bytes(bytes))").monospacedDigit()
-                    }
-                }
-                HStack(spacing: 4) {
-                    Circle().fill(Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
-                    Text("VM \(bytes(itself))").monospacedDigit()
-                }
-            }
-            .font(.caption)
+    private func rowLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.callout.weight(.medium))
             .foregroundStyle(.secondary)
-            .lineLimit(1)
+            .frame(width: 58, alignment: .leading)
+    }
+
+    /// Against the ceiling: each service's memory in its colour, the
+    /// system's in grey, then what the VM holds of the Mac's memory but
+    /// does not use, then the rest it could still take.
+    private func memoryBar(vm: Usage, ceiling: Double, usage: StackUsage) -> some View {
+        let parts = shared(usage).compactMap { c in usage.services[c.id].map { (c, $0.memory) } }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
+        let system = max(vm.memory - parts.reduce(0) { $0 + $1.1 }, 0)
+        let idle = max(vm.held - vm.memory, 0)
+        let fraction = { (bytes: Double) in CGFloat(min(bytes / max(ceiling, 1), 1)) }
+        return GeometryReader { geometry in
+            let width = { (bytes: Double) in max(geometry.size.width * fraction(bytes) - 1, 0) }
+            HStack(spacing: 1) {
+                ForEach(parts, id: \.0.id) { c, bytes in
+                    Rectangle().fill(colour(c)).frame(width: max(width(bytes), 1))
+                        .help("\(c.service ?? c.name): \(self.bytes(bytes))")
+                }
+                Rectangle().fill(Color.secondary.opacity(0.55)).frame(width: width(system))
+                    .help("System (the VM's kernel and Portal's agent): \(self.bytes(system))")
+                Rectangle().fill(Color.secondary.opacity(0.22)).frame(width: width(idle))
+                    .help("Held from your Mac, for room to grow: \(self.bytes(idle))")
+                Spacer(minLength: 0)
+            }
         }
+        .frame(minWidth: 160, maxWidth: .infinity)
+        .frame(height: 10)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 3))
+    }
+
+    /// Out-of-memory kills, memory near the ceiling, and a ceiling that
+    /// waits for a restart.
+    @ViewBuilder
+    private func notices(_ usage: StackUsage, vm: Usage?, ceiling: Double) -> some View {
+        // Kills of a service at its own limit are its own; the rest are
+        // the VM's, at the ceiling.
+        let own = shared(usage).compactMap { usage.services[$0.id] }.filter { $0.limit > 0 && $0.limit < (vm?.limit ?? 0) * 0.98 }.reduce(0) { $0 + $1.oomKills }
+        if let vm, !usage.asleep, vm.oomKills > own {
+            notice("exclamationmark.octagon.fill", .red,
+                   "The VM ran out of memory: its kernel stopped \(plural(vm.oomKills - own, "process", "processes")) to free some. Give the stack a higher ceiling.",
+                   action: ("Change…", { changing = true }))
+        } else if let vm, !usage.asleep, ceiling > 0, vm.memory / ceiling >= 0.85 {
+            notice("exclamationmark.triangle.fill", .orange,
+                   "Using \(percent(vm.memory / ceiling * 100)) of its ceiling. If it runs out, the kernel stops a process to free memory.",
+                   action: ("Change…", { changing = true }))
+        }
+        if let c = usage.ceiling, c.mb > 0, c.next > 0, c.next != c.mb {
+            if store.restarting.contains(stack) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Restarting the stack…").foregroundStyle(.secondary)
+                }
+                .font(.callout)
+            } else {
+                notice("arrow.clockwise.circle.fill", .blue,
+                       "It gets \(memoryText(c.next)) (\(ceilingSource(c.nextSource))) when it starts again.",
+                       action: ("Restart Now", { store.restart(stack: stack) }))
+            }
+        }
+    }
+
+    private func notice(_ symbol: String, _ tint: Color, _ text: String, action: (String, () -> Void)) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(action.0, action: action.1).controlSize(.small)
+        }
+        .font(.callout)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.1)))
+    }
+
+    /// The containers in the stack's VM, not in VMs of their own.
+    private func shared(_ usage: StackUsage) -> [ContainerItem] {
+        members.filter { usage.cells.contains($0.id) }
+    }
+
+    private func plural(_ n: Int, _ one: String, _ many: String) -> String {
+        n == 1 ? "a \(one)" : "\(n) \(many)"
     }
 
     // MARK: The services
@@ -280,6 +377,15 @@ struct StackResources: View {
                             Text("own VM").font(.caption2).foregroundStyle(.secondary)
                                 .help("It has a VM of its own (it asked for something a shared VM cannot give), so the stack's VM figures leave it out")
                         }
+                        if let u = usage.services[c.id], c.running, u.oomKills > 0 {
+                            let own = u.limit > 0 && u.limit < (usage.vm?.limit ?? 0) * 0.98
+                            Label("\(u.oomKills) killed", systemImage: "exclamationmark.octagon.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .help(own
+                                      ? "The kernel stopped \(plural(u.oomKills, "process", "processes")) of it at its memory limit (\(bytes(u.limit))). Raise its mem_limit."
+                                      : "The kernel stopped \(plural(u.oomKills, "process", "processes")) of it when the VM ran out of memory. Give the stack a higher ceiling.")
+                        }
                     }
                     if let u = usage.services[c.id], c.running, !usage.asleep {
                         HStack(spacing: 6) {
@@ -296,6 +402,11 @@ struct StackResources: View {
                         Text("\(u.pids)").monospacedDigit()
                         Text("↓ \(rate(u.received))  ↑ \(rate(u.sent))").monospacedDigit()
                         Text("R \(rate(u.read))  W \(rate(u.written))").monospacedDigit()
+                    } else if c.oomKilled && !c.running {
+                        Label("Stopped: out of memory", systemImage: "exclamationmark.octagon.fill")
+                            .foregroundStyle(.red)
+                            .help("The kernel killed it for want of memory. Raise its memory limit (mem_limit), or the stack's ceiling.")
+                            .gridCellColumns(5)
                     } else {
                         Text(usage.asleep && c.running ? "asleep" : "not running")
                             .foregroundStyle(.secondary)
@@ -304,7 +415,31 @@ struct StackResources: View {
                 }
                 .font(.callout)
             }
+            if let vm = usage.vm, vm.limit > 0, !usage.asleep {
+                systemRow(vm: vm, usage: usage)
+            }
         }
+    }
+
+    /// What the VM uses beyond its services: its kernel, Portal's agent.
+    private func systemRow(vm: Usage, usage: StackUsage) -> some View {
+        let services = shared(usage).compactMap { usage.services[$0.id] }
+        let cpu = max(vm.cpu - services.reduce(0) { $0 + $1.cpu }, 0)
+        let memory = max(vm.memory - services.reduce(0) { $0 + $1.memory }, 0)
+        return GridRow {
+            HStack(spacing: 6) {
+                Circle().fill(Color.secondary.opacity(0.55)).frame(width: 8, height: 8)
+                Text("System").foregroundStyle(.secondary)
+            }
+            .help("The VM's kernel and Portal's agent")
+            Text(percent(cpu)).monospacedDigit().frame(width: 48, alignment: .trailing)
+            Text(bytes(memory)).monospacedDigit().frame(width: 64, alignment: .trailing)
+            Text("")
+            Text("")
+            Text("")
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
     }
 
     // MARK: Formats

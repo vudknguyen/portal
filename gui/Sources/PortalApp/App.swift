@@ -14,6 +14,10 @@ struct PortalApp: App {
         }
         .defaultSize(width: 1080, height: 660)
 
+        Settings {
+            SettingsView().environment(store)
+        }
+
         MenuBarExtra {
             MenuContent().environment(store)
         } label: {
@@ -183,6 +187,8 @@ struct MenuContent: View {
         Button(store.connected ? "Stop Portal" : "Start Portal") { store.power(on: !store.connected) }
             .disabled(store.switching)
         Toggle("Use as Default Docker", isOn: Binding(get: { store.defaultDocker }, set: { store.setDefaultDocker($0) }))
+        SettingsLink { Text("Settings…") }
+            .keyboardShortcut(",")
         Divider()
         Button("Quit") { NSApp.terminate(nil) }
             .keyboardShortcut("q")

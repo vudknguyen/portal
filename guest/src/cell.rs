@@ -962,6 +962,8 @@ pub fn usage(cell: &str) -> Result<String, String> {
     let limit = read(format!("{group}/memory.max")).trim().parse::<u64>().unwrap_or_else(|_| crate::memory_total());
     out += &format!("mem {limit} {} {}\n", current.saturating_sub(field(&memory, "inactive_file")), field(&memory, "file"));
     out += &format!("pids {}\n", read(format!("{group}/pids.current")).trim());
+    // Its processes any OOM killer took: its own limit's, or the VM's.
+    out += &format!("oom {}\n", field(&read(format!("{group}/memory.events")), "oom_kill"));
     for line in read(format!("/proc/{pid}/net/dev")).lines().skip(2) {
         let Some((name, rest)) = line.split_once(':') else { continue };
         let n: Vec<u64> = rest.split_whitespace().map(|f| f.parse().unwrap_or(0)).collect();

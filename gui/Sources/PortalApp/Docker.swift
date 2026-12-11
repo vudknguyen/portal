@@ -175,8 +175,8 @@ struct Docker {
         (try JSONSerialization.jsonObject(with: call("GET", path)) as? [[String: Any]]) ?? []
     }
 
-    func object(_ path: String) throws -> [String: Any] {
-        (try JSONSerialization.jsonObject(with: call("GET", path)) as? [String: Any]) ?? [:]
+    func object(_ path: String, method: String = "GET", body: Any? = nil) throws -> [String: Any] {
+        (try JSONSerialization.jsonObject(with: call(method, path, body: body)) as? [String: Any]) ?? [:]
     }
 
     /// A response that keeps coming (events, followed logs). Read it with

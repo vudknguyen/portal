@@ -76,6 +76,7 @@ services:
     image: $img
     command: sh -c "mkdir -p /www && echo served-by-web > /www/index.html && httpd -f -p 8080 -h /www"
     ports: ["18473:8080"]
+    labels: { dev.portal.stack-memory: 3g }
   client:
     image: $img
     depends_on: [web]
@@ -129,8 +130,24 @@ check "sleep: docker exec wakes it" "woke" "$(in_stack loner echo woke)"
 api() { curl -s --unix-socket "${DOCKER_HOST#unix://}" "$@"; }
 check "rules: the defaults are there" 6 "$(api http://localhost/portal/rules | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["rules"]))' 2>/dev/null)"
 check "rules: a rule that makes no sense is refused" 400 "$(api -o /dev/null -w '%{http_code}' -X PUT -d '{"rules":[{"name":"x","images":"dangling","when":{"age_hours":1},"then":"stop"}]}' http://localhost/portal/rules)"
+# The stack VM's memory ceiling: the label's, then one set for the stack,
+# which a restart of the stack puts in place.
+ceiling() { api "http://localhost/portal/stacks/$project/stats?stream=false&one-shot=true" | python3 -c 'import json,sys; c = json.load(sys.stdin)["Ceiling"]; print(c["MB"], c["Source"], c["NextMB"], c["NextSource"])' 2>/dev/null; }
+check "ceiling: the label sets it" "3072 label 3072 label" "$(ceiling)"
+api -o /dev/null -X PUT -d '{"MemoryMB": 2048}' "http://localhost/portal/stacks/$project/settings"
+check "ceiling: a stack's setting waits for a restart" "3072 label 2048 stack" "$(ceiling)"
+api -o /dev/null -X POST "http://localhost/portal/stacks/$project/restart"
+check "ceiling: the restarted stack has it" "2048 stack 2048 stack" "$(ceiling)"
+check "ceiling: the restarted stack serves again" "served-by-web" "$(curl -s -m 5 http://127.0.0.1:18473/)"
+check "ceiling: out of range is refused" 400 "$(api -o /dev/null -w '%{http_code}' -X PUT -d '{"MemoryMB": 1}' "http://localhost/portal/stacks/$project/settings")"
+api -o /dev/null -X PUT -d '{"MemoryMB": null}' "http://localhost/portal/stacks/$project/settings"
 (cd "$work" && docker compose down >/dev/null 2>&1)
 check "compose down removes its containers" 0 "$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$work" 2>/dev/null | wc -l | tr -d ' ')"
+
+# Out of memory: the kernel kills it, and Docker hears so.
+docker run --name portal-smoke-oom -m 64m $img awk 'BEGIN { s = "x"; while (1) s = s s }' >/dev/null 2>&1
+check "out of memory: OOMKilled, exit 137" "true 137" "$(docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' portal-smoke-oom 2>/dev/null)"
+docker rm -f portal-smoke-oom >/dev/null 2>&1
 
 # A container on two networks reaches both; the networks stay apart.
 docker network create portal-smoke-front >/dev/null 2>&1; docker network create portal-smoke-back >/dev/null 2>&1

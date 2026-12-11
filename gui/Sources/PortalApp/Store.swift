@@ -49,6 +49,9 @@ struct ContainerItem: Identifiable, Hashable {
     var folder: String? = nil
     /// Set when the image is not arm64 (amd64, run with Rosetta).
     var arch: String? = nil
+    /// Its kernel ran out of memory and killed one of its processes, in
+    /// its last run.
+    var oomKilled = false
 
     /// An agent started it and has since ended: likely forgotten.
     var leftBehind: Bool { agent != nil && !agentRunning && running }
@@ -198,7 +201,8 @@ final class Store {
             startedAt: labels["dev.portal.started-at"],
             createdBy: labels["dev.portal.created-by"],
             folder: labels["dev.portal.cwd"],
-            arch: labels["dev.portal.arch"]
+            arch: labels["dev.portal.arch"],
+            oomKilled: labels["dev.portal.oom-killed"] == "true"
         )
     }
 
@@ -474,6 +478,55 @@ final class Store {
     func sleep(stack: String, _ asleep: Bool) {
         let name = stack.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? stack
         run({ try self.docker.call("POST", "/portal/stacks/\(name)/\(asleep ? "sleep" : "wake")") }, then: { _ in self.refresh() })
+    }
+
+    // MARK: Settings
+
+    /// Portal's settings as it keeps them (see the daemon's `settings`).
+    private(set) var settings: [String: Any] = [:]
+    /// Stacks restarting now, for a new VM.
+    private(set) var restarting: Set<String> = []
+
+    /// The memory ceiling a stack's VM gets unless set otherwise, in MB;
+    /// nil while Portal's own default stands.
+    var stackMemoryDefault: Int? { (settings["StackMemoryMB"] as? NSNumber)?.intValue }
+    var builtinStackMemory: Int { (settings["DefaultStackMemoryMB"] as? NSNumber)?.intValue ?? 4096 }
+    var macMemory: Int { (settings["MacMemoryMB"] as? NSNumber)?.intValue ?? 16384 }
+    /// The ceiling set in this app for one stack, in MB.
+    func stackMemory(_ stack: String) -> Int? {
+        (((settings["Stacks"] as? [String: Any])?[stack] as? [String: Any])?["MemoryMB"] as? NSNumber)?.intValue
+    }
+
+    func loadSettings() {
+        run({ try self.docker.object("/portal/settings") }, then: { if let saved = $0 { self.settings = saved } })
+    }
+
+    /// Change the default ceiling; nil goes back to Portal's own.
+    func setStackMemoryDefault(_ mb: Int?) {
+        run({ try self.docker.object("/portal/settings", method: "PUT", body: ["StackMemoryMB": mb as Any? ?? NSNull()]) },
+            then: { if let saved = $0 { self.settings = saved } })
+    }
+
+    /// Change one stack's ceiling (nil: as the stack's label or the default
+    /// says), and restart the stack for it, when asked.
+    func setStackMemory(_ stack: String, _ mb: Int?, restart: Bool) {
+        let name = stack.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? stack
+        run({ try self.docker.object("/portal/stacks/\(name)/settings", method: "PUT", body: ["MemoryMB": mb as Any? ?? NSNull()]) }, then: { saved in
+            if let saved { self.settings = saved }
+            if restart && saved != nil { self.restart(stack: stack) }
+        })
+    }
+
+    /// Stop a stack's containers and start them again, in a new VM.
+    func restart(stack: String) {
+        guard !restarting.contains(stack) else { return }
+        restarting.insert(stack)
+        let name = stack.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? stack
+        run({ try self.docker.call("POST", "/portal/stacks/\(name)/restart") }, then: { _ in
+            self.restarting.remove(stack)
+            self.refresh()
+        })
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refresh() }
     }
 
     // MARK: Portal itself
