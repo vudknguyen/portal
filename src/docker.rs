@@ -74,11 +74,7 @@ fn up(opts: &[String]) -> Result<(), String> {
         let number = |flag: &str, default: u64| {
             opts.iter().position(|a| a == flag).and_then(|i| opts.get(i + 1)?.parse().ok()).unwrap_or(default)
         };
-        let mut shared: Vec<String> = opts
-            .windows(2)
-            .filter(|w| w[0] == "--mount")
-            .map(|w| w[1].clone())
-            .collect();
+        let mut shared: Vec<String> = opts.windows(2).filter(|w| w[0] == "--mount").map(|w| w[1].clone()).collect();
         if shared.is_empty() && !opts.iter().any(|a| a == "--no-mount") {
             shared.extend(std::env::var("HOME").ok());
         }
@@ -97,7 +93,8 @@ fn up(opts: &[String]) -> Result<(), String> {
         .map_err(|e| format!("{e}\nif the image is missing, build it: scripts/mk-containers-image.sh"))?;
         let id = created["id"].as_str().unwrap_or("").to_string();
         // The image's boot hook starts the service; wait for its socket.
-        let wait = format!("i=0; until [ -S {guest_socket} ]; do i=$((i+1)); [ $i -gt 1000 ] && exit 1; sleep 0.01; done");
+        let wait =
+            format!("i=0; until [ -S {guest_socket} ]; do i=$((i+1)); [ $i -gt 1000 ] && exit 1; sleep 0.01; done");
         if sh(&id, &wait) != Ok(0) {
             let _ = client::request(&json!({ "op": "destroy", "id": id }));
             return Err("the container engine did not start in the sandbox".into());

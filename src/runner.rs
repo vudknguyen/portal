@@ -28,16 +28,16 @@
 //! attached to the "ok". Standard input closing before a daemon has
 //! connected at all also ends the runner.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
 use block2::RcBlock;
@@ -73,7 +73,11 @@ fn send_with_files(to: &UnixStream, text: &[u8], files: &[RawFd]) -> Result<(), 
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
             (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(files) as u32) as _;
-            std::ptr::copy_nonoverlapping(files.as_ptr().cast::<u8>(), libc::CMSG_DATA(header), std::mem::size_of_val(files));
+            std::ptr::copy_nonoverlapping(
+                files.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(header),
+                std::mem::size_of_val(files),
+            );
         }
     }
     match unsafe { libc::sendmsg(to.as_raw_fd(), &message, 0) } {
@@ -145,8 +149,10 @@ static WAKING: Mutex<()> = Mutex::new(());
 static TRAFFIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The VM and its socket device, for waking it from any thread.
-static MACHINE: std::sync::OnceLock<(Arc<MainOnly<Retained<VZVirtualMachine>>>, Arc<MainOnly<Retained<VZVirtioSocketDevice>>>)> =
-    std::sync::OnceLock::new();
+static MACHINE: std::sync::OnceLock<(
+    Arc<MainOnly<Retained<VZVirtualMachine>>>,
+    Arc<MainOnly<Retained<VZVirtioSocketDevice>>>,
+)> = std::sync::OnceLock::new();
 /// Where the sleep is marked for others to see: `<id>.asleep` next to the
 /// socket, present while the VM sleeps.
 static MARK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -267,11 +273,7 @@ impl HostListener {
 
 /// Listen on a host address (Unix socket path, or tcp:127.0.0.1:PORT);
 /// tunnel each connection to `target` in the guest.
-fn forward(
-    socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>,
-    host: &str,
-    target: &str,
-) -> Result<(), String> {
+fn forward(socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>, host: &str, target: &str) -> Result<(), String> {
     let listener = match host.strip_prefix("tcp:") {
         Some(addr) => HostListener::Tcp(TcpListener::bind(addr).map_err(|e| format!("{host}: {e}"))?),
         None => {
@@ -340,11 +342,7 @@ fn transition(vm: &Arc<MainOnly<Retained<VZVirtualMachine>>>, pause: bool) -> Re
             tx.send(describe(err).map_or(Ok(()), Err)).ok();
         });
         unsafe {
-            if pause {
-                vm.get().pauseWithCompletionHandler(&done)
-            } else {
-                vm.get().resumeWithCompletionHandler(&done)
-            }
+            if pause { vm.get().pauseWithCompletionHandler(&done) } else { vm.get().resumeWithCompletionHandler(&done) }
         }
     });
     rx.recv().map_err(|_| "runner is shutting down".to_string())?
@@ -403,7 +401,8 @@ pub fn run(args: &[String]) -> ! {
             die(&format!("bad volume: {volume}"));
         };
         let first = if arg("disk").is_some() { b'b' } else { b'a' };
-        let Some(letter) = u8::try_from(data.len()).ok().and_then(|n| first.checked_add(n)).filter(|l| *l <= b'z') else {
+        let Some(letter) = u8::try_from(data.len()).ok().and_then(|n| first.checked_add(n)).filter(|l| *l <= b'z')
+        else {
             die("too many volumes");
         };
         cmdline.push_str(&format!("portal.volume=vd{}:{mode}:{guest_path} ", letter as char));
@@ -457,8 +456,8 @@ pub fn run(args: &[String]) -> ! {
     };
     let (proxy_tx, proxy_rx) = channel::<RawFd>();
     let (memory_tx, memory_rx) = channel::<RawFd>();
-    let machine = vm::linux(&spec, tx, filtered.then_some(proxy_tx), elastic.then_some(memory_tx))
-        .unwrap_or_else(|e| die(&e));
+    let machine =
+        vm::linux(&spec, tx, filtered.then_some(proxy_tx), elastic.then_some(memory_tx)).unwrap_or_else(|e| die(&e));
     if let Some(balloon) = machine.balloon.clone().filter(|_| elastic) {
         // The guest watches its own memory use and asks for a size; the host
         // only applies it, clamped to what the sandbox was created with.
@@ -472,9 +471,8 @@ pub fn run(args: &[String]) -> ! {
                         let Some(want) = line.ok().and_then(|l| l.trim().parse::<u64>().ok()) else { break };
                         let bytes = want.clamp(128, mem_mb) * 1024 * 1024;
                         let balloon = balloon.clone();
-                        DispatchQueue::main().exec_async(move || unsafe {
-                            balloon.get().setTargetVirtualMachineMemorySize(bytes)
-                        });
+                        DispatchQueue::main()
+                            .exec_async(move || unsafe { balloon.get().setTargetVirtualMachineMemorySize(bytes) });
                     }
                 });
             }
@@ -509,7 +507,9 @@ pub fn run(args: &[String]) -> ! {
 
     let vm = Arc::new(MainOnly(machine.vm.clone()));
     let _ = MACHINE.set((vm.clone(), socket.clone()));
-    let _ = MARK.set(socket_path.strip_suffix(".sock").map_or(format!("{socket_path}.asleep"), |stem| format!("{stem}.asleep")));
+    let _ = MARK.set(
+        socket_path.strip_suffix(".sock").map_or(format!("{socket_path}.asleep"), |stem| format!("{stem}.asleep")),
+    );
     TRAFFIC.store(unix_now(), Ordering::SeqCst);
     let forward_socket = socket;
     let path = socket_path.clone();
@@ -541,7 +541,11 @@ pub fn run(args: &[String]) -> ! {
                     // Seconds since a published port last carried traffic;
                     // 0 while a connection is open.
                     "idle" => {
-                        let idle = if OPEN.load(Ordering::SeqCst) > 0 { 0 } else { unix_now().saturating_sub(TRAFFIC.load(Ordering::SeqCst)) };
+                        let idle = if OPEN.load(Ordering::SeqCst) > 0 {
+                            0
+                        } else {
+                            unix_now().saturating_sub(TRAFFIC.load(Ordering::SeqCst))
+                        };
                         answer = format!(" {idle}");
                         Ok(())
                     }

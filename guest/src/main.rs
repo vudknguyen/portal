@@ -100,10 +100,7 @@ fn load_group(group: &str) {
 /// Every value of `key=` on the kernel command line.
 fn boot_options(key: &str) -> Vec<String> {
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    cmdline
-        .split_whitespace()
-        .filter_map(|w| w.strip_prefix(key)?.strip_prefix('=').map(String::from))
-        .collect()
+    cmdline.split_whitespace().filter_map(|w| w.strip_prefix(key)?.strip_prefix('=').map(String::from)).collect()
 }
 
 /// Mount host folders shared into this VM. Each option is `tag:ro|rw:/path`.
@@ -146,8 +143,10 @@ fn register_rosetta() -> Result<(), String> {
         if libc::mount(c"rosetta".as_ptr(), AT.as_ptr(), c"virtiofs".as_ptr(), libc::MS_RDONLY, std::ptr::null()) != 0 {
             return Err(err("mount the Rosetta share"));
         }
-        let misc_mounted = libc::mount(c"binfmt_misc".as_ptr(), MISC.as_ptr(), c"binfmt_misc".as_ptr(), 0, std::ptr::null()) == 0;
-        let registered = std::fs::write("/proc/sys/fs/binfmt_misc/register", RULE).map_err(|e| format!("register: {e}"));
+        let misc_mounted =
+            libc::mount(c"binfmt_misc".as_ptr(), MISC.as_ptr(), c"binfmt_misc".as_ptr(), 0, std::ptr::null()) == 0;
+        let registered =
+            std::fs::write("/proc/sys/fs/binfmt_misc/register", RULE).map_err(|e| format!("register: {e}"));
         if misc_mounted {
             let held = libc::open(MISC.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC);
             if held >= 0 {
@@ -208,14 +207,18 @@ fn place_volume(stage: &str, path: &str, read_only: bool) -> Result<std::os::fd:
     }
     let _ = std::fs::create_dir_all(target);
     let (stage_c, path_c) = (cstr(stage), cstr(path));
-    if unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } != 0 {
+    if unsafe { libc::mount(stage_c.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } != 0
+    {
         return Err(os_err("mount volume at"));
     }
     let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME | libc::MS_NODEV;
-    if read_only && unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
+    if read_only
+        && unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0
+    {
         return Err(os_err("make read-only the volume at"));
     }
-    let root = unsafe { libc::open(stage_c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let root =
+        unsafe { libc::open(stage_c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if root < 0 {
         return Err(os_err("open volume at"));
     }
@@ -248,7 +251,15 @@ fn mount_volumes() {
         let (device, stage_c) = (cstr(&format!("/dev/{device}")), cstr(&stage));
         // The device shows up shortly after its driver loads.
         let mounted = (0..4000).any(|_| {
-            let rc = unsafe { libc::mount(device.as_ptr(), stage_c.as_ptr(), c"ext4".as_ptr(), libc::MS_NOATIME | libc::MS_NODEV, std::ptr::null()) };
+            let rc = unsafe {
+                libc::mount(
+                    device.as_ptr(),
+                    stage_c.as_ptr(),
+                    c"ext4".as_ptr(),
+                    libc::MS_NOATIME | libc::MS_NODEV,
+                    std::ptr::null(),
+                )
+            };
             if rc != 0 {
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
@@ -286,8 +297,17 @@ fn mount_remote(conn: File, read_only: bool, path: &str) {
     // No copy of the contents is kept here beyond what a writable memory
     // map needs: the other containers must see every write. A program
     // waiting for a file lock asks again every second.
-    let options = cstr(&format!("trans=fd,rfdno={fd},wfdno={fd},version=9p2000.L,cache=mmap,msize=1048576,locktimeout=1"));
-    let rc = unsafe { libc::mount(c"portal".as_ptr(), cstr(&stage).as_ptr(), c"9p".as_ptr(), libc::MS_NOATIME | libc::MS_NODEV, options.as_ptr().cast()) };
+    let options =
+        cstr(&format!("trans=fd,rfdno={fd},wfdno={fd},version=9p2000.L,cache=mmap,msize=1048576,locktimeout=1"));
+    let rc = unsafe {
+        libc::mount(
+            c"portal".as_ptr(),
+            cstr(&stage).as_ptr(),
+            c"9p".as_ptr(),
+            libc::MS_NOATIME | libc::MS_NODEV,
+            options.as_ptr().cast(),
+        )
+    };
     let outcome = match rc {
         0 => place_volume(&stage, path, read_only).map(drop),
         _ => Err(format!("mount volume at {path}: {}", std::io::Error::last_os_error())),
@@ -302,7 +322,9 @@ fn mount_remote(conn: File, read_only: bool, path: &str) {
 fn mount_tmpfs() {
     for path in boot_options("portal.tmpfs") {
         let _ = std::fs::create_dir_all(&path);
-        let rc = unsafe { libc::mount(c"tmpfs".as_ptr(), cstr(&path).as_ptr(), c"tmpfs".as_ptr(), 0, c"mode=1777".as_ptr().cast()) };
+        let rc = unsafe {
+            libc::mount(c"tmpfs".as_ptr(), cstr(&path).as_ptr(), c"tmpfs".as_ptr(), 0, c"mode=1777".as_ptr().cast())
+        };
         if rc != 0 {
             log(&format!("tmpfs at {path}: {}", std::io::Error::last_os_error()));
         }
@@ -326,7 +348,8 @@ fn mount_binds() {
             let _ = File::create(target);
         }
         let (source, path_c) = (cstr(source), cstr(path));
-        let mut rc = unsafe { libc::mount(source.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+        let mut rc =
+            unsafe { libc::mount(source.as_ptr(), path_c.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
         if rc == 0 && mode == "ro" {
             let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
             rc = unsafe { libc::mount(std::ptr::null(), path_c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
@@ -385,22 +408,60 @@ fn clean_dev() -> Result<(), String> {
         }
         libc::mkdir(cstr(new).as_ptr(), 0o755);
         let flags = libc::MS_NOSUID | libc::MS_NOEXEC;
-        call(libc::mount(c"tmpfs".as_ptr(), cstr(new).as_ptr(), c"tmpfs".as_ptr(), flags, c"mode=755,size=65536k".as_ptr().cast()), "mount")?;
-        for (name, major, minor) in [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0), ("ptmx", 5, 2)] {
+        call(
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                cstr(new).as_ptr(),
+                c"tmpfs".as_ptr(),
+                flags,
+                c"mode=755,size=65536k".as_ptr().cast(),
+            ),
+            "mount",
+        )?;
+        for (name, major, minor) in [
+            ("null", 1, 3),
+            ("zero", 1, 5),
+            ("full", 1, 7),
+            ("random", 1, 8),
+            ("urandom", 1, 9),
+            ("tty", 5, 0),
+            ("ptmx", 5, 2),
+        ] {
             call(libc::mknod(at(name).as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(major, minor)), name)?;
             libc::chmod(at(name).as_ptr(), 0o666);
         }
-        for (link, target) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2"), ("core", "/proc/kcore")] {
+        for (link, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+            ("core", "/proc/kcore"),
+        ] {
             libc::symlink(cstr(target).as_ptr(), at(link).as_ptr());
         }
         // The terminals and shared memory the boot set up come along, with
         // whatever is in them and any size a container asked for.
         for name in ["pts", "shm"] {
             libc::mkdir(at(name).as_ptr(), 0o755);
-            call(libc::mount(cstr(&format!("/dev/{name}")).as_ptr(), at(name).as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()), name)?;
+            call(
+                libc::mount(
+                    cstr(&format!("/dev/{name}")).as_ptr(),
+                    at(name).as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_MOVE,
+                    std::ptr::null(),
+                ),
+                name,
+            )?;
         }
         libc::mkdir(at("mqueue").as_ptr(), 0o755);
-        libc::mount(c"mqueue".as_ptr(), at("mqueue").as_ptr(), c"mqueue".as_ptr(), flags | libc::MS_NODEV, std::ptr::null());
+        libc::mount(
+            c"mqueue".as_ptr(),
+            at("mqueue").as_ptr(),
+            c"mqueue".as_ptr(),
+            flags | libc::MS_NODEV,
+            std::ptr::null(),
+        );
         // --device: the same device, at the path asked for.
         for option in boot_options("portal.device") {
             let Some((vm, root)) = option.split_once(':') else { continue };
@@ -428,7 +489,10 @@ fn clean_dev() -> Result<(), String> {
             }
         }
         call(libc::umount2(c"/dev".as_ptr(), libc::MNT_DETACH), "hide the VM's /dev")?;
-        call(libc::mount(cstr(new).as_ptr(), c"/dev".as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()), "move /dev")?;
+        call(
+            libc::mount(cstr(new).as_ptr(), c"/dev".as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null()),
+            "move /dev",
+        )?;
         libc::rmdir(cstr(new).as_ptr());
         VM_DEV.store(fd, std::sync::atomic::Ordering::Relaxed);
     }
@@ -529,7 +593,8 @@ fn interface_address(name: &str, ip: &str, mask: &str) -> Result<(), String> {
             (*sin).sin_addr.s_addr = u32::from_ne_bytes(addr.octets());
             libc::ioctl(fd, request as _, req as *mut libc::ifreq)
         };
-        let mut ok = set(&mut req, libc::SIOCSIFADDR as _, ip) == 0 && set(&mut req, libc::SIOCSIFNETMASK as _, mask) == 0;
+        let mut ok =
+            set(&mut req, libc::SIOCSIFADDR as _, ip) == 0 && set(&mut req, libc::SIOCSIFNETMASK as _, mask) == 0;
         if ok {
             ok = libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut req) == 0;
             req.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
@@ -537,7 +602,11 @@ fn interface_address(name: &str, ip: &str, mask: &str) -> Result<(), String> {
         }
         let err = std::io::Error::last_os_error();
         libc::close(fd);
-        if ok { Ok(()) } else { Err(format!("ifaddr {name}: {err}")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("ifaddr {name}: {err}"))
+        }
     }
 }
 
@@ -560,7 +629,11 @@ fn link_up(name: &str) -> Result<(), String> {
         ok = ok && libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &req) == 0;
         let err = std::io::Error::last_os_error();
         libc::close(fd);
-        if ok { Ok(()) } else { Err(format!("{name} up: {err}")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("{name} up: {err}"))
+        }
     }
 }
 
@@ -590,7 +663,11 @@ fn vlan_ioctl(cmd: i32, device: &str, id: i32) -> Result<(), String> {
         let ok = libc::ioctl(fd, SIOCSIFVLAN as _, &mut args) == 0;
         let err = std::io::Error::last_os_error();
         libc::close(fd);
-        if ok { Ok(()) } else { Err(format!("vlan {device}: {err}")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("vlan {device}: {err}"))
+        }
     }
 }
 
@@ -615,7 +692,11 @@ fn default_route(gateway: std::net::Ipv4Addr) -> Result<(), String> {
         let ok = libc::ioctl(fd, libc::SIOCADDRT as _, &route) == 0;
         let err = std::io::Error::last_os_error();
         libc::close(fd);
-        if ok { Ok(()) } else { Err(format!("default route: {err}")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("default route: {err}"))
+        }
     }
 }
 
@@ -672,7 +753,8 @@ fn network_finish(dhcp: Option<std::process::Child>) {
     match dhcp.wait_with_output() {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
-            let servers: String = text.lines().filter(|l| l.starts_with("nameserver ")).map(|l| format!("{l}\n")).collect();
+            let servers: String =
+                text.lines().filter(|l| l.starts_with("nameserver ")).map(|l| format!("{l}\n")).collect();
             let _ = std::fs::create_dir_all("/etc");
             let _ = std::fs::write("/etc/resolv.conf", servers);
             // Kept for the `address` control command.
@@ -766,7 +848,9 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
     // flush\n<path>: write out what the filesystem at a path still holds in memory.
     if let Some(path) = command.strip_prefix("flush\n") {
         let held = volume(path)?;
-        let dir = unsafe { libc::openat(held.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        let dir = unsafe {
+            libc::openat(held.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        };
         if dir < 0 {
             return Err(format!("flush {path}: {}", std::io::Error::last_os_error()));
         }
@@ -789,7 +873,15 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
                 if !std::path::Path::new(&file).exists() {
                     let _ = File::create(&file);
                 }
-                unsafe { libc::mount(cstr(&kept).as_ptr(), cstr(&file).as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+                unsafe {
+                    libc::mount(
+                        cstr(&kept).as_ptr(),
+                        cstr(&file).as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                };
             }
             let flags = libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOATIME;
             if unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
@@ -802,20 +894,33 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             let protected = boot_option("portal.root")
                 .and_then(|name| File::open(dev(&name)).ok())
                 .is_some_and(|disk| unsafe { libc::ioctl(disk.as_raw_fd(), BLKROSET as _, &on) } == 0);
-            if protected { Ok(Vec::new()) } else { Err("readonly: cannot write-protect the root disk".into()) }
+            if protected {
+                Ok(Vec::new())
+            } else {
+                Err("readonly: cannot write-protect the root disk".into())
+            }
         }
         // What a container without privileges must not change: kernel
         // settings and devices' controls become read-only for everyone in
         // the VM. Undoing it takes a capability such a container lacks.
         Some("confine") => {
             let ro = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
-            for (path, bind) in [(c"/proc/sys", true), (c"/proc/sysrq-trigger", true), (c"/sys/fs/cgroup", false), (c"/sys", false)] {
+            for (path, bind) in
+                [(c"/proc/sys", true), (c"/proc/sysrq-trigger", true), (c"/sys/fs/cgroup", false), (c"/sys", false)]
+            {
                 // A kernel built without a control has nothing to protect there.
                 if !std::path::Path::new(&*path.to_string_lossy()).exists() {
                     continue;
                 }
                 let ok = unsafe {
-                    (!bind || libc::mount(path.as_ptr(), path.as_ptr(), std::ptr::null(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) == 0)
+                    (!bind
+                        || libc::mount(
+                            path.as_ptr(),
+                            path.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_BIND | libc::MS_REC,
+                            std::ptr::null(),
+                        ) == 0)
                         && libc::mount(std::ptr::null(), path.as_ptr(), std::ptr::null(), ro, std::ptr::null()) == 0
                 };
                 if !ok {
@@ -838,7 +943,9 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
         // A Docker network joined over the trunk (see the host's `switch`),
         // at boot or while the container runs, and left again.
         Some("vlan") => {
-            let (Some(trunk), Some(id), Some(ip), Some(mask)) = (words.next(), words.next().and_then(|v| v.parse::<i32>().ok()), words.next(), words.next()) else {
+            let (Some(trunk), Some(id), Some(ip), Some(mask)) =
+                (words.next(), words.next().and_then(|v| v.parse::<i32>().ok()), words.next(), words.next())
+            else {
                 return Err("vlan <trunk> <id> <address> <netmask>".into());
             };
             link_up(trunk)?;
@@ -860,7 +967,9 @@ fn control(command: &str) -> Result<Vec<u8>, String> {
             let size: u64 = words.next().and_then(|w| w.parse().ok()).ok_or("shm <bytes>")?;
             let flags = libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
             let data = cstr(&format!("mode=1777,size={size}"));
-            match unsafe { libc::mount(std::ptr::null(), c"/dev/shm".as_ptr(), std::ptr::null(), flags, data.as_ptr().cast()) } {
+            match unsafe {
+                libc::mount(std::ptr::null(), c"/dev/shm".as_ptr(), std::ptr::null(), flags, data.as_ptr().cast())
+            } {
                 0 => Ok(Vec::new()),
                 _ => Err(format!("shm: {}", std::io::Error::last_os_error())),
             }
@@ -978,7 +1087,8 @@ fn processes_of(only: Option<&[u32]>, passwd: &str) -> Vec<Process> {
     const KERNEL_THREAD: u64 = 0x0020_0000;
     const TICKS: u64 = 100;
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-    let booted = read("/proc/stat").lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok()).unwrap_or(0);
+    let booted =
+        read("/proc/stat").lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok()).unwrap_or(0);
     let up = read("/proc/uptime").split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let agent = std::fs::metadata("/proc/self/exe").ok();
     let mut found = Vec::new();
@@ -988,7 +1098,9 @@ fn processes_of(only: Option<&[u32]>, passwd: &str) -> Vec<Process> {
             continue;
         }
         // The agent, and its copies that serve one request each.
-        if std::fs::metadata(format!("/proc/{pid}/exe")).is_ok_and(|exe| agent.as_ref().is_some_and(|a| (a.dev(), a.ino()) == (exe.dev(), exe.ino()))) {
+        if std::fs::metadata(format!("/proc/{pid}/exe"))
+            .is_ok_and(|exe| agent.as_ref().is_some_and(|a| (a.dev(), a.ino()) == (exe.dev(), exe.ino())))
+        {
             continue;
         }
         // "pid (name) state parent ...": the name may hold anything, so the
@@ -1007,7 +1119,11 @@ fn processes_of(only: Option<&[u32]>, passwd: &str) -> Vec<Process> {
             .find(|f| f.len() >= 3 && f[2].parse() == Ok(uid))
             .map_or(uid.to_string(), |f| f[0].to_string());
         let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let mut command: String = String::from_utf8_lossy(&words).trim_end_matches('\0').chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let mut command: String = String::from_utf8_lossy(&words)
+            .trim_end_matches('\0')
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
         if command.is_empty() {
             command = format!("[{}]", head.split_once('(').map_or("", |(_, name)| name));
         }
@@ -1035,15 +1151,28 @@ fn processes_of(only: Option<&[u32]>, passwd: &str) -> Vec<Process> {
 /// All CPU time the VM has had, busy or not, in nanoseconds, and its CPUs.
 fn cpu_time() -> (u64, usize) {
     let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let ticks: u64 = stat.lines().next().unwrap_or("").split_whitespace().skip(1).take(8).map(|f| f.parse::<u64>().unwrap_or(0)).sum();
-    let cpus = stat.lines().filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit)).count();
+    let ticks: u64 = stat
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(|f| f.parse::<u64>().unwrap_or(0))
+        .sum();
+    let cpus =
+        stat.lines().filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit)).count();
     (ticks * 10_000_000, cpus)
 }
 
 /// The VM's memory, in bytes.
 fn memory_total() -> u64 {
     let memory = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    memory.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) << 10
+    memory
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
+        .unwrap_or(0)
+        << 10
 }
 
 fn usage() -> String {
@@ -1058,11 +1187,25 @@ fn usage() -> String {
         // user, nice, system, idle, waiting, interrupts (two kinds), stolen.
         let (user, kernel) = (t[0] + t[1], t[2] + t[5] + t[6]);
         let busy = user + kernel + t[7];
-        let cpus = stat.lines().filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit)).count();
-        out += &format!("cpu {} {} {} {} {cpus}\n", busy * TICK_NANOS, (busy + t[3] + t[4]) * TICK_NANOS, user * TICK_NANOS, kernel * TICK_NANOS);
+        let cpus = stat
+            .lines()
+            .filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
+            .count();
+        out += &format!(
+            "cpu {} {} {} {} {cpus}\n",
+            busy * TICK_NANOS,
+            (busy + t[3] + t[4]) * TICK_NANOS,
+            user * TICK_NANOS,
+            kernel * TICK_NANOS
+        );
     }
     let memory = read("/proc/meminfo");
-    let kb = |name: &str| memory.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+    let kb = |name: &str| {
+        memory
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':')?.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
     let total = kb("MemTotal");
     // Memory handed back to the Mac (the balloon) is neither free nor in use.
     let used = total.saturating_sub(kb("MemAvailable") + kb("Balloon"));
@@ -1080,7 +1223,18 @@ fn usage() -> String {
         let Some((name, rest)) = line.split_once(':') else { continue };
         let n = numbers(rest);
         if name.trim() != "lo" && n.len() >= 12 {
-            out += &format!("net {} {} {} {} {} {} {} {} {}\n", name.trim(), n[0], n[1], n[2], n[3], n[8], n[9], n[10], n[11]);
+            out += &format!(
+                "net {} {} {} {} {} {} {} {} {}\n",
+                name.trim(),
+                n[0],
+                n[1],
+                n[2],
+                n[3],
+                n[8],
+                n[9],
+                n[10],
+                n[11]
+            );
         }
     }
     for line in read("/proc/diskstats").lines() {
@@ -1113,24 +1267,24 @@ const fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
 pub fn cell_devices(group: &str) -> Result<(), String> {
     // struct bpf_cgroup_dev_ctx: access_type (access << 16 | type), major, minor.
     let program = [
-        insn(0x61, 2, 1, 0, 0),       // 0: r2 = access_type
-        insn(0x57, 2, 0, 0, 0xffff),  // 1: r2 = device type
-        insn(0x55, 2, 0, 12, 2),      // 2: not a character device: deny
-        insn(0x61, 4, 1, 4, 0),       // 3: r4 = major
-        insn(0x61, 5, 1, 8, 0),       // 4: r5 = minor
-        insn(0x15, 4, 0, 11, 136),    // 5: a terminal (pts): allow
-        insn(0x55, 4, 0, 5, 1),       // 6: not major 1: on to 12
-        insn(0x15, 5, 0, 9, 3),       // 7: null
-        insn(0x15, 5, 0, 8, 5),       // 8: zero
-        insn(0x15, 5, 0, 7, 7),       // 9: full
-        insn(0x15, 5, 0, 6, 8),       // 10: random
-        insn(0x15, 5, 0, 5, 9),       // 11: urandom
-        insn(0x55, 4, 0, 2, 5),       // 12: not major 5: deny
-        insn(0x15, 5, 0, 3, 0),       // 13: tty
-        insn(0x15, 5, 0, 2, 2),       // 14: ptmx
-        insn(0xb7, 0, 0, 0, 0),       // 15: deny
+        insn(0x61, 2, 1, 0, 0),      // 0: r2 = access_type
+        insn(0x57, 2, 0, 0, 0xffff), // 1: r2 = device type
+        insn(0x55, 2, 0, 12, 2),     // 2: not a character device: deny
+        insn(0x61, 4, 1, 4, 0),      // 3: r4 = major
+        insn(0x61, 5, 1, 8, 0),      // 4: r5 = minor
+        insn(0x15, 4, 0, 11, 136),   // 5: a terminal (pts): allow
+        insn(0x55, 4, 0, 5, 1),      // 6: not major 1: on to 12
+        insn(0x15, 5, 0, 9, 3),      // 7: null
+        insn(0x15, 5, 0, 8, 5),      // 8: zero
+        insn(0x15, 5, 0, 7, 7),      // 9: full
+        insn(0x15, 5, 0, 6, 8),      // 10: random
+        insn(0x15, 5, 0, 5, 9),      // 11: urandom
+        insn(0x55, 4, 0, 2, 5),      // 12: not major 5: deny
+        insn(0x15, 5, 0, 3, 0),      // 13: tty
+        insn(0x15, 5, 0, 2, 2),      // 14: ptmx
+        insn(0xb7, 0, 0, 0, 0),      // 15: deny
         insn(0x95, 0, 0, 0, 0),
-        insn(0xb7, 0, 0, 0, 1),       // 17: allow
+        insn(0xb7, 0, 0, 0, 1), // 17: allow
         insn(0x95, 0, 0, 0, 0),
     ];
     attach_device_filter(group, &program)
@@ -1147,7 +1301,7 @@ fn deny_disks(group: &str) -> Result<(), String> {
         insn(0x15, 2, 0, 2, 0),      // neither (making the file): allow
         insn(0xb7, 0, 0, 0, 0),      // deny
         insn(0x95, 0, 0, 0, 0),
-        insn(0xb7, 0, 0, 0, 1),      // allow
+        insn(0xb7, 0, 0, 0, 1), // allow
         insn(0x95, 0, 0, 0, 0),
     ];
     attach_device_filter(group, &program)
@@ -1199,8 +1353,7 @@ fn listen_sessions() -> RawFd {
         let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd >= 0 {
             let ok = unsafe {
-                libc::bind(fd, &addr as *const _ as *const libc::sockaddr, ADDR_LEN) == 0
-                    && libc::listen(fd, 128) == 0
+                libc::bind(fd, &addr as *const _ as *const libc::sockaddr, ADDR_LEN) == 0 && libc::listen(fd, 128) == 0
             };
             if ok {
                 return fd;
@@ -1286,7 +1439,8 @@ fn memory_manager(max_mb: u64) {
         let stat = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
         // The balloon's own pages count as used memory, so take them out.
         let balloon = stat.lines().find_map(|l| l.strip_prefix("nr_balloon_pages ")?.parse::<u64>().ok()).unwrap_or(0);
-        let used = meminfo("MemTotal").saturating_sub(meminfo("MemAvailable")).saturating_sub(balloon * 4096 / (1 << 20));
+        let used =
+            meminfo("MemTotal").saturating_sub(meminfo("MemAvailable")).saturating_sub(balloon * 4096 / (1 << 20));
         let trim = TRIM.swap(false, Ordering::SeqCst);
         let want = match trim {
             true => ((used + used / 8 + 64) / 64 + 1) * 64,
@@ -1318,9 +1472,10 @@ fn identity(spec: &str, passwd: &str, groups: &str) -> Result<Identity, String> 
         Some((u, g)) => (u, Some(g)),
         None => (spec, None),
     };
-    let entry = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| {
-        f.len() >= 6 && (f[0] == user || user.parse::<u32>().is_ok_and(|uid| f[2].parse() == Ok(uid)))
-    });
+    let entry = passwd
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f.len() >= 6 && (f[0] == user || user.parse::<u32>().is_ok_and(|uid| f[2].parse() == Ok(uid))));
     let (name, uid, mut gid, home) = match (&entry, user.parse::<u32>()) {
         (Some(f), _) => {
             let number = |s: &str| s.parse::<u32>().map_err(|_| format!("bad /etc/passwd entry for {user}"));
@@ -1341,7 +1496,10 @@ fn identity(spec: &str, passwd: &str, groups: &str) -> Result<Identity, String> 
         }
         // No group named: the user's other groups come along, as at login.
         None if !name.is_empty() => {
-            extra = group_lines().filter(|f| f[3].split(',').any(|m| m == name)).filter_map(|f| f[2].parse().ok()).collect();
+            extra = group_lines()
+                .filter(|f| f[3].split(',').any(|m| m == name))
+                .filter_map(|f| f[2].parse().ok())
+                .collect();
         }
         None => {}
     }
@@ -1377,7 +1535,8 @@ unsafe fn make_dirs(path: &std::ffi::CStr) {
 /// A new terminal: the side the agent keeps, and the side the command gets.
 fn open_terminal(rows: u16, cols: u16) -> io::Result<(File, File)> {
     let (mut master, mut slave) = (0, 0);
-    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } != 0 {
+    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     for fd in [master, slave] {
@@ -1395,9 +1554,8 @@ fn session(conn: File) {
         Err(_) => return,
     };
     let writer = Arc::new(Mutex::new(conn));
-    let send = |w: &Arc<Mutex<File>>, kind: u8, data: &[u8]| {
-        proto::write_frame(&mut *w.lock().unwrap(), kind, data).is_ok()
-    };
+    let send =
+        |w: &Arc<Mutex<File>>, kind: u8, data: &[u8]| proto::write_frame(&mut *w.lock().unwrap(), kind, data).is_ok();
 
     let mut payload = Vec::new();
     let mut kind = proto::read_frame(&mut reader, &mut payload);
@@ -1446,7 +1604,9 @@ fn session(conn: File) {
                 return;
             }
             // mount:ro|rw:/path: the connection is to such a server.
-            if let (None, Some((mode, path))) = (&cell, target.strip_prefix("mount:").and_then(|rest| rest.split_once(':'))) {
+            if let (None, Some((mode, path))) =
+                (&cell, target.strip_prefix("mount:").and_then(|rest| rest.split_once(':')))
+            {
                 if proto::write_frame(&mut errors, proto::EXIT, &0i32.to_le_bytes()).is_ok() {
                     drop(errors);
                     mount_remote(reader, mode == "ro", path);
@@ -1493,7 +1653,10 @@ fn session(conn: File) {
     // The user database it is run from: the cell's, read as the cell sees it.
     let (passwd, groups) = match cell.as_deref() {
         Some(cell) => (cell::read_in(cell, "/etc/passwd"), cell::read_in(cell, "/etc/group")),
-        None => (std::fs::read_to_string("/etc/passwd").unwrap_or_default(), std::fs::read_to_string("/etc/group").unwrap_or_default()),
+        None => (
+            std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
+            std::fs::read_to_string("/etc/group").unwrap_or_default(),
+        ),
     };
     let processes = match &entry {
         Some(entry) => match entry.processes.try_clone() {
@@ -1904,7 +2067,12 @@ fn main() {
     mount(c"tmpfs", c"/run", c"tmpfs");
     mount(c"devpts", c"/dev/pts", c"devpts");
     // Programs log by opening these (nginx's log files are links to them).
-    for (target, link) in [(c"/proc/self/fd", c"/dev/fd"), (c"/proc/self/fd/0", c"/dev/stdin"), (c"/proc/self/fd/1", c"/dev/stdout"), (c"/proc/self/fd/2", c"/dev/stderr")] {
+    for (target, link) in [
+        (c"/proc/self/fd", c"/dev/fd"),
+        (c"/proc/self/fd/0", c"/dev/stdin"),
+        (c"/proc/self/fd/1", c"/dev/stdout"),
+        (c"/proc/self/fd/2", c"/dev/stderr"),
+    ] {
         unsafe { libc::symlink(target.as_ptr(), link.as_ptr()) };
     }
     mount(c"tmpfs", c"/dev/shm", c"tmpfs");

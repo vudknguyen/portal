@@ -6,28 +6,25 @@
 
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, AnyThread, DefinedClass};
-use dispatch2::DispatchQueue;
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSRunLoop, NSString,
-    NSURL,
+    NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSRunLoop, NSString, NSURL,
 };
 use objc2_virtualization::{
-    VZBootLoader, VZEntropyDeviceConfiguration, VZFileHandleSerialPortAttachment,
-    VZGenericMachineIdentifier, VZGenericPlatformConfiguration, VZLinuxBootLoader,
-    VZPlatformConfiguration, VZSerialPortAttachment, VZSerialPortConfiguration,
-    VZSocketDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZBootLoader, VZEntropyDeviceConfiguration, VZFileHandleSerialPortAttachment, VZGenericMachineIdentifier,
+    VZGenericPlatformConfiguration, VZLinuxBootLoader, VZPlatformConfiguration, VZSerialPortAttachment,
+    VZSerialPortConfiguration, VZSocketDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
     VZVirtioEntropyDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
-    VZVirtioSocketDeviceConfiguration, VZVirtioSocketListener, VZVirtioSocketListenerDelegate,
-    VZVirtualMachine, VZVirtualMachineConfiguration,
+    VZVirtioSocketDeviceConfiguration, VZVirtioSocketListener, VZVirtioSocketListenerDelegate, VZVirtualMachine,
+    VZVirtualMachineConfiguration,
 };
-
 
 const AGENT_PORT: u32 = 1024;
 
@@ -129,11 +126,7 @@ fn pause_and_save(vm: Retained<VZVirtualMachine>, state: String) {
         let saved = RcBlock::new(move |err: *mut NSError| {
             check(err, "save");
             let size = std::fs::metadata(&state2).map(|m| m.len()).unwrap_or(0);
-            eprintln!(
-                "[portal] save took {:?}, state file {:.1} MB",
-                t_save.elapsed(),
-                size as f64 / 1e6
-            );
+            eprintln!("[portal] save took {:?}, state file {:.1} MB", t_save.elapsed(), size as f64 / 1e6);
             std::process::exit(0);
         });
         unsafe { vm2.saveMachineStateToURL_completionHandler(&abs_url(&state), &saved) };
@@ -203,8 +196,7 @@ pub fn run(args: Vec<String>) {
     let (tx, rx) = channel::<RawFd>();
 
     let (vm, _listener, _delegate) = unsafe {
-        let boot =
-            VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(&args[1]));
+        let boot = VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(&args[1]));
         boot.setInitialRamdiskURL(Some(&file_url(&args[2])));
         boot.setCommandLine(&NSString::from_str(cmdline));
 
@@ -219,24 +211,14 @@ pub fn run(args: Vec<String>) {
             .expect("bad machine identifier");
             platform.setMachineIdentifier(&id);
         } else if mode == "save" {
-            std::fs::write(&id_path, platform.machineIdentifier().dataRepresentation().to_vec())
-                .unwrap();
+            std::fs::write(&id_path, platform.machineIdentifier().dataRepresentation().to_vec()).unwrap();
         }
 
-        let attachment =
-            VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
-                VZFileHandleSerialPortAttachment::alloc(),
-                Some(&NSFileHandle::initWithFileDescriptor_closeOnDealloc(
-                    NSFileHandle::alloc(),
-                    _guest_in_r,
-                    true,
-                )),
-                Some(&NSFileHandle::initWithFileDescriptor_closeOnDealloc(
-                    NSFileHandle::alloc(),
-                    guest_out_w,
-                    true,
-                )),
-            );
+        let attachment = VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
+            VZFileHandleSerialPortAttachment::alloc(),
+            Some(&NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), _guest_in_r, true)),
+            Some(&NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), guest_out_w, true)),
+        );
         let serial = VZVirtioConsoleDeviceSerialPortConfiguration::new();
         let attachment: &VZSerialPortAttachment = &attachment;
         serial.setAttachment(Some(attachment));
@@ -272,9 +254,7 @@ pub fn run(args: Vec<String>) {
 
         // Listen for the guest agent before the guest boots.
         let device = vm.socketDevices().firstObject().expect("no socket device");
-        let device = device
-            .downcast::<VZVirtioSocketDevice>()
-            .expect("socket device is not virtio");
+        let device = device.downcast::<VZVirtioSocketDevice>().expect("socket device is not virtio");
         let delegate = ListenerDelegate::new(tx);
         let listener = VZVirtioSocketListener::new();
         listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));

@@ -13,17 +13,16 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBitmapImageFileType,
-    NSEvent, NSEventModifierFlags, NSEventType, NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBitmapImageFileType, NSEvent,
+    NSEventModifierFlags, NSEventType, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSRect, NSSize, NSString};
 use objc2_virtualization::{
-    VZGraphicsDeviceConfiguration, VZKeyboardConfiguration, VZPointingDeviceConfiguration,
-    VZUSBKeyboardConfiguration, VZUSBScreenCoordinatePointingDeviceConfiguration,
-    VZVirtioGraphicsDeviceConfiguration, VZVirtioGraphicsScanoutConfiguration, VZVirtualMachine,
-    VZVirtualMachineView,
+    VZGraphicsDeviceConfiguration, VZKeyboardConfiguration, VZPointingDeviceConfiguration, VZUSBKeyboardConfiguration,
+    VZUSBScreenCoordinatePointingDeviceConfiguration, VZVirtioGraphicsDeviceConfiguration,
+    VZVirtioGraphicsScanoutConfiguration, VZVirtualMachine, VZVirtualMachineView,
 };
 
 use super::disk::{config, fail};
@@ -64,9 +63,7 @@ fn capture_cache_display(view: &VZVirtualMachineView, path: &str) {
         return;
     };
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
-    let png = unsafe {
-        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-    };
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) };
     match png {
         Some(data) => {
             std::fs::write(path, data.to_vec()).unwrap();
@@ -82,12 +79,7 @@ unsafe fn find_surface(layer: &AnyObject, depth: usize, log: bool) -> Option<Ret
         let contents: Option<Retained<AnyObject>> = msg_send![layer, contents];
         if log {
             let class: Retained<NSString> = msg_send![layer, className];
-            eprintln!(
-                "[layers] {}{} contents={}",
-                "  ".repeat(depth),
-                class,
-                contents.is_some()
-            );
+            eprintln!("[layers] {}{} contents={}", "  ".repeat(depth), class, contents.is_some());
         }
         if let Some(c) = contents {
             if CFGetTypeID(Retained::as_ptr(&c) as *const c_void) == IOSurfaceGetTypeID() {
@@ -200,8 +192,7 @@ pub fn run(disk: &str, seed: &str, vars: &str, out: &str) -> ! {
         let gpu: Retained<VZGraphicsDeviceConfiguration> = Retained::into_super(gpu);
         config.setGraphicsDevices(&NSArray::from_retained_slice(&[gpu]));
 
-        let kb: Retained<VZKeyboardConfiguration> =
-            Retained::into_super(VZUSBKeyboardConfiguration::new());
+        let kb: Retained<VZKeyboardConfiguration> = Retained::into_super(VZUSBKeyboardConfiguration::new());
         config.setKeyboards(&NSArray::from_retained_slice(&[kb]));
         let ptr: Retained<VZPointingDeviceConfiguration> =
             Retained::into_super(VZUSBScreenCoordinatePointingDeviceConfiguration::new());

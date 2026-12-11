@@ -8,7 +8,7 @@
 //! What it reads of each is its program, command line, working directory
 //! and start time; never its environment, which holds tokens.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::os::fd::AsRawFd;
 
 /// The agent a request came from: one run of it, by process and start time
@@ -38,14 +38,23 @@ pub struct Origin {
 pub fn peer_pid(socket: &impl AsRawFd) -> Option<i32> {
     let mut pid: libc::pid_t = 0;
     let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    let ok = unsafe { libc::getsockopt(socket.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, &mut pid as *mut _ as *mut _, &mut len) } == 0;
+    let ok = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            &mut pid as *mut _ as *mut _,
+            &mut len,
+        )
+    } == 0;
     (ok && pid > 0).then_some(pid)
 }
 
 /// Where a request from process `pid` came from.
 pub fn of(pid: i32) -> Option<Origin> {
     let me = Process::read(pid)?;
-    let mut origin = Origin { command: command_line(&me.argv, &me.path), cwd: cwd(pid).unwrap_or_default(), ..Origin::default() };
+    let mut origin =
+        Origin { command: command_line(&me.argv, &me.path), cwd: cwd(pid).unwrap_or_default(), ..Origin::default() };
     let mut at = me.parent;
     for _ in 0..32 {
         if at <= 1 {
@@ -54,7 +63,12 @@ pub fn of(pid: i32) -> Option<Origin> {
         let Some(process) = Process::read(at) else { break };
         if origin.agent.is_none() {
             if let Some(name) = agent_name(&process.path, &process.argv) {
-                origin.agent = Some(Agent { name: name.to_string(), pid: at, started: process.started, session: session(&process.argv) });
+                origin.agent = Some(Agent {
+                    name: name.to_string(),
+                    pid: at,
+                    started: process.started,
+                    session: session(&process.argv),
+                });
             }
         }
         if let Some(app) = app_name(&process.path) {
@@ -145,7 +159,8 @@ fn arguments(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     let mut buf = vec![0u8; size];
-    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut _, &mut size, std::ptr::null_mut(), 0) } != 0 {
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut _, &mut size, std::ptr::null_mut(), 0) } != 0
+    {
         return None;
     }
     buf.truncate(size);
@@ -211,7 +226,9 @@ fn agent_name(path: &str, argv: &[String]) -> Option<&'static str> {
 
 /// The session an agent's command line names.
 fn session(argv: &[String]) -> Option<String> {
-    let at = argv.iter().position(|arg| matches!(arg.as_str(), "--resume" | "-r" | "--session-id" | "--session" | "resume"))?;
+    let at = argv
+        .iter()
+        .position(|arg| matches!(arg.as_str(), "--resume" | "-r" | "--session-id" | "--session" | "resume"))?;
     argv.get(at + 1).filter(|id| !id.starts_with('-') && id.len() >= 8).cloned()
 }
 
@@ -228,7 +245,9 @@ const SECRET_OPTIONS: [&str; 6] = ["password", "token", "secret", "auth", "key",
 /// What may be a secret on its own: a long run of letters, digits and the
 /// like with nothing of a path, address or image name in it.
 fn looks_secret(arg: &str) -> bool {
-    arg.len() >= 24 && !arg.contains(['/', ':', '.', '@']) && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+=".contains(&b))
+    arg.len() >= 24
+        && !arg.contains(['/', ':', '.', '@'])
+        && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+=".contains(&b))
 }
 
 /// A URL without what may hold secrets: user name and password
@@ -276,7 +295,9 @@ fn command_line(argv: &[String], path: &str) -> String {
             "…".to_string()
         } else if arg.contains(char::is_whitespace) || looks_secret(arg) {
             "…".to_string()
-        } else if let Some((key, _)) = arg.split_once('=').filter(|(key, _)| !key.is_empty() && !key.contains('/') && !key.contains("://")) {
+        } else if let Some((key, _)) =
+            arg.split_once('=').filter(|(key, _)| !key.is_empty() && !key.contains('/') && !key.contains("://"))
+        {
             format!("{key}=…")
         } else if arg.contains("://") {
             without_userinfo(arg)
@@ -289,11 +310,7 @@ fn command_line(argv: &[String], path: &str) -> String {
         words.push(word);
     }
     let line = words.join(" ");
-    if line.chars().count() > 240 {
-        line.chars().take(240).collect::<String>() + "…"
-    } else {
-        line
-    }
+    if line.chars().count() > 240 { line.chars().take(240).collect::<String>() + "…" } else { line }
 }
 
 #[cfg(test)]
@@ -306,20 +323,39 @@ mod tests {
 
     #[test]
     fn commands_hide_secrets() {
-        assert_eq!(command_line(&args("/usr/local/bin/docker run -e TOKEN=abc -p 80:80 nginx"), ""), "docker run -e TOKEN=… -p 80:80 nginx");
+        assert_eq!(
+            command_line(&args("/usr/local/bin/docker run -e TOKEN=abc -p 80:80 nginx"), ""),
+            "docker run -e TOKEN=… -p 80:80 nginx"
+        );
         assert_eq!(command_line(&args("docker login --password hunter2 -u me"), ""), "docker login …");
         assert_eq!(command_line(&args("/x/docker-compose compose up -d"), ""), "docker compose up -d");
         assert_eq!(command_line(&args("/x/docker-buildx buildx build -t a ."), ""), "docker buildx build -t a .");
         assert_eq!(command_line(&args("docker-compose up"), ""), "docker-compose up");
         assert_eq!(command_line(&args("docker run -v /a=b:/c img"), ""), "docker run -v /a=b:/c img");
         assert_eq!(command_line(&args("docker login -u me -p hunter2 ghcr.io"), ""), "docker login …");
-        assert_eq!(command_line(&args("docker build https://bob:s3cret@github.com/x/y.git"), ""), "docker build https://…@github.com/x/y.git");
+        assert_eq!(
+            command_line(&args("docker build https://bob:s3cret@github.com/x/y.git"), ""),
+            "docker build https://…@github.com/x/y.git"
+        );
         assert_eq!(command_line(&args("docker run -e API=https://x.io/?key=abc img"), ""), "docker run -e API=… img");
-        assert_eq!(command_line(&args("docker build https://x.io/repo.git?token=abc#main"), ""), "docker build https://x.io/repo.git?…");
-        assert_eq!(command_line(&args("docker build https://bob:pa/ss@x.io/r.git"), ""), "docker build https://…@x.io/r.git");
+        assert_eq!(
+            command_line(&args("docker build https://x.io/repo.git?token=abc#main"), ""),
+            "docker build https://x.io/repo.git?…"
+        );
+        assert_eq!(
+            command_line(&args("docker build https://bob:pa/ss@x.io/r.git"), ""),
+            "docker build https://…@x.io/r.git"
+        );
         assert_eq!(command_line(&args("docker run --api-key abc img"), ""), "docker run --api-key … img");
         assert_eq!(command_line(&args("docker run img ghp_abcdefghijklmnopqrstuvwxyz0123"), ""), "docker run img …");
-        let script = vec!["docker".into(), "run".into(), "img".into(), "sh".into(), "-c".into(), "curl -H 'Authorization: Bearer x'".into()];
+        let script = vec![
+            "docker".into(),
+            "run".into(),
+            "img".into(),
+            "sh".into(),
+            "-c".into(),
+            "curl -H 'Authorization: Bearer x'".into(),
+        ];
         assert_eq!(command_line(&script, ""), "docker run img sh -c …");
     }
 
@@ -327,15 +363,27 @@ mod tests {
     fn agents_by_program_or_script() {
         assert_eq!(agent_name("/Users/me/.local/bin/claude", &args("claude --resume abc")), Some("Claude Code"));
         assert_eq!(agent_name("/Users/me/.local/share/claude/versions/2.1.3", &args("claude")), Some("Claude Code"));
-        assert_eq!(agent_name("/opt/homebrew/bin/node", &args("node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js")), Some("Codex"));
-        assert_eq!(agent_name("/opt/homebrew/bin/node", &args("node /x/@anthropic-ai/claude-code/cli.js")), Some("Claude Code"));
+        assert_eq!(
+            agent_name(
+                "/opt/homebrew/bin/node",
+                &args("node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js")
+            ),
+            Some("Codex")
+        );
+        assert_eq!(
+            agent_name("/opt/homebrew/bin/node", &args("node /x/@anthropic-ai/claude-code/cli.js")),
+            Some("Claude Code")
+        );
         assert_eq!(agent_name("/bin/zsh", &args("-zsh")), None);
         assert_eq!(agent_name("/opt/homebrew/bin/node", &args("node server.js")), None);
     }
 
     #[test]
     fn apps_and_sessions() {
-        assert_eq!(app_name("/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/x"), Some("Cursor".into()));
+        assert_eq!(
+            app_name("/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/x"),
+            Some("Cursor".into())
+        );
         assert_eq!(app_name("/bin/zsh"), None);
         assert_eq!(session(&args("claude --resume d6213bdd-8c83")), Some("d6213bdd-8c83".into()));
         assert_eq!(session(&args("claude")), None);
