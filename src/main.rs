@@ -9,7 +9,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use portal_proto::{self as proto, ExecRequest};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 mod client;
 mod context;
@@ -19,8 +19,8 @@ mod dockerapi;
 mod egress;
 mod mcp;
 mod origin;
-mod rules;
 mod paths;
+mod rules;
 mod runner;
 mod spike;
 mod switch;
@@ -89,7 +89,8 @@ fn parse(args: &[String]) -> (Options, &[String]) {
             "--mount" => {
                 let spec = value();
                 let (spec, ro) = spec.strip_suffix(":ro").map_or((spec.as_str(), false), |s| (s, true));
-                let (host, guest) = spec.rsplit_once(':').unwrap_or_else(|| fail("--mount expects HOST_DIR:GUEST_DIR[:ro]"));
+                let (host, guest) =
+                    spec.rsplit_once(':').unwrap_or_else(|| fail("--mount expects HOST_DIR:GUEST_DIR[:ro]"));
                 let host = std::fs::canonicalize(host).unwrap_or_else(|e| fail(format!("mount {host}: {e}")));
                 let mount = json!({ "host": host, "guest": guest, "ro": ro });
                 match opts.create["mounts"].as_array_mut() {
@@ -130,11 +131,7 @@ fn exec(id: &str, opts: Options, command: &[String]) -> Result<i32, String> {
     let stdin = opts.stdin.then(|| Box::new(std::io::stdin()) as Box<dyn std::io::Read + Send>);
     let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
     client::exec(id, &req, stdin, opts.timeout, |kind, data| {
-        let _ = if kind == proto::STDOUT {
-            out.write_all(data).and_then(|_| out.flush())
-        } else {
-            err.write_all(data)
-        };
+        let _ = if kind == proto::STDOUT { out.write_all(data).and_then(|_| out.flush()) } else { err.write_all(data) };
     })
 }
 

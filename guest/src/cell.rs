@@ -132,7 +132,9 @@ impl Entry {
         if unsafe { libc::ioctl(master.as_raw_fd(), TIOCSPTLCK as _, &unlock) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let slave = unsafe { libc::ioctl(master.as_raw_fd(), TIOCGPTPEER as _, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        let slave = unsafe {
+            libc::ioctl(master.as_raw_fd(), TIOCGPTPEER as _, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+        };
         if slave < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -166,10 +168,20 @@ pub fn enter_network(cell: &str) -> Result<(), String> {
 enum Mount {
     /// A volume mounted in the VM; an empty one first gets what the image
     /// has at the target, as Docker does.
-    Volume { source: String, target: String, read_only: bool },
+    Volume {
+        source: String,
+        target: String,
+        read_only: bool,
+    },
     /// A shared folder or file from the Mac.
-    Bind { source: String, target: String, read_only: bool },
-    Tmpfs { target: String },
+    Bind {
+        source: String,
+        target: String,
+        read_only: bool,
+    },
+    Tmpfs {
+        target: String,
+    },
 }
 
 /// How to set a cell up: lines of tab-separated words.
@@ -214,16 +226,32 @@ impl Plan {
             match words[0] {
                 "cell-start" => plan.cell = words.get(1).copied().unwrap_or("").to_string(),
                 "disk" => plan.disk = path(words.get(1))?,
-                "index" => plan.index = words.get(1).and_then(|w| w.parse().ok()).filter(|n| (1..=250).contains(n)).ok_or("bad index")?,
+                "index" => {
+                    plan.index = words
+                        .get(1)
+                        .and_then(|w| w.parse().ok())
+                        .filter(|n| (1..=250).contains(n))
+                        .ok_or("bad index")?
+                }
                 "hostname" => plan.hostname = words.get(1).copied().unwrap_or("").to_string(),
                 "net" => match (words.get(1), words.get(2)) {
-                    (Some(device), Some(address)) if device.starts_with("eth") && address.parse::<std::net::Ipv4Addr>().is_ok() => {
+                    (Some(device), Some(address))
+                        if device.starts_with("eth") && address.parse::<std::net::Ipv4Addr>().is_ok() =>
+                    {
                         plan.nets.push((device.to_string(), address.to_string()))
                     }
                     _ => return Err(format!("bad network in plan: {line}")),
                 },
-                "volume" => plan.mounts.push(Mount::Volume { source: path(words.get(1))?, target: path(words.get(2))?, read_only: mode(words.get(3)) }),
-                "bind" => plan.mounts.push(Mount::Bind { source: path(words.get(1))?, target: path(words.get(2))?, read_only: mode(words.get(3)) }),
+                "volume" => plan.mounts.push(Mount::Volume {
+                    source: path(words.get(1))?,
+                    target: path(words.get(2))?,
+                    read_only: mode(words.get(3)),
+                }),
+                "bind" => plan.mounts.push(Mount::Bind {
+                    source: path(words.get(1))?,
+                    target: path(words.get(2))?,
+                    read_only: mode(words.get(3)),
+                }),
                 "tmpfs" => plan.mounts.push(Mount::Tmpfs { target: path(words.get(1))? }),
                 "readonly" => plan.readonly = true,
                 "memory" => plan.memory = words.get(1).and_then(|w| w.parse().ok()),
@@ -241,7 +269,8 @@ impl Plan {
 }
 
 fn busybox(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("/bin/busybox").args(args).stdin(Stdio::null()).output().map_err(|e| format!("busybox: {e}"))?;
+    let out =
+        Command::new("/bin/busybox").args(args).stdin(Stdio::null()).output().map_err(|e| format!("busybox: {e}"))?;
     match out.status.success() {
         true => Ok(()),
         false => Err(format!("{}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())),
@@ -264,7 +293,9 @@ fn ifindex(name: &str) -> Option<u32> {
 
 /// The name of the other end of a veth pair just made.
 fn peer_of(name: &str) -> Result<String, String> {
-    let peer = std::fs::read_to_string(format!("/sys/class/net/{name}/iflink")).ok().and_then(|s| s.trim().parse::<u32>().ok());
+    let peer = std::fs::read_to_string(format!("/sys/class/net/{name}/iflink"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
     std::fs::read_dir("/sys/class/net")
         .into_iter()
         .flatten()
@@ -354,7 +385,8 @@ fn loop_attach(file: &str) -> Result<(String, File), String> {
         }
     }
     let backing = backing.map_err(|e| format!("{file}: {e}"))?;
-    let control = File::options().read(true).write(true).open("/dev/loop-control").map_err(|e| format!("loop-control: {e}"))?;
+    let control =
+        File::options().read(true).write(true).open("/dev/loop-control").map_err(|e| format!("loop-control: {e}"))?;
     for _ in 0..16 {
         let n = unsafe { libc::ioctl(control.as_raw_fd(), LOOP_CTL_GET_FREE as _) };
         if n < 0 {
@@ -391,7 +423,9 @@ fn loop_attach(file: &str) -> Result<(String, File), String> {
 
 fn mount_disk(device: &str, at: &str) -> Result<(), String> {
     let _ = std::fs::create_dir_all(at);
-    match unsafe { libc::mount(cstr(device).as_ptr(), cstr(at).as_ptr(), c"ext4".as_ptr(), libc::MS_NOATIME, std::ptr::null()) } {
+    match unsafe {
+        libc::mount(cstr(device).as_ptr(), cstr(at).as_ptr(), c"ext4".as_ptr(), libc::MS_NOATIME, std::ptr::null())
+    } {
         0 => Ok(()),
         _ => {
             let why = os_err(&format!("mount {at}"));
@@ -449,7 +483,11 @@ fn start_locked(plan: &Plan, text: &str) -> Result<(), String> {
     std::fs::write(format!("{dir}/loop"), &device).map_err(|e| e.to_string())?;
     mount_disk(&device, &root)?;
     let resolv = std::fs::read("/etc/resolv.conf").unwrap_or_default();
-    for (name, content) in [("hosts", b"127.0.0.1 localhost\n::1 localhost\n".to_vec()), ("resolv.conf", resolv), ("hostname", format!("{}\n", plan.hostname).into_bytes())] {
+    for (name, content) in [
+        ("hosts", b"127.0.0.1 localhost\n::1 localhost\n".to_vec()),
+        ("resolv.conf", resolv),
+        ("hostname", format!("{}\n", plan.hostname).into_bytes()),
+    ] {
         std::fs::write(format!("{dir}/files/{name}"), content).map_err(|e| e.to_string())?;
     }
 
@@ -537,7 +575,8 @@ pub fn net_del(cell: &str, device: &str) -> Result<Vec<u8>, String> {
     let mut links: Vec<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(String::from).collect();
     let bridge = format!("br-{device}");
     let on_it = |link: &String| {
-        std::fs::read_link(format!("/sys/class/net/{link}/master")).is_ok_and(|master| master.file_name().is_some_and(|name| name.to_string_lossy() == bridge))
+        std::fs::read_link(format!("/sys/class/net/{link}/master"))
+            .is_ok_and(|master| master.file_name().is_some_and(|name| name.to_string_lossy() == bridge))
     };
     for link in links.iter().skip(1).filter(|link| on_it(link)) {
         ip(&["link", "del", link])?;
@@ -583,7 +622,8 @@ fn stop_locked(cell: &str) {
     // Every mount under the cell's folder, deepest first. Unmounting the
     // root disk writes out what it holds and frees its loop device.
     let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    let mut points: Vec<&str> = mounts.lines().filter_map(|l| l.split(' ').nth(1)).filter(|p| p.starts_with(&format!("{dir}/"))).collect();
+    let mut points: Vec<&str> =
+        mounts.lines().filter_map(|l| l.split(' ').nth(1)).filter(|p| p.starts_with(&format!("{dir}/"))).collect();
     points.sort_by_key(|p| std::cmp::Reverse(p.len()));
     for point in points {
         let at = cstr(point);
@@ -830,7 +870,9 @@ fn build(plan: &Plan) -> Result<(), String> {
         mount("cgroup2", "/sys/fs/cgroup", "cgroup2", quiet | libc::MS_RDONLY, "")?;
     }
     mount("tmpfs", "/dev", "tmpfs", libc::MS_NOSUID | libc::MS_NOEXEC, "mode=755,size=65536k")?;
-    for (name, major, minor) in [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)] {
+    for (name, major, minor) in
+        [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)]
+    {
         let path = cstr(&format!("/dev/{name}"));
         if unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(major, minor)) } != 0 {
             return Err(os_err(&format!("/dev/{name}")));
@@ -840,12 +882,24 @@ fn build(plan: &Plan) -> Result<(), String> {
     for sub in ["/dev/pts", "/dev/shm", "/dev/mqueue"] {
         let _ = std::fs::create_dir_all(sub);
     }
-    mount("devpts", "/dev/pts", "devpts", libc::MS_NOSUID | libc::MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620,gid=5")?;
+    mount(
+        "devpts",
+        "/dev/pts",
+        "devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        "newinstance,ptmxmode=0666,mode=0620,gid=5",
+    )?;
     // Docker's: --shm-size, else 64 MB.
     let shm = plan.shm.unwrap_or(64 << 20);
     mount("shm", "/dev/shm", "tmpfs", quiet, &format!("mode=1777,size={shm}"))?;
     let _ = mount("mqueue", "/dev/mqueue", "mqueue", quiet, "");
-    for (link, target) in [("ptmx", "pts/ptmx"), ("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
+    for (link, target) in [
+        ("ptmx", "pts/ptmx"),
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
         let _ = symlink(target, format!("/dev/{link}"));
     }
     // The files Portal keeps current, from outside the root: they stay
@@ -878,9 +932,18 @@ pub fn open_in(cell: &str, path: &str, flags: libc::c_int) -> Result<File, Strin
         resolve: u64,
     }
     let root = File::open(format!("/proc/{}/root", holder(cell)?)).map_err(|e| format!("{cell}: {e}"))?;
-    let how = OpenHow { flags: (flags | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+    let how =
+        OpenHow { flags: (flags | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
     let path_c = cstr(if path.trim_start_matches('/').is_empty() { "." } else { path.trim_start_matches('/') });
-    let fd = unsafe { libc::syscall(SYS_OPENAT2, root.as_raw_fd(), path_c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
+    let fd = unsafe {
+        libc::syscall(
+            SYS_OPENAT2,
+            root.as_raw_fd(),
+            path_c.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
     if fd < 0 {
         return Err(os_err(path));
     }
@@ -901,7 +964,9 @@ pub fn read_in(cell: &str, path: &str) -> String {
 pub fn stat_in(cell: &str, path: &str) -> Vec<u8> {
     let trimmed = path.trim_end_matches('/');
     let (parent, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
-    let Ok(dir) = open_in(cell, if parent.is_empty() { "/" } else { parent }, libc::O_PATH | libc::O_DIRECTORY) else { return Vec::new() };
+    let Ok(dir) = open_in(cell, if parent.is_empty() { "/" } else { parent }, libc::O_PATH | libc::O_DIRECTORY) else {
+        return Vec::new();
+    };
     let name_c = cstr(if name.is_empty() { "." } else { name });
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatat(dir.as_raw_fd(), name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
@@ -952,15 +1017,26 @@ pub fn usage(cell: &str) -> Result<String, String> {
     let pid = holder(cell)?;
     let group = cgroup(cell);
     let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
-    let field = |text: &str, name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse::<u64>().ok()).unwrap_or(0);
+    let field = |text: &str, name: &str| {
+        text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse::<u64>().ok()).unwrap_or(0)
+    };
     let mut out = String::new();
     let cpu = read(format!("{group}/cpu.stat"));
     let (all, cpus) = crate::cpu_time();
-    out += &format!("cpu {} {all} {} {} {cpus}\n", field(&cpu, "usage_usec") * 1000, field(&cpu, "user_usec") * 1000, field(&cpu, "system_usec") * 1000);
+    out += &format!(
+        "cpu {} {all} {} {} {cpus}\n",
+        field(&cpu, "usage_usec") * 1000,
+        field(&cpu, "user_usec") * 1000,
+        field(&cpu, "system_usec") * 1000
+    );
     let memory = read(format!("{group}/memory.stat"));
     let current = read(format!("{group}/memory.current")).trim().parse::<u64>().unwrap_or(0);
     let limit = read(format!("{group}/memory.max")).trim().parse::<u64>().unwrap_or_else(|_| crate::memory_total());
-    out += &format!("mem {limit} {} {}\n", current.saturating_sub(field(&memory, "inactive_file")), field(&memory, "file"));
+    out += &format!(
+        "mem {limit} {} {}\n",
+        current.saturating_sub(field(&memory, "inactive_file")),
+        field(&memory, "file")
+    );
     out += &format!("pids {}\n", read(format!("{group}/pids.current")).trim());
     // Its processes any OOM killer took: its own limit's, or the VM's.
     out += &format!("oom {}\n", field(&read(format!("{group}/memory.events")), "oom_kill"));
@@ -968,13 +1044,25 @@ pub fn usage(cell: &str) -> Result<String, String> {
         let Some((name, rest)) = line.split_once(':') else { continue };
         let n: Vec<u64> = rest.split_whitespace().map(|f| f.parse().unwrap_or(0)).collect();
         if name.trim() != "lo" && n.len() >= 12 {
-            out += &format!("net {} {} {} {} {} {} {} {} {}\n", name.trim(), n[0], n[1], n[2], n[3], n[8], n[9], n[10], n[11]);
+            out += &format!(
+                "net {} {} {} {} {} {} {} {} {}\n",
+                name.trim(),
+                n[0],
+                n[1],
+                n[2],
+                n[3],
+                n[8],
+                n[9],
+                n[10],
+                n[11]
+            );
         }
     }
     let device = read(format!("{}/loop", dir(cell)));
     if let Some(name) = device.trim().strip_prefix("/dev/") {
         let numbers = read(format!("/sys/block/{name}/dev"));
-        let stat: Vec<u64> = read(format!("/sys/block/{name}/stat")).split_whitespace().map(|f| f.parse().unwrap_or(0)).collect();
+        let stat: Vec<u64> =
+            read(format!("/sys/block/{name}/stat")).split_whitespace().map(|f| f.parse().unwrap_or(0)).collect();
         if let (Some((major, minor)), true) = (numbers.trim().split_once(':'), stat.len() >= 7) {
             out += &format!("disk {major} {minor} {} {}\n", stat[2] * 512, stat[6] * 512);
         }
@@ -1000,7 +1088,7 @@ mod nft {
         buf.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
         buf.extend_from_slice(&kind.to_ne_bytes());
         buf.extend_from_slice(data);
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }
@@ -1033,7 +1121,8 @@ mod nft {
         out.extend_from_slice(body);
     }
 
-    fn expr(buf: &mut Vec<u8>, name: &str, data: Option<&dyn Fn(&mut Vec<u8>)>) {
+    type Fill<'a> = dyn Fn(&mut Vec<u8>) + 'a;
+    fn expr(buf: &mut Vec<u8>, name: &str, data: Option<&Fill<'_>>) {
         nested(buf, 1, |b| {
             attr(b, 1, &text(name));
             if let Some(data) = data {
@@ -1044,15 +1133,23 @@ mod nft {
 
     /// meta <key> == <interface index>
     fn interface_is(buf: &mut Vec<u8>, key: u32, index: u32) {
-        expr(buf, "meta", Some(&|b: &mut Vec<u8>| {
-            attr(b, 2, &be32(key));
-            attr(b, 1, &be32(1));
-        }));
-        expr(buf, "cmp", Some(&|b: &mut Vec<u8>| {
-            attr(b, 1, &be32(1));
-            attr(b, 2, &be32(0));
-            nested(b, 3, |b| attr(b, 1, &index.to_ne_bytes()));
-        }));
+        expr(
+            buf,
+            "meta",
+            Some(&|b: &mut Vec<u8>| {
+                attr(b, 2, &be32(key));
+                attr(b, 1, &be32(1));
+            }),
+        );
+        expr(
+            buf,
+            "cmp",
+            Some(&|b: &mut Vec<u8>| {
+                attr(b, 1, &be32(1));
+                attr(b, 2, &be32(0));
+                nested(b, 3, |b| attr(b, 1, &index.to_ne_bytes()));
+            }),
+        );
     }
 
     /// ct state established,related: replies to connections from inside,
@@ -1061,29 +1158,45 @@ mod nft {
         const NFT_CT_STATE: u32 = 0;
         // NF_CT_STATE_BIT: 1 << (state + 1); established is 0, related 1.
         const ESTABLISHED_OR_RELATED: u32 = 1 << 1 | 1 << 2;
-        expr(buf, "ct", Some(&|b: &mut Vec<u8>| {
-            attr(b, 1, &be32(1)); // into register 1
-            attr(b, 2, &be32(NFT_CT_STATE));
-        }));
-        expr(buf, "bitwise", Some(&|b: &mut Vec<u8>| {
-            attr(b, 1, &be32(1));
-            attr(b, 2, &be32(1));
-            attr(b, 3, &be32(4));
-            nested(b, 4, |b| attr(b, 1, &ESTABLISHED_OR_RELATED.to_ne_bytes()));
-            nested(b, 5, |b| attr(b, 1, &0u32.to_ne_bytes()));
-        }));
-        expr(buf, "cmp", Some(&|b: &mut Vec<u8>| {
-            attr(b, 1, &be32(1));
-            attr(b, 2, &be32(1)); // !=
-            nested(b, 3, |b| attr(b, 1, &0u32.to_ne_bytes()));
-        }));
+        expr(
+            buf,
+            "ct",
+            Some(&|b: &mut Vec<u8>| {
+                attr(b, 1, &be32(1)); // into register 1
+                attr(b, 2, &be32(NFT_CT_STATE));
+            }),
+        );
+        expr(
+            buf,
+            "bitwise",
+            Some(&|b: &mut Vec<u8>| {
+                attr(b, 1, &be32(1));
+                attr(b, 2, &be32(1));
+                attr(b, 3, &be32(4));
+                nested(b, 4, |b| attr(b, 1, &ESTABLISHED_OR_RELATED.to_ne_bytes()));
+                nested(b, 5, |b| attr(b, 1, &0u32.to_ne_bytes()));
+            }),
+        );
+        expr(
+            buf,
+            "cmp",
+            Some(&|b: &mut Vec<u8>| {
+                attr(b, 1, &be32(1));
+                attr(b, 2, &be32(1)); // !=
+                nested(b, 3, |b| attr(b, 1, &0u32.to_ne_bytes()));
+            }),
+        );
     }
 
     fn accept(buf: &mut Vec<u8>) {
-        expr(buf, "immediate", Some(&|b: &mut Vec<u8>| {
-            attr(b, 1, &be32(0));
-            nested(b, 2, |b| nested(b, 2, |b| attr(b, 1, &be32(1))));
-        }));
+        expr(
+            buf,
+            "immediate",
+            Some(&|b: &mut Vec<u8>| {
+                attr(b, 1, &be32(0));
+                nested(b, 2, |b| nested(b, 2, |b| attr(b, 1, &be32(1))));
+            }),
+        );
     }
 
     fn chain(name: &str, hook: u32, priority: i32, kind: &str, accept_by_default: bool) -> Vec<u8> {
@@ -1121,21 +1234,33 @@ mod nft {
             (kind(NFT_MSG_NEWTABLE), CREATE, table),
             (kind(NFT_MSG_NEWCHAIN), CREATE, chain("out", NF_INET_POST_ROUTING, 100, "nat", true)),
             (kind(NFT_MSG_NEWCHAIN), CREATE, chain("forward", NF_INET_FORWARD, 0, "filter", false)),
-            (kind(NFT_MSG_NEWRULE), CREATE | APPEND, rule("out", |b| {
-                interface_is(b, NFT_META_OIF, eth0);
-                expr(b, "masq", None);
-            })),
-            (kind(NFT_MSG_NEWRULE), CREATE | APPEND, rule("forward", |b| {
-                interface_is(b, NFT_META_OIF, eth0);
-                accept(b);
-            })),
+            (
+                kind(NFT_MSG_NEWRULE),
+                CREATE | APPEND,
+                rule("out", |b| {
+                    interface_is(b, NFT_META_OIF, eth0);
+                    expr(b, "masq", None);
+                }),
+            ),
+            (
+                kind(NFT_MSG_NEWRULE),
+                CREATE | APPEND,
+                rule("forward", |b| {
+                    interface_is(b, NFT_META_OIF, eth0);
+                    accept(b);
+                }),
+            ),
             // From outside, only what answers a cell: nothing on the Mac's
             // network can open a connection to one that way.
-            (kind(NFT_MSG_NEWRULE), CREATE | APPEND, rule("forward", |b| {
-                interface_is(b, NFT_META_IIF, eth0);
-                answers_only(b);
-                accept(b);
-            })),
+            (
+                kind(NFT_MSG_NEWRULE),
+                CREATE | APPEND,
+                rule("forward", |b| {
+                    interface_is(b, NFT_META_IIF, eth0);
+                    answers_only(b);
+                    accept(b);
+                }),
+            ),
         ];
         let mut batch = Vec::new();
         message(&mut batch, 0x10, REQUEST, 0, 0, NFNL_SUBSYS_NFTABLES, &[]);
@@ -1144,17 +1269,32 @@ mod nft {
         }
         message(&mut batch, 0x11, REQUEST, parts.len() as u32 + 1, 0, NFNL_SUBSYS_NFTABLES, &[]);
 
-        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_NETFILTER) };
+        let fd =
+            unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_NETFILTER) };
         if fd < 0 {
             return Err(super::os_err("nftables"));
         }
         let socket = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         let timeout = libc::timeval { tv_sec: 2, tv_usec: 0 };
         unsafe {
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &timeout as *const _ as *const _, std::mem::size_of::<libc::timeval>() as _);
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &timeout as *const _ as *const _,
+                std::mem::size_of::<libc::timeval>() as _,
+            );
             let mut kernel: libc::sockaddr_nl = std::mem::zeroed();
             kernel.nl_family = libc::AF_NETLINK as _;
-            if libc::sendto(fd, batch.as_ptr().cast(), batch.len(), 0, &kernel as *const _ as *const _, std::mem::size_of::<libc::sockaddr_nl>() as _) < 0 {
+            if libc::sendto(
+                fd,
+                batch.as_ptr().cast(),
+                batch.len(),
+                0,
+                &kernel as *const _ as *const _,
+                std::mem::size_of::<libc::sockaddr_nl>() as _,
+            ) < 0
+            {
                 return Err(super::os_err("nftables"));
             }
         }

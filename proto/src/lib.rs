@@ -166,9 +166,7 @@ impl ExecRequest {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut c = Cursor(bytes);
         let argv = (0..c.u32()?).map(|_| c.string()).collect::<Option<Vec<_>>>()?;
-        let env = (0..c.u32()?)
-            .map(|_| Some((c.string()?, c.string()?)))
-            .collect::<Option<Vec<_>>>()?;
+        let env = (0..c.u32()?).map(|_| Some((c.string()?, c.string()?))).collect::<Option<Vec<_>>>()?;
         let cwd = Some(c.string()?).filter(|s| !s.is_empty());
         let user = Some(c.string()?).filter(|s| !s.is_empty());
         let (on, rows, cols) = (c.u32()?, c.u32()? as u16, c.u32()? as u16);

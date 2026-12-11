@@ -68,7 +68,12 @@ pub fn plug(segment: &str, sandbox: &str, socket: OwnedFd) {
     };
     let socket = Arc::new(socket);
     let segments = Arc::new(Mutex::new(segments));
-    PORTS.lock().unwrap().push(Port { segments: segments.clone(), trunk, sandbox: sandbox.to_string(), socket: socket.clone() });
+    PORTS.lock().unwrap().push(Port {
+        segments: segments.clone(),
+        trunk,
+        sandbox: sandbox.to_string(),
+        socket: socket.clone(),
+    });
     let sandbox = sandbox.to_string();
     std::thread::spawn(move || {
         let mut frame = vec![0u8; 65536];
@@ -85,7 +90,9 @@ pub fn plug(segment: &str, sandbox: &str, socket: OwnedFd) {
                     continue;
                 }
                 let vlan = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
-                let Some(segment) = segments.lock().unwrap().get(usize::from(vlan).wrapping_sub(1)).cloned() else { continue };
+                let Some(segment) = segments.lock().unwrap().get(usize::from(vlan).wrapping_sub(1)).cloned() else {
+                    continue;
+                };
                 (segment, [&frame[..12], &frame[16..n]].concat())
             } else {
                 (segments.lock().unwrap()[0].clone(), frame[..n].to_vec())

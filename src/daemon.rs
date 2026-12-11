@@ -27,7 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{client, paths};
 
@@ -139,7 +139,8 @@ impl Mac {
                 return 0;
             }
             // FNV-1a: stable across runs, unlike the standard hasher.
-            let hash = home.to_string_lossy().bytes().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x01000193));
+            let hash =
+                home.to_string_lossy().bytes().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x01000193));
             1 + (hash % 15) as u8
         })
     }
@@ -246,7 +247,17 @@ impl Sandbox {
         let mut pid: libc::pid_t = 0;
         let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
         use std::os::fd::AsRawFd;
-        if unsafe { libc::getsockopt(control.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, &mut pid as *mut _ as *mut _, &mut len) } != 0 || pid <= 0 {
+        if unsafe {
+            libc::getsockopt(
+                control.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                &mut pid as *mut _ as *mut _,
+                &mut len,
+            )
+        } != 0
+            || pid <= 0
+        {
             return Err("cannot tell which process the runner is".into());
         }
         // Its private network devices: the runner hands over their switch ends.
@@ -266,7 +277,12 @@ impl Sandbox {
             req: record["req"].clone(),
             kept: true,
             disk: record["disk"].as_str().map(PathBuf::from),
-            forwards: record["forwards"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect(),
+            forwards: record["forwards"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(String::from))
+                .collect(),
             boot_ms: record["boot_ms"].as_u64().unwrap_or(0),
             created: record["created"].as_u64().unwrap_or(0),
             _mac: record["mac"].as_u64().map(|number| Mac::claim(number as u16)),
@@ -281,7 +297,11 @@ impl Sandbox {
         if !self.running() {
             let log = paths::console_log(&self.id);
             let _ = std::fs::rename(&log, log.with_extension("exited"));
-            eprintln!("[portald] sandbox {} had stopped on its own; console kept at {}", self.id, log.with_extension("exited").display());
+            eprintln!(
+                "[portald] sandbox {} had stopped on its own; console kept at {}",
+                self.id,
+                log.with_extension("exited").display()
+            );
         }
         match &mut self.child {
             Some(child) => {
@@ -339,7 +359,8 @@ fn evict(s: &mut State) -> Vec<Sandbox> {
     let mut evicted = Vec::new();
     while s.pool.values().map(Vec::len).sum::<usize>() > pool_max() {
         let rank = |spec: &Spec| s.recent.iter().position(|r| r == spec).unwrap_or(usize::MAX);
-        let Some(coldest) = s.pool.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k).max_by_key(|k| rank(k)).cloned()
+        let Some(coldest) =
+            s.pool.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k).max_by_key(|k| rank(k)).cloned()
         else {
             break;
         };
@@ -357,9 +378,7 @@ fn now() -> u64 {
 
 fn new_id() -> String {
     let mut bytes = [0u8; 4];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .expect("/dev/urandom");
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).expect("/dev/urandom");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -435,7 +454,8 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
         }
         Ok(found)
     };
-    let tmpfs: Vec<String> = req["tmpfs"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+    let tmpfs: Vec<String> =
+        req["tmpfs"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
     if let Some(bad) = tmpfs.iter().find(|path| !plain(path)) {
         return Err(format!("tmpfs: '{bad}' must be an absolute path without spaces or colons"));
     }
@@ -446,7 +466,9 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
             for entry in list {
                 let (vm, root) = (entry["vm"].as_str().unwrap_or(""), entry["root"].as_str().unwrap_or(""));
                 if !plain(vm) || !plain(root) || !vm.starts_with("/dev/") {
-                    return Err(format!("devices: '{vm}' must be under /dev, and both absolute paths without spaces or colons"));
+                    return Err(format!(
+                        "devices: '{vm}' must be under /dev, and both absolute paths without spaces or colons"
+                    ));
                 }
                 found.push((vm.to_string(), root.to_string()));
             }
@@ -720,11 +742,11 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
     };
     // keep: true has the sandbox outlive this daemon.
     sandbox.req = req.clone();
-    if req["keep"].as_bool() == Some(true) {
-        if let Err(e) = sandbox.keep() {
-            sandbox.stop();
-            return Err(e);
-        }
+    if req["keep"].as_bool() == Some(true)
+        && let Err(e) = sandbox.keep()
+    {
+        sandbox.stop();
+        return Err(e);
     }
     let reply = json!({
         "id": sandbox.id,
@@ -742,11 +764,7 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
 /// Run `f` on one sandbox without holding the daemon lock: the sandbox is
 /// taken out of the table for the duration, so a guest that stalls (these
 /// operations wait on the guest) delays only requests for itself.
-fn with_sandbox<T>(
-    state: &Shared,
-    id: &str,
-    f: impl FnOnce(&mut Sandbox) -> Result<T, String>,
-) -> Result<T, String> {
+fn with_sandbox<T>(state: &Shared, id: &str, f: impl FnOnce(&mut Sandbox) -> Result<T, String>) -> Result<T, String> {
     let mut sandbox = state.lock().unwrap().active.remove(id).ok_or(format!("no such sandbox: {id}"))?;
     let result = f(&mut sandbox);
     state.lock().unwrap().active.insert(id.to_string(), sandbox);
@@ -841,9 +859,7 @@ fn published_ports(id: &str, engine_socket: &str) -> Result<Vec<u16>, String> {
     let mut stream = client::tunnel(id, &format!("unix:{engine_socket}"))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-    stream
-        .write_all(b"GET /v1.41/containers/json HTTP/1.0\r\nHost: portal\r\n\r\n")
-        .map_err(|e| e.to_string())?;
+    stream.write_all(b"GET /v1.41/containers/json HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
     // The guest answers this; bound how much and how long we listen.
     let mut reply = Vec::new();
     (&stream).take(4 << 20).read_to_end(&mut reply).map_err(|e| e.to_string())?;
@@ -867,7 +883,8 @@ fn container_events(id: &str, engine_socket: &str) -> Result<std::os::unix::net:
     let mut stream = client::tunnel(id, &format!("unix:{engine_socket}"))?;
     // filters={"type":["container"],"event":["start","die"]}
     let filters = "%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B%22start%22%2C%22die%22%5D%7D";
-    write!(stream, "GET /v1.41/events?filters={filters} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
+    write!(stream, "GET /v1.41/events?filters={filters} HTTP/1.0\r\nHost: portal\r\n\r\n")
+        .map_err(|e| e.to_string())?;
     // Read the response head; what follows is one line per event.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut head = Vec::new();
@@ -1048,7 +1065,8 @@ pub(crate) fn handle(state: &Shared, req: &Value) -> Result<Value, String> {
         // in it runs meanwhile, and its clock is set right afterwards.
         Some(op @ ("pause" | "resume")) => {
             let id = req["id"].as_str().ok_or("missing id")?;
-            with_sandbox(state, id, |sandbox| if op == "pause" { sandbox.command("pause") } else { wake(sandbox) }).map(|()| json!({}))
+            with_sandbox(state, id, |sandbox| if op == "pause" { sandbox.command("pause") } else { wake(sandbox) })
+                .map(|()| json!({}))
         }
         // A VM nobody uses sleeps; it wakes for the next session or
         // connection to a published port by itself (see the runner).
@@ -1118,7 +1136,8 @@ pub fn run() -> ! {
     // Sandboxes an earlier daemon kept are taken over; everything else it
     // left is cleared away.
     let state: Shared = Arc::default();
-    let left: Vec<PathBuf> = std::fs::read_dir(paths::run_dir()).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    let left: Vec<PathBuf> =
+        std::fs::read_dir(paths::run_dir()).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
     for path in left.iter().filter(|path| path.extension().is_some_and(|e| e == "json")) {
         let record: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         match Sandbox::adopt(&record) {
@@ -1137,10 +1156,10 @@ pub fn run() -> ! {
         }
     }
     // They were the Docker API's, so it serves again without being asked.
-    if !adopted.is_empty() {
-        if let Err(e) = crate::dockerapi::serve(&state) {
-            eprintln!("[portald] docker api: {e}");
-        }
+    if !adopted.is_empty()
+        && let Err(e) = crate::dockerapi::serve(&state)
+    {
+        eprintln!("[portald] docker api: {e}");
     }
     // No spare VM is booted in advance: Docker containers never use one.
     // With PORTAL_POOL set, the first `create` of a kind starts one for the next.

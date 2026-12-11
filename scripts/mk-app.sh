@@ -12,10 +12,12 @@ codesign --force --sign - --entitlements portal.entitlements target/release/port
 # SwiftUI in the Command Line Tools' newer SDKs needs compiler plugins that
 # only Xcode has: use Xcode's tools for the app when it is there.
 xcode=/Applications/Xcode.app/Contents/Developer
+# PORTAL_STRICT=1 (as in CI) fails the build on any Swift warning.
+strict="${PORTAL_STRICT:+-Xswiftc -warnings-as-errors}"
 if [ -z "$DEVELOPER_DIR" ] && [ -d "$xcode" ]; then
-  (cd gui && DEVELOPER_DIR="$xcode" swift build -c release)
+  (cd gui && DEVELOPER_DIR="$xcode" swift build -c release $strict)
 else
-  (cd gui && swift build -c release)
+  (cd gui && swift build -c release $strict)
 fi
 app=target/Portal.app
 rm -rf "$app"

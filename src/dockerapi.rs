@@ -31,11 +31,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portal_proto as proto;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::origin::{self, Origin};
 use crate::rules;
@@ -47,13 +47,16 @@ const ENGINE_SOCKET: &str = "/run/docker.sock";
 type Fail = (u16, String);
 type Reply = Result<(u16, Value), Fail>;
 
+/// One piece of output: stream kind, arrival time (ns since 1970), bytes.
+type Chunk = (u8, u64, Vec<u8>);
+
 /// A container's output, kept for `logs` and streamed to `attach`.
 #[derive(Default)]
 struct Log {
     /// (stream kind, when it arrived in nanoseconds since 1970, bytes) in
     /// arrival order, and whether the process ended. A time of 0 is not
     /// known (output kept by a Portal that did not record times).
-    chunks: Mutex<(Vec<(u8, u64, Vec<u8>)>, bool, usize)>,
+    chunks: Mutex<(Vec<Chunk>, bool, usize)>,
     changed: Condvar,
     /// The same output on disk, as frames of kind, length (u32 LE) and
     /// bytes; a kind with its top bit set (`TIMED`) has the time (u64 LE)
@@ -130,10 +133,10 @@ impl Log {
             bytes.extend_from_slice(&Log::frame(*kind, *time, data));
         }
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &*path)).is_ok() {
-            if let Ok(new) = std::fs::OpenOptions::new().append(true).open(&*path) {
-                *f = new;
-            }
+        if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &*path)).is_ok()
+            && let Ok(new) = std::fs::OpenOptions::new().append(true).open(&*path)
+        {
+            *f = new;
         }
     }
 
@@ -215,7 +218,15 @@ impl Log {
 
     /// `stream`, from a point inside a chunk (see `tail`), and only what
     /// arrived in `window`, each line led by its time if asked.
-    fn stream_at(&self, (mut from, mut skip): (usize, usize), follow: bool, raw: bool, kinds: (bool, bool), window: Window, mut out: impl Write) {
+    fn stream_at(
+        &self,
+        (mut from, mut skip): (usize, usize),
+        follow: bool,
+        raw: bool,
+        kinds: (bool, bool),
+        window: Window,
+        mut out: impl Write,
+    ) {
         // Whether each stream (stdout, stderr) is at the start of a line.
         let mut line_start = [true, true];
         loop {
@@ -370,7 +381,8 @@ impl Container {
     /// as ended until `Api::resume` finds its VM still there.
     fn load(dir: &Path) -> Option<Container> {
         let state: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
-        let id = state["Id"].as_str().filter(|id| dir.file_name().is_some_and(|n| n.to_string_lossy() == *id))?.to_string();
+        let id =
+            state["Id"].as_str().filter(|id| dir.file_name().is_some_and(|n| n.to_string_lossy() == *id))?.to_string();
         let time = |v: &Value| v.as_u64().map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
         let c = Container {
             name: state["Name"].as_str()?.to_string(),
@@ -396,7 +408,7 @@ impl Container {
             restarts: 0,
             asked_to_stop: false,
             paused: false,
-            left_running: Some(state["Run"].clone()).filter(|_| state["Status"] == "running"),
+            left_running: (state["Status"] == "running").then(|| state["Run"].clone()),
             origin: Origin::from_json(&state["Origin"]),
             created_by: Origin::from_json(&state["CreatedBy"]),
             id,
@@ -443,7 +455,8 @@ impl Inner {
     fn lose_vm(&mut self, sandbox: &str) {
         self.attached.retain(|_, volume| volume.sandbox != sandbox);
         self.save_volumes();
-        let gone: Vec<String> = self.pods.iter().filter(|(_, pod)| pod.vm == sandbox).map(|(project, _)| project.clone()).collect();
+        let gone: Vec<String> =
+            self.pods.iter().filter(|(_, pod)| pod.vm == sandbox).map(|(project, _)| project.clone()).collect();
         for project in gone {
             self.forget_pod(&project);
         }
@@ -470,7 +483,8 @@ impl Inner {
     fn leave_pod(&mut self, id: &str, vm: &str) -> bool {
         let Some((project, pod)) = self.pods.iter_mut().find(|(_, pod)| pod.vm == vm) else { return false };
         pod.cells.retain(|(cell, _)| cell != id);
-        let serving = self.attached.values().any(|volume| volume.sandbox == vm && volume.users.iter().any(|user| user != id));
+        let serving =
+            self.attached.values().any(|volume| volume.sandbox == vm && volume.users.iter().any(|user| user != id));
         let unneeded = pod.cells.is_empty() && !serving;
         if unneeded {
             let project = project.clone();
@@ -498,7 +512,9 @@ impl Inner {
             .attached
             .iter()
             .filter(|(_, volume)| !volume.sandbox.is_empty())
-            .map(|(name, volume)| (name.clone(), json!({ "Sandbox": volume.sandbox, "Path": volume.path, "Users": volume.users })))
+            .map(|(name, volume)| {
+                (name.clone(), json!({ "Sandbox": volume.sandbox, "Path": volume.path, "Users": volume.users }))
+            })
             .collect();
         write_json(&paths::home().join("attached.json"), &Value::Object(volumes));
     }
@@ -525,7 +541,10 @@ impl Inner {
                 self.containers.insert(c.id.clone(), c);
             }
         }
-        let saved: Value = std::fs::read(paths::home().join("networks.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let saved: Value = std::fs::read(paths::home().join("networks.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         for (id, network) in saved["Networks"].as_object().into_iter().flatten() {
             self.networks.insert(id.clone(), network.clone());
         }
@@ -578,7 +597,10 @@ impl Drop for Visit {
         if self.keep {
             let own = container_dir(&self.id).join("rootfs.img");
             let next = own.with_extension("next");
-            if daemon::clone_file(&self.disk, &next).and_then(|()| std::fs::rename(&next, &own).map_err(|e| e.to_string())).is_err() {
+            if daemon::clone_file(&self.disk, &next)
+                .and_then(|()| std::fs::rename(&next, &own).map_err(|e| e.to_string()))
+                .is_err()
+            {
                 let _ = std::fs::remove_file(&next);
             }
         }
@@ -702,7 +724,11 @@ const STACK_IN_VM: &str = "/run/portal-stack";
 /// `StackMemoryMB`, the memory ceiling of a stack's VM unless the stack
 /// says otherwise, and `Stacks`, by project, each with its own `MemoryMB`.
 fn settings() -> Value {
-    std::fs::read(paths::home().join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+    std::fs::read(paths::home().join("settings.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
 }
 
 /// The ceiling a stack's VM gets unless set otherwise. Its memory is
@@ -713,7 +739,9 @@ const STACK_MEMORY_MB: u64 = 4096;
 /// The Mac's memory, in MB.
 fn mac_memory_mb() -> u64 {
     let (mut bytes, mut size) = (0u64, std::mem::size_of::<u64>());
-    let found = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut size, std::ptr::null_mut(), 0) } == 0;
+    let found = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut size, std::ptr::null_mut(), 0)
+    } == 0;
     if found { bytes >> 20 } else { 16384 }
 }
 
@@ -790,9 +818,22 @@ fn stack_of(c: &Container) -> Option<String> {
 /// them (single files go through the stack's folder instead).
 fn bind_dirs(body: &Value) -> Vec<PathBuf> {
     let host_config = &body["HostConfig"];
-    let mut sources: Vec<String> =
-        host_config["Binds"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|b| b.split(':').next()).map(String::from).collect();
-    sources.extend(host_config["Mounts"].as_array().into_iter().flatten().filter(|m| m["Type"] == "bind").filter_map(|m| m["Source"].as_str().map(String::from)));
+    let mut sources: Vec<String> = host_config["Binds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|b| b.split(':').next())
+        .map(String::from)
+        .collect();
+    sources.extend(
+        host_config["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["Type"] == "bind")
+            .filter_map(|m| m["Source"].as_str().map(String::from)),
+    );
     sources
         .into_iter()
         .filter(|source| source.starts_with('/') && !Path::new(source).is_file())
@@ -894,7 +935,14 @@ fn ago(t: SystemTime) -> String {
 fn build_tags(req: &Request) -> Vec<String> {
     let line = String::from_utf8_lossy(&req.head);
     let target = line.split(' ').nth(1).unwrap_or("");
-    target.split_once('?').map_or("", |(_, query)| query).split('&').filter_map(|pair| pair.strip_prefix("t=")).map(percent_decode).filter(|tag| !tag.is_empty()).collect()
+    target
+        .split_once('?')
+        .map_or("", |(_, query)| query)
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("t="))
+        .map(percent_decode)
+        .filter(|tag| !tag.is_empty())
+        .collect()
 }
 
 /// Who built which image: `docker build -t <tag>` and `docker compose
@@ -909,18 +957,31 @@ fn record_build(origin: &Origin, tags: Vec<String>) {
     let mut all = builds();
     let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     for tag in tags {
-        let tag = if tag.rsplit('/').next().is_some_and(|last| last.contains(':')) { tag } else { format!("{tag}:latest") };
+        let tag =
+            if tag.rsplit('/').next().is_some_and(|last| last.contains(':')) { tag } else { format!("{tag}:latest") };
         all[tag] = json!({ "Origin": origin.to_json(), "StartedBy": origin.describe(), "At": at });
     }
     write_json(&paths::home().join("builds.json"), &all);
 }
 
 fn builds() -> Value {
-    std::fs::read(paths::home().join("builds.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+    std::fs::read(paths::home().join("builds.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
 }
 
 fn percent_encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 fn percent_decode(s: &str) -> String {
@@ -956,7 +1017,11 @@ impl Api {
         if let Some(id) = &engine.id {
             let alive = daemon::handle(&self.daemon, &json!({ "op": "list" }))
                 .ok()
-                .and_then(|l| l["sandboxes"].as_array().map(|a| a.iter().any(|s| s["id"] == id.as_str() && s["state"] == "running")))
+                .and_then(|l| {
+                    l["sandboxes"]
+                        .as_array()
+                        .map(|a| a.iter().any(|s| s["id"] == id.as_str() && s["state"] == "running"))
+                })
                 .unwrap_or(false);
             if !alive {
                 engine.id = None;
@@ -969,7 +1034,9 @@ impl Api {
             let data = dir.join("data.img");
             if !data.exists() {
                 // Sparse: takes space only as images are stored.
-                File::create(&data).and_then(|f| f.set_len(64 << 30)).map_err(|e| format!("{}: {e}", data.display()))?;
+                File::create(&data)
+                    .and_then(|f| f.set_len(64 << 30))
+                    .map_err(|e| format!("{}: {e}", data.display()))?;
             }
             let created = daemon::handle(
                 &self.daemon,
@@ -981,9 +1048,13 @@ impl Api {
                     "mounts": [{ "host": oci, "guest": "/oci" }],
                 }),
             )
-            .map_err(|e| format!("cannot start the image engine: {e} (build its image: scripts/mk-containers-image.sh)"))?;
+            .map_err(|e| {
+                format!("cannot start the image engine: {e} (build its image: scripts/mk-containers-image.sh)")
+            })?;
             let id = created["id"].as_str().unwrap_or("").to_string();
-            let wait = format!("i=0; until [ -S {ENGINE_SOCKET} ]; do i=$((i+1)); [ $i -gt 2000 ] && exit 1; sleep 0.01; done");
+            let wait = format!(
+                "i=0; until [ -S {ENGINE_SOCKET} ]; do i=$((i+1)); [ $i -gt 2000 ] && exit 1; sleep 0.01; done"
+            );
             if engine_sh(&id, &wait, 30).map(|(code, _)| code) != Ok(0) {
                 let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": id }));
                 return Err("the image engine did not start".into());
@@ -1014,23 +1085,35 @@ impl Api {
     /// A container made from an image, named as on the command line or by its ID.
     fn image_user(&self, reference: &str) -> Option<String> {
         let reference = percent_decode(reference);
-        let tagged = if reference.rsplit('/').next().is_some_and(|last| last.contains(':')) { reference.clone() } else { format!("{reference}:latest") };
+        let tagged = if reference.rsplit('/').next().is_some_and(|last| last.contains(':')) {
+            reference.clone()
+        } else {
+            format!("{reference}:latest")
+        };
         let hex = reference.trim_start_matches("sha256:");
         let by_id = hex.len() >= 12 && hex.bytes().all(|b| b.is_ascii_hexdigit());
         let inner = self.inner.lock().unwrap();
         inner
             .containers
             .values()
-            .find(|c| c.image == reference || c.image == tagged || (by_id && c.image_id.trim_start_matches("sha256:").starts_with(hex)))
+            .find(|c| {
+                c.image == reference
+                    || c.image == tagged
+                    || (by_id && c.image_id.trim_start_matches("sha256:").starts_with(hex))
+            })
             .map(|c| c.name.clone())
     }
 
     /// `docker image prune`: remove images no container was made from;
     /// only untagged ones, unless the filter dangling=false asks for all.
     fn prune_images(&self, filters: &Value) -> Reply {
-        let untagged_only = !filters["dangling"].as_array().is_some_and(|values| values.iter().any(|v| v == "false" || v == "0"));
+        let untagged_only =
+            !filters["dangling"].as_array().is_some_and(|values| values.iter().any(|v| v == "false" || v == "0"));
         let (status, body) = self.engine_request("GET", "/images/json").map_err(|e| (500, e))?;
-        let images: Vec<Value> = serde_json::from_slice(&body).ok().filter(|_| status == 200).ok_or((500, "the image engine did not list its images".to_string()))?;
+        let images: Vec<Value> = serde_json::from_slice(&body)
+            .ok()
+            .filter(|_| status == 200)
+            .ok_or((500, "the image engine did not list its images".to_string()))?;
         let used: Vec<String> = self.inner.lock().unwrap().containers.values().map(|c| c.image_id.clone()).collect();
         let (mut deleted, mut reclaimed) = (Vec::new(), 0);
         for image in images {
@@ -1057,7 +1140,11 @@ impl Api {
         let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let (from, until) = (secs(since), secs(SystemTime::now()) + 1);
         let filters = percent_encode(r#"{"type":["image"],"event":["tag"]}"#);
-        let Ok((200, body)) = self.engine_request("GET", &format!("/events?since={from}&until={until}&filters={filters}")) else { return };
+        let Ok((200, body)) =
+            self.engine_request("GET", &format!("/events?since={from}&until={until}&filters={filters}"))
+        else {
+            return;
+        };
         // One JSON document per event.
         let tags: Vec<String> = serde_json::Deserializer::from_slice(&body)
             .into_iter::<Value>()
@@ -1129,7 +1216,14 @@ impl Api {
                     }
                     serde_json::from_slice(&body).map(Some).map_err(|e| (500, e.to_string()))
                 };
-                let mismatch = |arch: &str| (404, format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{arch}"));
+                let mismatch = |arch: &str| {
+                    (
+                        404,
+                        format!(
+                            "image with reference {reference} was found but does not match the specified platform: wanted linux/{arch}"
+                        ),
+                    )
+                };
                 // A platform listed but not pulled has no architecture yet:
                 // not found, so the client pulls it.
                 let pulled = |info: &Value| info["Architecture"].as_str().is_some_and(|a| !a.is_empty());
@@ -1160,7 +1254,10 @@ impl Api {
         if let Some(wanted) = wanted.filter(|w| *w != found.2) {
             return Err((
                 404,
-                format!("image with reference {reference} was found but does not match the specified platform: wanted linux/{wanted}, actual: linux/{}", found.2),
+                format!(
+                    "image with reference {reference} was found but does not match the specified platform: wanted linux/{wanted}, actual: linux/{}",
+                    found.2
+                ),
             ));
         }
         Ok(found)
@@ -1256,7 +1353,6 @@ impl Inner {
             _ => None,
         }
     }
-
 }
 
 /// Tell `docker events` listeners (Compose is one) what happened.
@@ -1391,22 +1487,71 @@ fn console_size(v: &Value) -> (u16, u16) {
 
 /// Who a container's processes run as: its own setting, else the image's.
 fn user_of(c: &Container) -> Option<String> {
-    [&c.body["User"], &c.image_config["User"]].iter().find_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+    [&c.body["User"], &c.image_config["User"]]
+        .iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
 }
 
 /// Linux capabilities by number.
 const CAPABILITIES: [&str; 41] = [
-    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP",
-    "LINUX_IMMUTABLE", "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER",
-    "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE",
-    "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP",
-    "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
     "CHECKPOINT_RESTORE",
 ];
 /// What a container holds unless told otherwise, the same set as Docker's.
 const DEFAULT_CAPABILITIES: [&str; 14] = [
-    "CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID", "SETFCAP", "SETPCAP",
-    "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FSETID",
+    "FOWNER",
+    "MKNOD",
+    "NET_RAW",
+    "SETGID",
+    "SETUID",
+    "SETFCAP",
+    "SETPCAP",
+    "NET_BIND_SERVICE",
+    "SYS_CHROOT",
+    "KILL",
+    "AUDIT_WRITE",
 ];
 
 /// Capabilities beyond the defaults that a container may hold and still
@@ -1430,7 +1575,12 @@ fn shm_size(body: &Value) -> Option<u64> {
     let host_config = &body["HostConfig"];
     let at_shm = |target: &str| target.trim_end_matches('/') == "/dev/shm";
     let own = host_config["Tmpfs"].as_object().is_some_and(|tmpfs| tmpfs.keys().any(|k| at_shm(k)))
-        || host_config["Binds"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|bind| bind.split(':').nth(1).is_some_and(at_shm))
+        || host_config["Binds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|bind| bind.split(':').nth(1).is_some_and(at_shm))
         || host_config["Mounts"].as_array().into_iter().flatten().any(|m| m["Target"].as_str().is_some_and(at_shm));
     (!own).then(|| host_config["ShmSize"].as_u64().filter(|size| *size > 0).unwrap_or(64 << 20))
 }
@@ -1475,7 +1625,9 @@ fn capabilities(host_config: &Value) -> Result<Option<u64>, String> {
         })
     };
     let (add, drop) = (bits("CapAdd")?, bits("CapDrop")?);
-    let usual = DEFAULT_CAPABILITIES.iter().fold(0u64, |bits, name| bits | 1 << CAPABILITIES.iter().position(|c| c == name).unwrap());
+    let usual = DEFAULT_CAPABILITIES
+        .iter()
+        .fold(0u64, |bits, name| bits | 1 << CAPABILITIES.iter().position(|c| c == name).unwrap());
     Ok(Some((usual & !drop) | add))
 }
 
@@ -1617,7 +1769,11 @@ fn summary(c: &Container) -> Value {
             format!("Up {} (sleeping)", ago(c.started.unwrap_or(c.created)))
         }
         Status::Running if c.health.is_empty() => format!("Up {}", ago(c.started.unwrap_or(c.created))),
-        Status::Running => format!("Up {} ({})", ago(c.started.unwrap_or(c.created)), if c.health == "starting" { "health: starting" } else { &c.health }),
+        Status::Running => format!(
+            "Up {} ({})",
+            ago(c.started.unwrap_or(c.created)),
+            if c.health == "starting" { "health: starting" } else { &c.health }
+        ),
         Status::Exited => format!("Exited ({}) {} ago", c.exit_code, ago(c.finished.unwrap_or(c.created))),
     };
     let ports: Vec<Value> = c
@@ -1719,7 +1875,8 @@ impl Api {
             sandbox: None,
             session: None,
             log: {
-                std::fs::create_dir_all(container_dir(&id)).map_err(|e| (500, format!("cannot store the container: {e}")))?;
+                std::fs::create_dir_all(container_dir(&id))
+                    .map_err(|e| (500, format!("cannot store the container: {e}")))?;
                 Log::open(container_dir(&id).join("log"))
             },
             links: Vec::new(),
@@ -1782,12 +1939,23 @@ impl Api {
                 let meta_path = volume_dir(&name).join("meta.json");
                 let new = !volume_dir(&name).exists();
                 let disk = self.volume_disk(&name).map_err(|e| (500, e))?;
-                let mut meta: Value = std::fs::read(&meta_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({ "Labels": {} }));
+                let mut meta: Value = std::fs::read(&meta_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({ "Labels": {} }));
                 // Made by mounting it (`docker run -v name:/data`): made by
                 // whoever made the container. One that was there already,
                 // from before makers were kept, stays made by no one.
                 if new && meta.get("CreatedBy").is_none() {
-                    meta["CreatedBy"] = self.inner.lock().unwrap().containers.get(id).and_then(|c| c.created_by.as_ref().map(Origin::to_json)).unwrap_or(Value::Null);
+                    meta["CreatedBy"] = self
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .containers
+                        .get(id)
+                        .and_then(|c| c.created_by.as_ref().map(Origin::to_json))
+                        .unwrap_or(Value::Null);
                 }
                 // In use from now: the clean-up rules count unused time
                 // from the last start, however short the run.
@@ -1907,7 +2075,18 @@ impl Api {
                 return Ok((304, Value::Null));
             }
             let (argv, env, cwd) = process_of(c);
-            (id, c.body.clone(), c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c), c.arch.clone(), c.image.clone())
+            (
+                id,
+                c.body.clone(),
+                c.image_id.clone(),
+                argv,
+                env,
+                cwd,
+                hostname_of(c),
+                user_of(c),
+                c.arch.clone(),
+                c.image.clone(),
+            )
         };
         let links = self.take_links(&id)?;
         let release = |api: &Api| api.release_start(&id);
@@ -1935,16 +2114,19 @@ impl Api {
         };
         let _ = client::control(&sandbox, &format!("hostname {hostname}"));
         if let Some(size) = shm_size(&body) {
-            client::control(&sandbox, &format!("shm {size}")).map_err(|e| abandon(e))?;
+            client::control(&sandbox, &format!("shm {size}")).map_err(&abandon)?;
         }
         let gateway = match network {
-            true => client::control_reply(&sandbox, "gateway").map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default(),
+            true => client::control_reply(&sandbox, "gateway")
+                .map(|g| String::from_utf8_lossy(&g).trim().to_string())
+                .unwrap_or_default(),
             false => String::new(),
         };
         // The trunk comes after the NAT device, when there is one.
         let trunk = usize::from(network);
         for (n, link) in links.iter().enumerate() {
-            client::control(&sandbox, &format!("vlan eth{trunk} {} {} 255.255.255.0", n + 1, link.address)).map_err(|e| abandon(e))?;
+            client::control(&sandbox, &format!("vlan eth{trunk} {} {} 255.255.255.0", n + 1, link.address))
+                .map_err(&abandon)?;
         }
 
         // Published ports appear on localhost.
@@ -1955,13 +2137,14 @@ impl Api {
                 continue;
             }
             for binding in bindings.as_array().into_iter().flatten() {
-                let host_port = match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
-                    Some(p) => p,
-                    None => std::net::TcpListener::bind("127.0.0.1:0")
-                        .and_then(|l| l.local_addr())
-                        .map(|a| a.port())
-                        .map_err(|e| abandon(e.to_string()))?,
-                };
+                let host_port =
+                    match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
+                        Some(p) => p,
+                        None => std::net::TcpListener::bind("127.0.0.1:0")
+                            .and_then(|l| l.local_addr())
+                            .map(|a| a.port())
+                            .map_err(|e| abandon(e.to_string()))?,
+                    };
                 daemon::handle(
                     &self.daemon,
                     &json!({ "op": "forward", "id": sandbox, "host": format!("tcp:127.0.0.1:{host_port}"), "guest": format!("tcp:127.0.0.1:{number}") }),
@@ -1973,12 +2156,12 @@ impl Api {
 
         self.refresh_hosts_with(Some((&id, &sandbox, &gateway)));
         if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
-            client::control(&sandbox, "readonly").map_err(|e| abandon(e))?;
+            client::control(&sandbox, "readonly").map_err(&abandon)?;
         }
         // Last of the setup: after it the VM's disks cannot be opened.
-        let caps = capabilities(host_config).map_err(|e| abandon(e))?;
+        let caps = capabilities(host_config).map_err(&abandon)?;
         if caps.is_some() {
-            client::control(&sandbox, "confine").map_err(|e| abandon(e))?;
+            client::control(&sandbox, "confine").map_err(&abandon)?;
         }
 
         // The container's main process.
@@ -2035,21 +2218,34 @@ impl Api {
         Ok((204, Value::Null))
     }
 
-
     /// Boot a container's VM from `disk`, with its folders, files and
     /// volumes in place and nothing run in it yet: the VM's id, and the
     /// names of the volumes it mounts. A volume no running container has is
     /// attached to this VM; one in use comes from the VM that has it. On
     /// failure nothing is left of the start (see `release_start`).
     #[allow(clippy::too_many_arguments)]
-    fn boot(&self, id: &str, body: &Value, disk: &Path, arch: &str, network: bool, links: &[Link], tmpfs: bool) -> Result<(String, Vec<String>), Fail> {
+    fn boot(
+        &self,
+        id: &str,
+        body: &Value,
+        disk: &Path,
+        arch: &str,
+        network: bool,
+        links: &[Link],
+        tmpfs: bool,
+    ) -> Result<(String, Vec<String>), Fail> {
         let host_config = &body["HostConfig"];
         let cpus = host_config["NanoCpus"].as_u64().filter(|&n| n > 0).map_or(2, |n| n.div_ceil(1_000_000_000));
         let mem_mb = host_config["Memory"].as_u64().filter(|&m| m > 0).map_or(default_memory(), |m| (m >> 20).max(128));
         let mounts = self.mounts(id, body).inspect_err(|_| self.release_start(id))?;
-        if let Some(twice) = mounts.names.iter().enumerate().find_map(|(n, name)| mounts.names[..n].contains(name).then_some(name)) {
+        if let Some(twice) =
+            mounts.names.iter().enumerate().find_map(|(n, name)| mounts.names[..n].contains(name).then_some(name))
+        {
             self.release_start(id);
-            return Err((400, format!("volume {twice} is mounted at two paths in one container, which Portal does not support")));
+            return Err((
+                400,
+                format!("volume {twice} is mounted at two paths in one container, which Portal does not support"),
+            ));
         }
         // A volume is a disk, and a disk is attached to one VM. A volume
         // that no running container has yet goes to this container's VM;
@@ -2060,7 +2256,11 @@ impl Api {
             // Another container may be starting with one of them right
             // now, or the last one to use it may just have ended: wait
             // until that VM is up and can serve it, or is gone.
-            while mounts.names.iter().any(|name| inner.attached.get(name).is_some_and(|volume| volume.sandbox.is_empty() || volume.closing)) {
+            while mounts
+                .names
+                .iter()
+                .any(|name| inner.attached.get(name).is_some_and(|volume| volume.sandbox.is_empty() || volume.closing))
+            {
                 inner = self.changed.wait(inner).unwrap();
             }
             for (name, spec) in mounts.names.iter().zip(&mounts.volumes) {
@@ -2068,10 +2268,23 @@ impl Api {
                 match inner.attached.get_mut(name) {
                     Some(volume) => {
                         volume.users.push(id.to_string());
-                        remotes.push(Remote { sandbox: volume.sandbox.clone(), source: volume.path.clone(), target, read_only });
+                        remotes.push(Remote {
+                            sandbox: volume.sandbox.clone(),
+                            source: volume.path.clone(),
+                            target,
+                            read_only,
+                        });
                     }
                     None => {
-                        inner.attached.insert(name.clone(), Attached { sandbox: String::new(), path: target, users: vec![id.to_string()], closing: false });
+                        inner.attached.insert(
+                            name.clone(),
+                            Attached {
+                                sandbox: String::new(),
+                                path: target,
+                                users: vec![id.to_string()],
+                                closing: false,
+                            },
+                        );
                         held.push(name.clone());
                         disks.push(spec.clone());
                     }
@@ -2115,7 +2328,7 @@ impl Api {
             self.changed.notify_all();
         }
         for remote in &remotes {
-            remote_volume(remote, &sandbox).map_err(|e| abandon(e))?;
+            remote_volume(remote, &sandbox).map_err(&abandon)?;
         }
         Ok((sandbox, mounts.names))
     }
@@ -2204,7 +2417,13 @@ impl Api {
     /// A place in the project's VM: the one that runs, or one booted now.
     /// None when the running one lacks a network or folder this container
     /// needs.
-    fn join_stack(&self, project: &str, id: &str, segments: &[String], folders: &[PathBuf]) -> Result<Option<Joined>, Fail> {
+    fn join_stack(
+        &self,
+        project: &str,
+        id: &str,
+        segments: &[String],
+        folders: &[PathBuf],
+    ) -> Result<Option<Joined>, Fail> {
         loop {
             {
                 let mut inner = self.inner.lock().unwrap();
@@ -2212,15 +2431,24 @@ impl Api {
                     inner = self.changed.wait(inner).unwrap();
                 }
                 if let Some(pod) = inner.pods.get_mut(project) {
-                    let fits = segments.iter().all(|s| pod.segments.contains(s)) && folders.iter().all(|f| pod.shares.contains(f));
+                    let fits = segments.iter().all(|s| pod.segments.contains(s))
+                        && folders.iter().all(|f| pod.shares.contains(f));
                     let index = (1..=250u32).find(|n| !pod.cells.iter().any(|(_, m)| m == n));
                     let (true, Some(index)) = (fits, index) else {
-                        eprintln!("[docker] {}: a VM of its own; the {project} stack's VM lacks a network or folder it needs", &id[..12]);
+                        eprintln!(
+                            "[docker] {}: a VM of its own; the {project} stack's VM lacks a network or folder it needs",
+                            &id[..12]
+                        );
                         return Ok(None);
                     };
                     pod.cells.push((id.to_string(), index));
                     pod.last_used = Instant::now();
-                    let joined = Joined { vm: pod.vm.clone(), index, segments: pod.segments.clone(), shares: pod.shares.clone() };
+                    let joined = Joined {
+                        vm: pod.vm.clone(),
+                        index,
+                        segments: pod.segments.clone(),
+                        shares: pod.shares.clone(),
+                    };
                     inner.save_pods();
                     return Ok(Some(joined));
                 }
@@ -2237,17 +2465,22 @@ impl Api {
                     .containers
                     .values()
                     .filter(|c| c.body["Labels"]["com.docker.compose.project"] == project && stack_of(c).is_some())
-                    .map(|c| (networks_of(c).keys().filter(|n| *n != "none" && *n != "host").cloned().collect(), c.body.clone()))
+                    .map(|c| {
+                        (
+                            networks_of(c).keys().filter(|n| *n != "none" && *n != "host").cloned().collect(),
+                            c.body.clone(),
+                        )
+                    })
                     .collect()
             };
             let mut all_segments: Vec<String> = segments.to_vec();
             let mut shares: Vec<PathBuf> = folders.to_vec();
             for (names, body) in &members {
                 for name in names {
-                    if let Some(segment) = self.network(name).and_then(|n| n["Id"].as_str().map(String::from)) {
-                        if !all_segments.contains(&segment) {
-                            all_segments.push(segment);
-                        }
+                    if let Some(segment) = self.network(name).and_then(|n| n["Id"].as_str().map(String::from))
+                        && !all_segments.contains(&segment)
+                    {
+                        all_segments.push(segment);
                     }
                 }
                 for folder in bind_dirs(body) {
@@ -2261,7 +2494,12 @@ impl Api {
             let dir = stack_dir(project);
             std::fs::create_dir_all(&dir).map_err(|e| (500, format!("{}: {e}", dir.display())))?;
             let mut folders_in_vm = vec![json!({ "host": dir, "guest": STACK_IN_VM })];
-            folders_in_vm.extend(shares.iter().enumerate().map(|(n, host)| json!({ "host": host, "guest": format!("/run/portal-share/{n}") })));
+            folders_in_vm.extend(
+                shares
+                    .iter()
+                    .enumerate()
+                    .map(|(n, host)| json!({ "host": host, "guest": format!("/run/portal-share/{n}") })),
+            );
             self.inner.lock().unwrap().pods.insert(
                 project.to_string(),
                 Pod {
@@ -2275,7 +2513,11 @@ impl Api {
                     memory_source: memory_source.to_string(),
                 },
             );
-            eprintln!("[docker] {project}: starting the stack's VM ({} networks, {} folders, up to {memory_mb} MB: {memory_source})", all_segments.len(), shares.len());
+            eprintln!(
+                "[docker] {project}: starting the stack's VM ({} networks, {} folders, up to {memory_mb} MB: {memory_source})",
+                all_segments.len(),
+                shares.len()
+            );
             let created = daemon::handle(
                 &self.daemon,
                 &json!({
@@ -2324,7 +2566,17 @@ impl Api {
             let inner = self.inner.lock().unwrap();
             let c = inner.containers.get(id).ok_or(not_found(id))?;
             let (argv, env, cwd) = process_of(c);
-            (c.image_id.clone(), argv, env, cwd, hostname_of(c), user_of(c), caps_of(c), c.arch.clone(), c.image.clone())
+            (
+                c.image_id.clone(),
+                argv,
+                env,
+                cwd,
+                hostname_of(c),
+                user_of(c),
+                caps_of(c),
+                c.arch.clone(),
+                c.image.clone(),
+            )
         };
         if argv.is_empty() {
             return Err((400, "no command specified".into()));
@@ -2345,17 +2597,27 @@ impl Api {
         // Its own root disk, as with a VM of its own.
         let disk = container_dir(id).join("rootfs.img");
         if !disk.exists() {
-            self.rootfs(&image_id, &arch, &image).and_then(|image_disk| daemon::clone_file(&image_disk, &disk)).map_err(|e| (500, e))?;
+            self.rootfs(&image_id, &arch, &image)
+                .and_then(|image_disk| daemon::clone_file(&image_disk, &disk))
+                .map_err(|e| (500, e))?;
         }
         if !plain(&hostname) {
             return Err((400, "invalid host name".into()));
         }
-        let mut plan = format!("cell-start\t{cell}\ndisk\t{}\nindex\t{}\nhostname\t{hostname}\n", link_in(&disk, &format!("{cell}.img"))?, pod.index);
+        let mut plan = format!(
+            "cell-start\t{cell}\ndisk\t{}\nindex\t{}\nhostname\t{hostname}\n",
+            link_in(&disk, &format!("{cell}.img"))?,
+            pod.index
+        );
         if let Some(size) = shm_size(body) {
             plan += &format!("shm\t{size}\n");
         }
         for link in links {
-            let device = pod.segments.iter().position(|segment| *segment == link.segment).ok_or((500, format!("the stack's VM is not on {}", link.network)))?;
+            let device = pod
+                .segments
+                .iter()
+                .position(|segment| *segment == link.segment)
+                .ok_or((500, format!("the stack's VM is not on {}", link.network)))?;
             // VLAN n on the trunk, eth1 (see `switch`).
             plan += &format!("net\teth1.{}\t{}\n", device + 1, link.address);
         }
@@ -2363,13 +2625,22 @@ impl Api {
         // Volumes. One that no VM has yet is mounted in this one, from its
         // disk; one this VM has is shared with it; one another VM has comes
         // from there (see `Attached`).
-        if let Some(twice) = mounts.names.iter().enumerate().find_map(|(n, name)| mounts.names[..n].contains(name).then_some(name)) {
-            return Err((400, format!("volume {twice} is mounted at two paths in one container, which Portal does not support")));
+        if let Some(twice) =
+            mounts.names.iter().enumerate().find_map(|(n, name)| mounts.names[..n].contains(name).then_some(name))
+        {
+            return Err((
+                400,
+                format!("volume {twice} is mounted at two paths in one container, which Portal does not support"),
+            ));
         }
         let (mut fresh, mut remotes) = (Vec::new(), Vec::new());
         {
             let mut inner = self.inner.lock().unwrap();
-            while mounts.names.iter().any(|name| inner.attached.get(name).is_some_and(|volume| volume.sandbox.is_empty() || volume.closing)) {
+            while mounts
+                .names
+                .iter()
+                .any(|name| inner.attached.get(name).is_some_and(|volume| volume.sandbox.is_empty() || volume.closing))
+            {
                 inner = self.changed.wait(inner).unwrap();
             }
             for (n, (name, spec)) in mounts.names.iter().zip(&mounts.volumes).enumerate() {
@@ -2386,12 +2657,25 @@ impl Api {
                     Some(volume) => {
                         volume.users.push(id.to_string());
                         let at = format!("/run/cells/{cell}/vol/{n}");
-                        remotes.push(Remote { sandbox: volume.sandbox.clone(), source: volume.path.clone(), target: at.clone(), read_only });
+                        remotes.push(Remote {
+                            sandbox: volume.sandbox.clone(),
+                            source: volume.path.clone(),
+                            target: at.clone(),
+                            read_only,
+                        });
                         at
                     }
                     None => {
                         let at = format!("/run/portal-vol/{name}");
-                        inner.attached.insert(name.clone(), Attached { sandbox: String::new(), path: at.clone(), users: vec![id.to_string()], closing: false });
+                        inner.attached.insert(
+                            name.clone(),
+                            Attached {
+                                sandbox: String::new(),
+                                path: at.clone(),
+                                users: vec![id.to_string()],
+                                closing: false,
+                            },
+                        );
                         fresh.push((name.clone(), PathBuf::from(spec["disk"].as_str().unwrap_or(""))));
                         at
                     }
@@ -2400,8 +2684,9 @@ impl Api {
             }
         }
         for (name, disk) in &fresh {
-            let attached = link_in(disk, &format!("vol-{name}.img"))
-                .and_then(|file| client::control(vm, &format!("volume-attach\n{file}\n/run/portal-vol/{name}")).map_err(|e| (500, e)));
+            let attached = link_in(disk, &format!("vol-{name}.img")).and_then(|file| {
+                client::control(vm, &format!("volume-attach\n{file}\n/run/portal-vol/{name}")).map_err(|e| (500, e))
+            });
             let mut inner = self.inner.lock().unwrap();
             if let (Ok(()), Some(volume)) = (&attached, inner.attached.get_mut(name)) {
                 volume.sandbox = vm.to_string();
@@ -2421,7 +2706,11 @@ impl Api {
             if guest.starts_with("/run/portal-files/") {
                 continue;
             }
-            let n = pod.shares.iter().position(|folder| folder.as_os_str() == host).ok_or((500, format!("the stack's VM does not have {host}")))?;
+            let n = pod
+                .shares
+                .iter()
+                .position(|folder| folder.as_os_str() == host)
+                .ok_or((500, format!("the stack's VM does not have {host}")))?;
             let mode = if share["ro"] == true { "ro" } else { "rw" };
             if !plain(guest) {
                 return Err((400, format!("invalid mount path: {guest}")));
@@ -2435,7 +2724,8 @@ impl Api {
             if !plain(guest) {
                 return Err((400, format!("invalid mount path: {guest}")));
             }
-            let in_vm = link_in(&container_dir(id).join("files").join(file), &format!("{cell}-{}", file.replace('/', "-")))?;
+            let in_vm =
+                link_in(&container_dir(id).join("files").join(file), &format!("{cell}-{}", file.replace('/', "-")))?;
             plan += &format!("bind\t{in_vm}\t{guest}\t{mode}\n");
         }
         for path in mounts.tmpfs.iter().filter_map(Value::as_str) {
@@ -2454,7 +2744,9 @@ impl Api {
             plan += &format!("cpus\t{}\n", nanos / 1_000_000);
         }
         client::control(vm, &plan).map_err(|e| (500, e))?;
-        let gateway = client::control_reply(vm, "gateway").map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default();
+        let gateway = client::control_reply(vm, "gateway")
+            .map(|g| String::from_utf8_lossy(&g).trim().to_string())
+            .unwrap_or_default();
 
         // Published ports appear on localhost.
         for (port, bindings) in host_config["PortBindings"].as_object().into_iter().flatten() {
@@ -2463,10 +2755,14 @@ impl Api {
                 continue;
             }
             for binding in bindings.as_array().into_iter().flatten() {
-                let host_port = match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
-                    Some(p) => p,
-                    None => std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| (500, e.to_string()))?,
-                };
+                let host_port =
+                    match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
+                        Some(p) => p,
+                        None => std::net::TcpListener::bind("127.0.0.1:0")
+                            .and_then(|l| l.local_addr())
+                            .map(|a| a.port())
+                            .map_err(|e| (500, e.to_string()))?,
+                    };
                 daemon::handle(
                     &self.daemon,
                     &json!({ "op": "forward", "id": vm, "host": format!("tcp:127.0.0.1:{host_port}"), "guest": format!("@{cell}/tcp:127.0.0.1:{number}") }),
@@ -2533,7 +2829,10 @@ impl Api {
         if !vm_gone {
             let _ = client::control(vm, &format!("cell-stop {cell}"));
             for (_, port) in ports {
-                let _ = daemon::handle(&self.daemon, &json!({ "op": "unforward", "id": vm, "host": format!("tcp:127.0.0.1:{port}") }));
+                let _ = daemon::handle(
+                    &self.daemon,
+                    &json!({ "op": "unforward", "id": vm, "host": format!("tcp:127.0.0.1:{port}") }),
+                );
             }
         }
         let (destroy, idle) = {
@@ -2583,7 +2882,15 @@ impl Api {
     /// the memory it does not use. It wakes by itself for the next request
     /// to a published port, or anything done to its containers.
     fn sleep_stack(&self, project: &str) -> Result<(), String> {
-        let vm = self.inner.lock().unwrap().pods.get(project).map(|pod| pod.vm.clone()).filter(|vm| !vm.is_empty()).ok_or(format!("no stack {project} runs"))?;
+        let vm = self
+            .inner
+            .lock()
+            .unwrap()
+            .pods
+            .get(project)
+            .map(|pod| pod.vm.clone())
+            .filter(|vm| !vm.is_empty())
+            .ok_or(format!("no stack {project} runs"))?;
         if asleep(&vm) {
             return Ok(());
         }
@@ -2595,7 +2902,11 @@ impl Api {
         eprintln!("[docker] {project}: asleep");
         {
             let inner = &mut *self.inner.lock().unwrap();
-            let ids: Vec<String> = inner.pods.get(project).map(|pod| pod.cells.iter().map(|(id, _)| id.clone()).collect()).unwrap_or_default();
+            let ids: Vec<String> = inner
+                .pods
+                .get(project)
+                .map(|pod| pod.cells.iter().map(|(id, _)| id.clone()).collect())
+                .unwrap_or_default();
             for id in ids {
                 if let Some(c) = inner.containers.get(&id) {
                     emit(&mut inner.events, "sleep", c);
@@ -2636,16 +2947,24 @@ impl Api {
         let Some(origin) = origin else { return };
         let mut inner = self.inner.lock().unwrap();
         let Some(id) = inner.resolve(key) else { return };
-        if let Some(c) = inner.containers.get_mut(&id) {
-            if c.origin.as_ref() != Some(&origin) {
-                c.origin = Some(origin);
-                c.save();
-            }
+        if let Some(c) = inner.containers.get_mut(&id)
+            && c.origin.as_ref() != Some(&origin)
+        {
+            c.origin = Some(origin);
+            c.save();
         }
     }
 
     fn wake_stack(&self, project: &str) -> Result<(), String> {
-        let vm = self.inner.lock().unwrap().pods.get(project).map(|pod| pod.vm.clone()).filter(|vm| !vm.is_empty()).ok_or(format!("no stack {project} runs"))?;
+        let vm = self
+            .inner
+            .lock()
+            .unwrap()
+            .pods
+            .get(project)
+            .map(|pod| pod.vm.clone())
+            .filter(|vm| !vm.is_empty())
+            .ok_or(format!("no stack {project} runs"))?;
         daemon::handle(&self.daemon, &json!({ "op": "wake", "id": vm })).map(drop)
     }
 
@@ -2667,7 +2986,11 @@ impl Api {
         let value = &body[key];
         let mb = match value {
             Value::Null => None,
-            v => Some(v.as_u64().filter(|mb| (512..=mac_memory_mb()).contains(mb)).ok_or((400, format!("{key}: a number of MB from 512 to {}", mac_memory_mb())))?),
+            v => Some(
+                v.as_u64()
+                    .filter(|mb| (512..=mac_memory_mb()).contains(mb))
+                    .ok_or((400, format!("{key}: a number of MB from 512 to {}", mac_memory_mb())))?,
+            ),
         };
         static SAVING: Mutex<()> = Mutex::new(());
         let _saving = SAVING.lock().unwrap();
@@ -2699,7 +3022,11 @@ impl Api {
     fn restart_stack(self: &Arc<Self>, project: &str) -> Result<(), Fail> {
         let mut members: Vec<(Option<SystemTime>, String)> = {
             let inner = self.inner.lock().unwrap();
-            let pod = inner.pods.get(project).filter(|pod| !pod.vm.is_empty()).ok_or((404, format!("no stack {project} runs")))?;
+            let pod = inner
+                .pods
+                .get(project)
+                .filter(|pod| !pod.vm.is_empty())
+                .ok_or((404, format!("no stack {project} runs")))?;
             pod.cells.iter().filter_map(|(id, _)| inner.containers.get(id)).map(|c| (c.started, c.id.clone())).collect()
         };
         members.sort();
@@ -2734,7 +3061,12 @@ impl Api {
                 .iter()
                 .filter(|(_, pod)| !pod.vm.is_empty())
                 .map(|(project, pod)| {
-                    let latest = pod.cells.iter().filter_map(|(id, _)| inner.containers.get(id)).filter(|c| c.origin.is_some()).max_by_key(|c| c.started);
+                    let latest = pod
+                        .cells
+                        .iter()
+                        .filter_map(|(id, _)| inner.containers.get(id))
+                        .filter(|c| c.origin.is_some())
+                        .max_by_key(|c| c.started);
                     (project.clone(), pod.vm.clone(), pod.last_used, latest.and_then(|c| c.origin.clone()))
                 })
                 .collect()
@@ -2777,12 +3109,13 @@ impl Api {
                     self.refresh_hosts();
                 }
                 // Every 10 minutes, the disk space freed meanwhile goes back.
-                if round % 120 == 0 {
+                if round.is_multiple_of(120) {
                     let api = self.clone();
                     std::thread::spawn(move || api.discard_all());
                 }
-                let minutes = std::env::var("PORTAL_SLEEP_MINUTES").ok().and_then(|m| m.parse::<u64>().ok()).unwrap_or(10);
-                if minutes == 0 || round % 6 != 0 {
+                let minutes =
+                    std::env::var("PORTAL_SLEEP_MINUTES").ok().and_then(|m| m.parse::<u64>().ok()).unwrap_or(10);
+                if minutes == 0 || !round.is_multiple_of(6) {
                     continue;
                 }
                 let limit = Duration::from_secs(minutes * 60);
@@ -2791,21 +3124,32 @@ impl Api {
                     inner
                         .pods
                         .iter()
-                        .filter(|(_, pod)| !pod.vm.is_empty() && !pod.cells.is_empty() && pod.last_used.elapsed() >= limit && !asleep(&pod.vm))
+                        .filter(|(_, pod)| {
+                            !pod.vm.is_empty()
+                                && !pod.cells.is_empty()
+                                && pod.last_used.elapsed() >= limit
+                                && !asleep(&pod.vm)
+                        })
                         .filter(|(_, pod)| {
                             let members = || pod.cells.iter().filter_map(|(id, _)| inner.containers.get(id));
                             members().any(|c| !c.ports.is_empty())
-                                && !members().any(|c| c.body["Labels"]["dev.portal.sleep"] == "never" || c.paused || c.status != Status::Running)
+                                && !members().any(|c| {
+                                    c.body["Labels"]["dev.portal.sleep"] == "never"
+                                        || c.paused
+                                        || c.status != Status::Running
+                                })
                         })
                         .map(|(project, pod)| (project.clone(), pod.vm.clone()))
                         .collect()
                 };
                 for (project, vm) in candidates {
-                    let idle = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm })).ok().and_then(|r| r["seconds"].as_u64());
-                    if idle.is_some_and(|secs| secs >= limit.as_secs()) {
-                        if let Err(e) = self.sleep_stack(&project) {
-                            eprintln!("[docker] {project}: cannot sleep: {e}");
-                        }
+                    let idle = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm }))
+                        .ok()
+                        .and_then(|r| r["seconds"].as_u64());
+                    if idle.is_some_and(|secs| secs >= limit.as_secs())
+                        && let Err(e) = self.sleep_stack(&project)
+                    {
+                        eprintln!("[docker] {project}: cannot sleep: {e}");
                     }
                 }
             }
@@ -2822,7 +3166,12 @@ impl Api {
                 .into_iter()
                 .filter(|(name, _)| name != "none" && name != "host")
                 .map(|(name, endpoint)| {
-                    let aliases = endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                    let aliases = endpoint["Aliases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|a| a.as_str().map(String::from))
+                        .collect();
                     (name, aliases)
                 })
                 .collect()
@@ -2854,8 +3203,15 @@ impl Api {
         let range = network["IPAM"]["Config"][0]["Subnet"].as_str().unwrap_or("10.88.0.0/24");
         let prefix = range.rsplit_once('.').map_or("10.88.0", |(p, _)| p).to_string();
         let mut inner = self.inner.lock().unwrap();
-        let taken: Vec<&str> = inner.containers.values().flat_map(|c| &c.links).filter(|link| link.segment == segment).map(|link| link.address.as_str()).collect();
-        let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str())) else {
+        let taken: Vec<&str> = inner
+            .containers
+            .values()
+            .flat_map(|c| &c.links)
+            .filter(|link| link.segment == segment)
+            .map(|link| link.address.as_str())
+            .collect();
+        let Some(address) = (2..255).map(|host| format!("{prefix}.{host}")).find(|a| !taken.contains(&a.as_str()))
+        else {
             return Err((500, format!("network {name} has no free addresses")));
         };
         let link = Link { network: name, segment, address, aliases };
@@ -2875,10 +3231,19 @@ impl Api {
             let inner = self.inner.lock().unwrap();
             let c = inner.containers.get(id).ok_or(not_found(id))?;
             let linked = c.links.iter().find(|link| link.segment == segment).cloned();
-            (c.name.clone(), c.sandbox.clone().unwrap_or_default(), c.paused, c.body["HostConfig"]["NetworkMode"] == "none", linked)
+            (
+                c.name.clone(),
+                c.sandbox.clone().unwrap_or_default(),
+                c.paused,
+                c.body["HostConfig"]["NetworkMode"] == "none",
+                linked,
+            )
         };
         if paused {
-            return Err((409, format!("Container {container} is paused, unpause the container before changing its networks")));
+            return Err((
+                409,
+                format!("Container {container} is paused, unpause the container before changing its networks"),
+            ));
         }
         if none {
             return Err((409, format!("container {container} runs with --network none, which cannot join a network")));
@@ -2896,7 +3261,12 @@ impl Api {
             if linked.is_some() {
                 return Err((403, format!("endpoint with name {container} already exists in network {name}")));
             }
-            let aliases = endpoint["Aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+            let aliases = endpoint["Aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(String::from))
+                .collect();
             let link = self.reserve_link(id, network, name.clone(), aliases)?;
             let undo = |why: String| -> Fail {
                 if let Some(c) = self.inner.lock().unwrap().containers.get_mut(id) {
@@ -2905,16 +3275,18 @@ impl Api {
                 (500, why)
             };
             let Some(vlan) = crate::switch::join(&vm, &segment) else {
-                return Err(undo(format!("container {container} started before Portal could change a running container's networks; restart it once, then connect it")));
+                return Err(undo(format!(
+                    "container {container} started before Portal could change a running container's networks; restart it once, then connect it"
+                )));
             };
             let done = match &cell {
                 Some(_) => {
                     // The stack's trunk: the next VLAN on it, for every cell.
                     let mut inner = self.inner.lock().unwrap();
-                    if let Some(pod) = inner.pods.values_mut().find(|pod| pod.vm == vm) {
-                        if !pod.segments.contains(&segment) {
-                            pod.segments.push(segment.clone());
-                        }
+                    if let Some(pod) = inner.pods.values_mut().find(|pod| pod.vm == vm)
+                        && !pod.segments.contains(&segment)
+                    {
+                        pod.segments.push(segment.clone());
                     }
                     drop(inner);
                     client::control(&sandbox, &format!("net-add eth1.{vlan} {}", link.address))
@@ -2970,7 +3342,9 @@ impl Api {
             let code = loop {
                 match proto::read_frame(&mut reader, &mut payload) {
                     Ok(kind @ (proto::STDOUT | proto::STDERR)) => log.push(kind, &payload),
-                    Ok(proto::EXIT) if payload.len() >= 4 => break i64::from(i32::from_le_bytes(payload[..4].try_into().unwrap())),
+                    Ok(proto::EXIT) if payload.len() >= 4 => {
+                        break i64::from(i32::from_le_bytes(payload[..4].try_into().unwrap()));
+                    }
                     Ok(proto::ERROR) => {
                         log.push(proto::STDERR, format!("portal: {}\n", String::from_utf8_lossy(&payload)).as_bytes());
                         break 127;
@@ -2987,11 +3361,13 @@ impl Api {
             // the guest write out what it still holds in memory.
             // Killed (SIGKILL): by the kernel, for want of memory?
             if code == 137 && !vm_gone {
-                let report = client::control_reply(&sandbox, "stats").map(|r| String::from_utf8_lossy(&r).into_owned()).unwrap_or_default();
-                if oom_kills(&report) > 0 {
-                    if let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id) {
-                        c.oom_killed = true;
-                    }
+                let report = client::control_reply(&sandbox, "stats")
+                    .map(|r| String::from_utf8_lossy(&r).into_owned())
+                    .unwrap_or_default();
+                if oom_kills(&report) > 0
+                    && let Some(c) = api.inner.lock().unwrap().containers.get_mut(&id)
+                {
+                    c.oom_killed = true;
                 }
             }
             if keeps_data && !vm_gone {
@@ -3018,7 +3394,8 @@ impl Api {
         let mut repause = Vec::new();
         let idle = {
             let mut inner = self.inner.lock().unwrap();
-            let left: Vec<(String, Value)> = inner.containers.values_mut().filter_map(|c| Some((c.id.clone(), c.left_running.take()?))).collect();
+            let left: Vec<(String, Value)> =
+                inner.containers.values_mut().filter_map(|c| Some((c.id.clone(), c.left_running.take()?))).collect();
             for (id, run) in left {
                 let c = inner.containers.get_mut(&id).unwrap();
                 let sandbox = run["Sandbox"].as_str().unwrap_or("").to_string();
@@ -3031,7 +3408,7 @@ impl Api {
                     let _ = daemon::handle(&self.daemon, &json!({ "op": "resume", "id": sandbox }));
                     repause.push(id.clone());
                 }
-                let session = Some(&sandbox).filter(|_| alive.contains(&vm)).and_then(|sandbox| {
+                let session = alive.contains(&vm).then_some(&sandbox).and_then(|sandbox| {
                     let mut session = client::connect(sandbox).ok()?;
                     let mut hello = Vec::new();
                     proto::write_frame(&mut hello, proto::ATTACH, &[]).unwrap();
@@ -3076,7 +3453,10 @@ impl Api {
                 watches.push((id, sandbox, reader, c.log.clone()));
             }
             // The volumes those VMs have, for the containers still there.
-            let saved: Value = std::fs::read(paths::home().join("attached.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let saved: Value = std::fs::read(paths::home().join("attached.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
             for (name, volume) in saved.as_object().into_iter().flatten() {
                 let sandbox = volume["Sandbox"].as_str().unwrap_or("").to_string();
                 if !alive.contains(&sandbox) {
@@ -3094,7 +3474,10 @@ impl Api {
                 inner.attached.insert(name.clone(), Attached { sandbox, path, users, closing: false });
             }
             // The stacks' VMs, with the containers still in them.
-            let saved: Value = std::fs::read(paths::home().join("pods.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let saved: Value = std::fs::read(paths::home().join("pods.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
             for (project, pod) in saved.as_object().into_iter().flatten() {
                 let vm = pod["Vm"].as_str().unwrap_or("").to_string();
                 let text = |v: &Value| v.as_str().map(String::from);
@@ -3103,7 +3486,11 @@ impl Api {
                     .into_iter()
                     .flatten()
                     .filter_map(|cell| Some((text(&cell[0])?, cell[1].as_u64()? as u32)))
-                    .filter(|(id, _)| inner.containers.get(id).is_some_and(|c| c.status == Status::Running && c.sandbox.as_deref().map(client::vm_of) == Some(vm.as_str())))
+                    .filter(|(id, _)| {
+                        inner.containers.get(id).is_some_and(|c| {
+                            c.status == Status::Running && c.sandbox.as_deref().map(client::vm_of) == Some(vm.as_str())
+                        })
+                    })
                     .collect();
                 if !alive.contains(&vm) || cells.is_empty() {
                     continue;
@@ -3114,7 +3501,13 @@ impl Api {
                     Pod {
                         vm,
                         segments: pod["Segments"].as_array().into_iter().flatten().filter_map(text).collect(),
-                        shares: pod["Shares"].as_array().into_iter().flatten().filter_map(text).map(PathBuf::from).collect(),
+                        shares: pod["Shares"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(text)
+                            .map(PathBuf::from)
+                            .collect(),
                         cells,
                         last_used: Instant::now(),
                         hosts_stale: false,
@@ -3215,7 +3608,8 @@ impl Api {
                 let tries = if lasted >= Duration::from_secs(10) { 0 } else { c.restarts.min(7) };
                 again = Some(Duration::from_millis(100 << tries));
             }
-            let (mut sandbox, log, remove) = (c.sandbox.take(), c.log.clone(), c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true));
+            let (mut sandbox, log, remove) =
+                (c.sandbox.take(), c.log.clone(), c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true));
             if !remove {
                 c.save();
             }
@@ -3227,26 +3621,33 @@ impl Api {
                 closing = Some((target, ports));
                 (None, log, remove, Vec::new())
             } else {
-            if let (true, Some(sandbox)) = (vm_gone, &sandbox) {
-                inner.lose_vm(sandbox);
-            }
-            let idle = inner.leave_volumes(id);
-            if idle.iter().any(|(other, _)| Some(other) == sandbox.as_ref()) {
-                // Its VM had volumes: `retire` destroys it.
-                sandbox = None;
-            } else if sandbox.as_ref().is_some_and(|own| inner.attached.values().any(|volume| volume.sandbox == *own)) {
-                // Other containers still get a volume from this VM, so it
-                // stays. Its root disk is at rest (frozen, above) but still
-                // attached, and the next start of this container must not
-                // write to it as well: that start gets a copy.
-                let disk = container_dir(id).join("rootfs.img");
-                let copy = disk.with_extension("next");
-                if !remove && daemon::clone_file(&disk, &copy).and_then(|()| std::fs::rename(&copy, &disk).map_err(|e| e.to_string())).is_err() {
-                    let _ = std::fs::remove_file(&copy);
+                if let (true, Some(sandbox)) = (vm_gone, &sandbox) {
+                    inner.lose_vm(sandbox);
                 }
-                sandbox = None;
-            }
-            (sandbox, log, remove, idle)
+                let idle = inner.leave_volumes(id);
+                if idle.iter().any(|(other, _)| Some(other) == sandbox.as_ref()) {
+                    // Its VM had volumes: `retire` destroys it.
+                    sandbox = None;
+                } else if sandbox
+                    .as_ref()
+                    .is_some_and(|own| inner.attached.values().any(|volume| volume.sandbox == *own))
+                {
+                    // Other containers still get a volume from this VM, so it
+                    // stays. Its root disk is at rest (frozen, above) but still
+                    // attached, and the next start of this container must not
+                    // write to it as well: that start gets a copy.
+                    let disk = container_dir(id).join("rootfs.img");
+                    let copy = disk.with_extension("next");
+                    if !remove
+                        && daemon::clone_file(&disk, &copy)
+                            .and_then(|()| std::fs::rename(&copy, &disk).map_err(|e| e.to_string()))
+                            .is_err()
+                    {
+                        let _ = std::fs::remove_file(&copy);
+                    }
+                    sandbox = None;
+                }
+                (sandbox, log, remove, idle)
             }
         };
         if let Some((target, ports)) = closing {
@@ -3298,42 +3699,59 @@ impl Api {
             inner.containers.get(&id).and_then(|c| Some((probe_of(c)?, c.started?)))
         };
         let Some((probe, started)) = found else { return };
-        std::thread::spawn(move || loop {
-            let starting = self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| c.health == "starting");
-            let early = starting && started.elapsed().is_ok_and(|run| run < probe.start_period);
-            std::thread::sleep(if early { probe.start_interval.min(probe.interval) } else { probe.interval });
-            let this_run = |c: &Container| c.status == Status::Running && c.started == Some(started);
-            // A paused container cannot answer, nor is a sleeping one woken
-            // to: its health stays as it was.
-            if self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| this_run(c) && (c.paused || c.sandbox.as_deref().is_some_and(asleep))) {
-                continue;
-            }
-            let found = {
-                let inner = self.inner.lock().unwrap();
-                inner.containers.get(&id).filter(|c| this_run(c)).and_then(|c| {
-                    let (_, env, cwd) = process_of(c);
-                    Some((c.sandbox.clone()?, env, cwd, user_of(c), caps_of(c)))
-                })
-            };
-            let Some((sandbox, env, cwd, user, caps)) = found else { return };
-            let request = proto::ExecRequest { argv: probe.argv.clone(), env, cwd: Some(cwd), user, tty: None, caps, keep: false };
-            let passed = client::exec(&sandbox, &request, None, Some(probe.timeout), |_, _| {}) == Ok(0);
-            let mut inner = self.inner.lock().unwrap();
-            let Some(c) = inner.containers.get_mut(&id).filter(|c| this_run(c)) else { return };
-            let before = c.health.clone();
-            if passed {
-                (c.health, c.failing) = ("healthy".into(), 0);
-            } else if !early {
-                c.failing += 1;
-                if c.failing >= probe.retries {
-                    c.health = "unhealthy".into();
+        std::thread::spawn(move || {
+            loop {
+                let starting = self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| c.health == "starting");
+                let early = starting && started.elapsed().is_ok_and(|run| run < probe.start_period);
+                std::thread::sleep(if early { probe.start_interval.min(probe.interval) } else { probe.interval });
+                let this_run = |c: &Container| c.status == Status::Running && c.started == Some(started);
+                // A paused container cannot answer, nor is a sleeping one woken
+                // to: its health stays as it was.
+                if self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .containers
+                    .get(&id)
+                    .is_some_and(|c| this_run(c) && (c.paused || c.sandbox.as_deref().is_some_and(asleep)))
+                {
+                    continue;
                 }
-            }
-            if c.health != before {
-                let action = format!("health_status: {}", c.health);
-                let inner = &mut *inner;
-                emit(&mut inner.events, &action, &inner.containers[&id]);
-                self.changed.notify_all();
+                let found = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.containers.get(&id).filter(|c| this_run(c)).and_then(|c| {
+                        let (_, env, cwd) = process_of(c);
+                        Some((c.sandbox.clone()?, env, cwd, user_of(c), caps_of(c)))
+                    })
+                };
+                let Some((sandbox, env, cwd, user, caps)) = found else { return };
+                let request = proto::ExecRequest {
+                    argv: probe.argv.clone(),
+                    env,
+                    cwd: Some(cwd),
+                    user,
+                    tty: None,
+                    caps,
+                    keep: false,
+                };
+                let passed = client::exec(&sandbox, &request, None, Some(probe.timeout), |_, _| {}) == Ok(0);
+                let mut inner = self.inner.lock().unwrap();
+                let Some(c) = inner.containers.get_mut(&id).filter(|c| this_run(c)) else { return };
+                let before = c.health.clone();
+                if passed {
+                    (c.health, c.failing) = ("healthy".into(), 0);
+                } else if !early {
+                    c.failing += 1;
+                    if c.failing >= probe.retries {
+                        c.health = "unhealthy".into();
+                    }
+                }
+                if c.health != before {
+                    let action = format!("health_status: {}", c.health);
+                    let inner = &mut *inner;
+                    emit(&mut inner.events, &action, &inner.containers[&id]);
+                    self.changed.notify_all();
+                }
             }
         });
     }
@@ -3371,7 +3789,9 @@ impl Api {
                     if !gateway.is_empty() {
                         own.push_str(&format!("{gateway} host.docker.internal gateway.docker.internal\n"));
                     }
-                    for entry in c.body["HostConfig"]["ExtraHosts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    for entry in
+                        c.body["HostConfig"]["ExtraHosts"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                    {
                         let Some((name, address)) = entry.split_once([':', '=']) else { continue };
                         let address = if address == "host-gateway" { gateway } else { address };
                         let plain = |word: &str| !word.is_empty() && !word.contains(char::is_whitespace);
@@ -3418,7 +3838,11 @@ impl Api {
             let inner = self.inner.lock().unwrap();
             let id = inner.resolve(key).ok_or(not_found(key))?;
             let c = &inner.containers[&id];
-            let sandbox = c.sandbox.clone().filter(|_| c.status == Status::Running).ok_or((409, format!("Container {id} is not running")))?;
+            let sandbox = c
+                .sandbox
+                .clone()
+                .filter(|_| c.status == Status::Running)
+                .ok_or((409, format!("Container {id} is not running")))?;
             if c.paused == on {
                 return Err((409, format!("Container {id} is {}", if on { "already paused" } else { "not paused" })));
             }
@@ -3427,7 +3851,8 @@ impl Api {
         match sandbox.contains('@') {
             // A container in a stack's VM: its processes stop, not the VM.
             true => client::control(&sandbox, if on { "pause" } else { "unpause" }).map(drop),
-            false => daemon::handle(&self.daemon, &json!({ "op": if on { "pause" } else { "resume" }, "id": sandbox })).map(drop),
+            false => daemon::handle(&self.daemon, &json!({ "op": if on { "pause" } else { "resume" }, "id": sandbox }))
+                .map(drop),
         }
         .map_err(|e| (500, e))?;
         let mut inner = self.inner.lock().unwrap();
@@ -3460,14 +3885,14 @@ impl Api {
         // A kill is answered once the container has exited, as Docker does.
         // It must work even when the guest no longer answers: after a
         // moment, the VM itself goes.
-        if let (libc::SIGKILL, Some(sandbox)) = (signal, sandbox) {
-            if !self.wait_exit(&id, Some(Duration::from_secs(3))) {
-                match sandbox.split_once('@') {
-                    Some((vm, cell)) => drop(client::control(vm, &format!("cell-stop {cell}"))),
-                    None => drop(daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }))),
-                }
-                self.wait_exit(&id, Some(Duration::from_secs(5)));
+        if let (libc::SIGKILL, Some(sandbox)) = (signal, sandbox)
+            && !self.wait_exit(&id, Some(Duration::from_secs(3)))
+        {
+            match sandbox.split_once('@') {
+                Some((vm, cell)) => drop(client::control(vm, &format!("cell-stop {cell}"))),
+                None => drop(daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": sandbox }))),
             }
+            self.wait_exit(&id, Some(Duration::from_secs(5)));
         }
         Ok((204, Value::Null))
     }
@@ -3519,7 +3944,12 @@ impl Api {
         let running = self.inner.lock().unwrap().containers.get(&id).is_some_and(|c| c.status == Status::Running);
         if running {
             if !force {
-                return Err((409, format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
+                return Err((
+                    409,
+                    format!(
+                        "cannot remove container \"{key}\": container is running: stop the container before removing or force remove"
+                    ),
+                ));
             }
             self.signal(&id, libc::SIGKILL).ok();
             self.wait_exit(&id, Some(Duration::from_secs(10)));
@@ -3619,10 +4049,13 @@ fn usage(report: &str) -> Value {
             ("mem", 3) => memory.copy_from_slice(&n),
             ("pids", 1) => pids = n[0],
             ("held", 1) => held = Some(n[0]),
-            ("net", 8) => drop(networks.insert(name.to_string(), json!({
-                "rx_bytes": n[0], "rx_packets": n[1], "rx_errors": n[2], "rx_dropped": n[3],
-                "tx_bytes": n[4], "tx_packets": n[5], "tx_errors": n[6], "tx_dropped": n[7],
-            }))),
+            ("net", 8) => drop(networks.insert(
+                name.to_string(),
+                json!({
+                    "rx_bytes": n[0], "rx_packets": n[1], "rx_errors": n[2], "rx_dropped": n[3],
+                    "tx_bytes": n[4], "tx_packets": n[5], "tx_errors": n[6], "tx_dropped": n[7],
+                }),
+            )),
             ("disk", 4) => {
                 disks.push(json!({ "major": n[0], "minor": n[1], "op": "read", "value": n[2] }));
                 disks.push(json!({ "major": n[0], "minor": n[1], "op": "write", "value": n[3] }));
@@ -3711,7 +4144,11 @@ fn remote_volume(remote: &Remote, sandbox: &str) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let mut join = std::process::Command::new(std::env::current_exe().map_err(|e| why(e.to_string()))?);
     // The home in its arguments says, in a process list, whose it is.
-    join.arg("pipe").arg(format!("home={}", crate::paths::home().display())).stdin(OwnedFd::from(mounting)).stdout(OwnedFd::from(serving)).stderr(std::process::Stdio::null());
+    join.arg("pipe")
+        .arg(format!("home={}", crate::paths::home().display()))
+        .stdin(OwnedFd::from(mounting))
+        .stdout(OwnedFd::from(serving))
+        .stderr(std::process::Stdio::null());
     unsafe {
         join.pre_exec(|| {
             libc::setsid();
@@ -3732,12 +4169,19 @@ fn volume(name: &str) -> Option<Value> {
     if !paths::is_safe_name(name) || !dir.is_dir() {
         return None;
     }
-    let meta: Value = std::fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
+    let meta: Value =
+        std::fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
     let created = dir.metadata().and_then(|m| m.created()).unwrap_or(UNIX_EPOCH);
     // What its files take on the Mac's disk, which is what they hold: the
     // volume's disk is as large as it may ever grow, but mostly holes.
     use std::os::unix::fs::MetadataExt;
-    let size: u64 = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.blocks() * 512).sum();
+    let size: u64 = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.blocks() * 512)
+        .sum();
     Some(json!({
         "Name": name, "Driver": "local", "Mountpoint": dir, "Scope": "local",
         "Labels": meta["Labels"].as_object().cloned().unwrap_or_default(), "Options": null, "CreatedAt": rfc3339(created),
@@ -3778,7 +4222,11 @@ impl Api {
     }
 
     fn network(&self, key: &str) -> Option<Value> {
-        self.networks(&json!({})).into_iter().find(|n| n["Name"] == key || n["Id"] == key || n["Id"].as_str().is_some_and(|id| key.len() >= 12 && id.starts_with(key)))
+        self.networks(&json!({})).into_iter().find(|n| {
+            n["Name"] == key
+                || n["Id"] == key
+                || n["Id"].as_str().is_some_and(|id| key.len() >= 12 && id.starts_with(key))
+        })
     }
 }
 
@@ -3833,10 +4281,8 @@ fn read_request(reader: &mut BufReader<UnixStream>) -> Option<Request> {
         .map(|p| p.split_once('=').unwrap_or((p, "")))
         .map(|(k, v)| (percent_decode(k), percent_decode(v)))
         .collect();
-    let headers = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect();
+    let headers =
+        lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
     Some(Request { peer: None, method, path: percent_decode(path), query, headers, head })
 }
 
@@ -3917,7 +4363,9 @@ fn respond_stream(mut out: &UnixStream, upgrade: bool, content_type: &str) -> bo
     let head = if upgrade {
         format!("HTTP/1.1 101 UPGRADED\r\nContent-Type: {content_type}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
     } else {
-        format!("HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n")
+        format!(
+            "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n"
+        )
     };
     out.write_all(head.as_bytes()).is_ok()
 }
@@ -3986,14 +4434,16 @@ impl Api {
             Ok(id) => id,
             Err(e) => return fail(reader.get_ref(), e),
         };
-        if req.method == "POST" && req.path.trim_matches('/') == "build" {
-            if let Some(origin) = req.origin() {
-                record_build(&origin, build_tags(req));
-            }
+        if req.method == "POST"
+            && req.path.trim_matches('/') == "build"
+            && let Some(origin) = req.origin()
+        {
+            record_build(&origin, build_tags(req));
         }
         // BuildKit's builds go over gRPC, tags and all; which images it
         // tagged meanwhile, the engine's events say afterwards.
-        let kit = (req.method == "POST" && req.path.trim_matches('/') == "grpc").then(|| (req.origin(), SystemTime::now()));
+        let kit =
+            (req.method == "POST" && req.path.trim_matches('/') == "grpc").then(|| (req.origin(), SystemTime::now()));
         // Anything that is not a plain read may add, change or remove images.
         if req.method != "GET" && req.method != "HEAD" {
             self.inner.lock().unwrap().refs.clear();
@@ -4062,7 +4512,11 @@ impl Api {
                 }
                 let session = {
                     let inner = api.inner.lock().unwrap();
-                    inner.containers.get(&id).filter(|c| c.status == Status::Running).and_then(|c| c.session.as_ref()?.try_clone().ok())
+                    inner
+                        .containers
+                        .get(&id)
+                        .filter(|c| c.status == Status::Running)
+                        .and_then(|c| c.session.as_ref()?.try_clone().ok())
                 };
                 let Some(mut session) = session else { return };
                 let mut buf = vec![0u8; 32 * 1024];
@@ -4137,7 +4591,11 @@ impl Api {
         }
         if detach {
             respond(reader.get_ref(), 200, "application/json", b"", false);
-        } else if !respond_stream(reader.get_ref(), req.header("Upgrade").is_some(), "application/vnd.docker.raw-stream") {
+        } else if !respond_stream(
+            reader.get_ref(),
+            req.header("Upgrade").is_some(),
+            "application/vnd.docker.raw-stream",
+        ) {
             return Done::Closed;
         }
         let (input, stop) = Input::new(reader);
@@ -4177,12 +4635,18 @@ impl Api {
     /// `docker stats`: what a container's VM is using, once or every second
     /// until the client leaves or the container is removed. A container
     /// that is not running reports zeros.
-    fn stats(&self, id: &str, query: &HashMap<String, String>, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+    fn stats(
+        &self,
+        id: &str,
+        query: &HashMap<String, String>,
+        reader: BufReader<UnixStream>,
+    ) -> (Done, Option<BufReader<UnixStream>>) {
         self.measure(query, reader, || {
             let inner = self.inner.lock().unwrap();
             let c = inner.containers.get(id)?;
             // A sleeping stack is not woken to be measured.
-            let sandbox = c.sandbox.clone().filter(|target| c.status == Status::Running && !c.paused && !asleep(target));
+            let sandbox =
+                c.sandbox.clone().filter(|target| c.status == Status::Running && !c.paused && !asleep(target));
             Some((json!({ "id": id, "name": format!("/{}", c.name) }), sandbox))
         })
     }
@@ -4191,7 +4655,12 @@ impl Api {
     /// the form of a container's stats, with what sets it apart: `Asleep`,
     /// `Vm`, and `Cells`, the containers that share it (a stack's container
     /// may have a VM of its own, which these figures leave out).
-    fn stack_stats(&self, project: &str, query: &HashMap<String, String>, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+    fn stack_stats(
+        &self,
+        project: &str,
+        query: &HashMap<String, String>,
+        reader: BufReader<UnixStream>,
+    ) -> (Done, Option<BufReader<UnixStream>>) {
         self.measure(query, reader, || {
             let inner = self.inner.lock().unwrap();
             let pod = inner.pods.get(project).filter(|pod| !pod.vm.is_empty())?;
@@ -4224,7 +4693,9 @@ impl Api {
         let mut before: Option<(Value, String)> = None;
         let mut sample = || -> Option<Value> {
             let (extra, sandbox) = target()?;
-            let used = sandbox.and_then(|sandbox| client::control_reply(&sandbox, "stats").ok()).map(|reply| String::from_utf8_lossy(&reply).into_owned());
+            let used = sandbox
+                .and_then(|sandbox| client::control_reply(&sandbox, "stats").ok())
+                .map(|reply| String::from_utf8_lossy(&reply).into_owned());
             let mut now = usage(used.as_deref().unwrap_or(""));
             let read = rfc3339(SystemTime::now());
             let (cpu, at) = before.take().unwrap_or((usage("")["cpu_stats"].clone(), "0001-01-01T00:00:00Z".into()));
@@ -4272,7 +4743,10 @@ impl Api {
             if c.paused {
                 return Err((409, format!("container {key} is paused")));
             }
-            c.sandbox.clone().filter(|_| c.status == Status::Running).ok_or((409, format!("container {key} is not running")))?
+            c.sandbox
+                .clone()
+                .filter(|_| c.status == Status::Running)
+                .ok_or((409, format!("container {key} is not running")))?
         };
         let listed = client::control_reply(&sandbox, "top").map_err(|e| (500, e))?;
         let rows: Vec<Value> = String::from_utf8_lossy(&listed)
@@ -4331,7 +4805,9 @@ impl Api {
         // One that never ran gets its root disk now, as a start would.
         let disk = container_dir(id).join("rootfs.img");
         if !disk.exists() {
-            self.rootfs(&image_id, &arch, &image).and_then(|image_disk| daemon::clone_file(&image_disk, &disk)).map_err(|e| done((500, e)))?;
+            self.rootfs(&image_id, &arch, &image)
+                .and_then(|image_disk| daemon::clone_file(&image_disk, &disk))
+                .map_err(|e| done((500, e)))?;
         }
         let copy = disk.with_extension("cp");
         let _ = std::fs::remove_file(&copy);
@@ -4351,7 +4827,12 @@ impl Api {
     /// as a tar archive (GET), or unpack one into a folder (PUT). The
     /// archive is made and unpacked by the container's own `tar`, run as
     /// root, so an image without one cannot be copied to or from.
-    fn archive(&self, req: &Request, key: &str, mut reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+    fn archive(
+        &self,
+        req: &Request,
+        key: &str,
+        mut reader: BufReader<UnixStream>,
+    ) -> (Done, Option<BufReader<UnixStream>>) {
         self.touch(key);
         let fail = |status: u16, why: String, reader| (Done::Reply(status, json!({ "message": why })), Some(reader));
         let path = req.query.get("path").cloned().unwrap_or_default();
@@ -4372,7 +4853,13 @@ impl Api {
         };
         let (id, running, caps) = match found {
             None => return fail(404, format!("No such container: {key}"), reader),
-            Some((_, _, true, _)) => return fail(409, format!("Container {key} is paused, unpause the container before copying files"), reader),
+            Some((_, _, true, _)) => {
+                return fail(
+                    409,
+                    format!("Container {key} is paused, unpause the container before copying files"),
+                    reader,
+                );
+            }
             Some((id, running, false, caps)) => (id, running, caps),
         };
         if !path.starts_with('/') || path.contains('\n') {
@@ -4386,31 +4873,55 @@ impl Api {
             None => match API.get().unwrap().visit(&id) {
                 Ok(Some(found)) => visit.insert(found).sandbox.clone(),
                 // It started meanwhile: the copy goes to it as it runs.
-                Ok(None) => match self.inner.lock().unwrap().containers.get(&id).and_then(|c| c.sandbox.clone().filter(|_| c.status == Status::Running && !c.paused)) {
+                Ok(None) => match self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .containers
+                    .get(&id)
+                    .and_then(|c| c.sandbox.clone().filter(|_| c.status == Status::Running && !c.paused))
+                {
                     Some(sandbox) => sandbox,
-                    None => return fail(409, format!("Container {key} changed state during the copy; try again"), reader),
+                    None => {
+                        return fail(409, format!("Container {key} changed state during the copy; try again"), reader);
+                    }
                 },
                 Err((status, why)) => return fail(status, why, reader),
             },
         };
-        let stat = |path: &str| client::control_reply(&sandbox, &format!("stat\n{path}")).map(|reply| String::from_utf8_lossy(&reply).into_owned());
+        let stat = |path: &str| {
+            client::control_reply(&sandbox, &format!("stat\n{path}"))
+                .map(|reply| String::from_utf8_lossy(&reply).into_owned())
+        };
         let described = match stat(&path) {
             Ok(text) if !text.is_empty() => text,
             Ok(_) => return fail(404, format!("Could not find the file {path} in container {key}"), reader),
             Err(e) => return fail(500, e, reader),
         };
-        if !["/bin/tar", "/usr/bin/tar", "/usr/local/bin/tar", "/sbin/tar"].iter().any(|tar| stat(tar).is_ok_and(|t| !t.is_empty())) {
-            return fail(501, "this container's image has no tar program, which Portal needs to copy files".into(), reader);
+        if !["/bin/tar", "/usr/bin/tar", "/usr/local/bin/tar", "/sbin/tar"]
+            .iter()
+            .any(|tar| stat(tar).is_ok_and(|t| !t.is_empty()))
+        {
+            return fail(
+                501,
+                "this container's image has no tar program, which Portal needs to copy files".into(),
+                reader,
+            );
         }
         let run = |argv: &[&str], input: Option<Vec<u8>>, mut output: &UnixStream| {
             // The container's own tar, with no more rights than the container has.
-            let request = proto::ExecRequest { argv: argv.iter().map(|word| word.to_string()).collect(), caps, ..Default::default() };
+            let request = proto::ExecRequest {
+                argv: argv.iter().map(|word| word.to_string()).collect(),
+                caps,
+                ..Default::default()
+            };
             let input = input.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Box<dyn Read + Send>);
             let mut errors = Vec::new();
-            let code = client::exec(&sandbox, &request, input, Some(Duration::from_secs(600)), |kind, data| match kind {
-                proto::STDOUT => drop(output.write_all(data)),
-                _ => errors.extend_from_slice(&data[..data.len().min(4096usize.saturating_sub(errors.len()))]),
-            });
+            let code =
+                client::exec(&sandbox, &request, input, Some(Duration::from_secs(600)), |kind, data| match kind {
+                    proto::STDOUT => drop(output.write_all(data)),
+                    _ => errors.extend_from_slice(&data[..data.len().min(4096usize.saturating_sub(errors.len()))]),
+                });
             (code, String::from_utf8_lossy(&errors).trim().to_string())
         };
         if req.method == "PUT" {
@@ -4464,35 +4975,47 @@ impl Api {
         (Done::Closed, None)
     }
 
-    fn route(self: &Arc<Self>, req: &Request, body: Value, reader: BufReader<UnixStream>) -> (Done, Option<BufReader<UnixStream>>) {
+    fn route(
+        self: &Arc<Self>,
+        req: &Request,
+        body: Value,
+        reader: BufReader<UnixStream>,
+    ) -> (Done, Option<BufReader<UnixStream>>) {
         let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
         let method = req.method.as_str();
-        let filters = || -> Value { req.query.get("filters").and_then(|f| serde_json::from_str(f).ok()).unwrap_or(json!({})) };
+        let filters =
+            || -> Value { req.query.get("filters").and_then(|f| serde_json::from_str(f).ok()).unwrap_or(json!({})) };
         let resolve = |key: &str| self.inner.lock().unwrap().resolve(key).ok_or(not_found(key));
         let reply: Reply = match (method, &segments[..]) {
             ("GET" | "HEAD", ["_ping"]) => {
                 respond(reader.get_ref(), 200, "text/plain; charset=utf-8", b"OK", method == "HEAD");
                 return (Done::Reply(0, Value::Null), Some(reader));
             }
-            ("GET", ["version"]) => Ok((200, json!({
-                "Platform": { "Name": "Portal" }, "Version": "29.0.0", "ApiVersion": API_VERSION, "MinAPIVersion": "1.24",
-                "Os": "linux", "Arch": "arm64", "KernelVersion": "6.18", "GoVersion": "none", "GitCommit": "portal",
-                "Components": [{ "Name": "Engine", "Version": "29.0.0", "Details": { "ApiVersion": API_VERSION, "MinAPIVersion": "1.24", "Os": "linux", "Arch": "arm64" } }],
-            }))),
+            ("GET", ["version"]) => Ok((
+                200,
+                json!({
+                    "Platform": { "Name": "Portal" }, "Version": "29.0.0", "ApiVersion": API_VERSION, "MinAPIVersion": "1.24",
+                    "Os": "linux", "Arch": "arm64", "KernelVersion": "6.18", "GoVersion": "none", "GitCommit": "portal",
+                    "Components": [{ "Name": "Engine", "Version": "29.0.0", "Details": { "ApiVersion": API_VERSION, "MinAPIVersion": "1.24", "Os": "linux", "Arch": "arm64" } }],
+                }),
+            )),
             ("GET", ["info"]) => {
                 let inner = self.inner.lock().unwrap();
                 let running = inner.containers.values().filter(|c| c.status == Status::Running).count();
-                Ok((200, json!({
-                    "ID": "portal", "Name": "portal", "Containers": inner.containers.len(), "ContainersRunning": running,
-                    "ContainersPaused": inner.containers.values().filter(|c| c.paused).count(), "ContainersStopped": inner.containers.len() - running, "Images": 0,
-                    "Driver": "portal-vm", "DriverStatus": [["Isolation", "one VM per container"]],
-                    "OperatingSystem": "Portal", "OSType": "linux", "Architecture": "aarch64", "KernelVersion": "6.18",
-                    "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": 0,
-                    "ServerVersion": "29.0.0", "CgroupDriver": "none", "CgroupVersion": "2", "DockerRootDir": paths::home(),
-                    "Plugins": { "Volume": ["local"], "Network": ["bridge", "host", "null"], "Log": ["json-file"] },
-                    "SecurityOptions": [], "Runtimes": {}, "DefaultRuntime": "portal-vm", "Swarm": { "LocalNodeState": "inactive" },
-                    "IndexServerAddress": "https://index.docker.io/v1/", "RegistryConfig": { "IndexConfigs": {} }, "Warnings": [],
-                })))
+                Ok((
+                    200,
+                    json!({
+                        "ID": "portal", "Name": "portal", "Containers": inner.containers.len(), "ContainersRunning": running,
+                        "ContainersPaused": inner.containers.values().filter(|c| c.paused).count(), "ContainersStopped": inner.containers.len() - running, "Images": 0,
+                        "Driver": "portal-vm", "DriverStatus": [["Isolation", "one VM per container"]],
+                        "OperatingSystem": "Portal", "OSType": "linux", "Architecture": "aarch64", "KernelVersion": "6.18",
+                        "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()), "MemTotal": 0,
+                        "ServerVersion": "29.0.0", "CgroupDriver": "none", "CgroupVersion": "2", "DockerRootDir": paths::home(),
+                        "Plugins": { "Volume": ["local"], "Network": ["bridge", "host", "null"], "Log": ["json-file"] },
+                        "SecurityOptions": [], "Runtimes": {}, "DefaultRuntime": "portal-vm", "Swarm": { "LocalNodeState": "inactive" },
+                        "IndexServerAddress": "https://index.docker.io/v1/", "RegistryConfig": { "IndexConfigs": {} }, "Warnings": [],
+                    }),
+                ))
             }
             ("GET", ["events"]) => return (self.events(reader), None),
             // Portal's own: the stacks' VMs, and sleep on demand.
@@ -4524,14 +5047,19 @@ impl Api {
                     return Ok((200, json!(self.clean(images))));
                 }
                 let (steps, checked) = self.cleanup_plan(images);
-                Ok((200, json!({ "Steps": steps.iter().map(rules::Step::to_json).collect::<Vec<_>>(), "ImagesChecked": checked })))
+                Ok((
+                    200,
+                    json!({ "Steps": steps.iter().map(rules::Step::to_json).collect::<Vec<_>>(), "ImagesChecked": checked }),
+                ))
             })(),
             ("GET", ["portal", "cleanup", "log"]) => Ok((200, cleanup_log(200))),
             ("GET", ["portal", "stacks", project, "stats"]) => return self.stack_stats(project, &req.query, reader),
             ("GET", ["portal", "settings"]) => Ok((200, self.settings_view())),
             ("PUT", ["portal", "settings"]) => self.change_settings(None, &body),
             ("PUT", ["portal", "stacks", project, "settings"]) => self.change_settings(Some(project), &body),
-            ("POST", ["portal", "stacks", project, "restart"]) => self.restart_stack(project).map(|()| (204, Value::Null)),
+            ("POST", ["portal", "stacks", project, "restart"]) => {
+                self.restart_stack(project).map(|()| (204, Value::Null))
+            }
             ("POST", ["portal", "stacks", project, op @ ("sleep" | "wake")]) => {
                 let done = if *op == "sleep" { self.sleep_stack(project) } else { self.wake_stack(project) };
                 done.map(|()| (204, Value::Null)).map_err(|e| (404, e))
@@ -4541,7 +5069,9 @@ impl Api {
             ("GET", ["containers", "json"]) => self.list(&req.query),
             // A filter this does not know is refused, never ignored: ignoring
             // one would delete containers the caller meant to keep.
-            ("POST", ["containers", "prune"]) if filters().as_object().is_some_and(|f| f.keys().any(|key| key != "label")) => {
+            ("POST", ["containers", "prune"])
+                if filters().as_object().is_some_and(|f| f.keys().any(|key| key != "label")) =>
+            {
                 Err((400, "Portal prunes containers by label only; other filters are not supported".into()))
             }
             ("POST", ["containers", "prune"]) => {
@@ -4551,11 +5081,15 @@ impl Api {
                     inner
                         .containers
                         .values()
-                        .filter(|c| c.status != Status::Running && passes(&wanted, |_, value| label_matches(&Value::Object(labels(c)), value)))
+                        .filter(|c| {
+                            c.status != Status::Running
+                                && passes(&wanted, |_, value| label_matches(&Value::Object(labels(c)), value))
+                        })
                         .map(|c| c.id.clone())
                         .collect()
                 };
-                let deleted: Vec<&String> = stopped.iter().filter(|id| self.remove(id, &HashMap::new()).is_ok()).collect();
+                let deleted: Vec<&String> =
+                    stopped.iter().filter(|id| self.remove(id, &HashMap::new()).is_ok()).collect();
                 Ok((200, json!({ "ContainersDeleted": deleted, "SpaceReclaimed": 0 })))
             }
             ("GET", ["containers", key, "json"]) => resolve(key).map(|id| {
@@ -4605,12 +5139,17 @@ impl Api {
                 let session = {
                     let inner = self.inner.lock().unwrap();
                     match *kind {
-                        "exec" => inner.execs.get(*key).and_then(|e| e.session.as_ref()).and_then(|s| s.try_clone().ok()),
-                        _ => inner.resolve(key).and_then(|id| inner.containers[&id].session.as_ref().and_then(|s| s.try_clone().ok())),
+                        "exec" => {
+                            inner.execs.get(*key).and_then(|e| e.session.as_ref()).and_then(|s| s.try_clone().ok())
+                        }
+                        _ => inner
+                            .resolve(key)
+                            .and_then(|id| inner.containers[&id].session.as_ref().and_then(|s| s.try_clone().ok())),
                     }
                 };
                 if let (Some(mut session), true) = (session, size("h") > 0 && size("w") > 0) {
-                    let _ = proto::write_frame(&mut session, proto::RESIZE, &proto::resize_payload(size("h"), size("w")));
+                    let _ =
+                        proto::write_frame(&mut session, proto::RESIZE, &proto::resize_payload(size("h"), size("w")));
                 }
                 Ok((200, Value::Null))
             }
@@ -4628,14 +5167,24 @@ impl Api {
                     };
                     let kinds = (flag("stdout"), flag("stderr"));
                     // `--tail N`: the last N lines; "all", or none given, is everything.
-                    let start = match req.query.get("tail").map(String::as_str).filter(|t| *t != "all").map(str::parse::<i64>) {
+                    let start = match req
+                        .query
+                        .get("tail")
+                        .map(String::as_str)
+                        .filter(|t| *t != "all")
+                        .map(str::parse::<i64>)
+                    {
                         Some(Ok(lines)) if lines >= 0 => log.tail(lines as usize, kinds),
                         _ => (0, 0),
                     };
                     // `-t`, `--since` and `--until` (the CLI sends times as
                     // seconds since 1970; 0 means none).
                     let time = |name: &str| req.query.get(name).and_then(|t| unix_nanos(t)).filter(|t| *t > 0);
-                    let window = Window { timestamps: flag("timestamps"), since: time("since").unwrap_or(0), until: time("until") };
+                    let window = Window {
+                        timestamps: flag("timestamps"),
+                        since: time("since").unwrap_or(0),
+                        until: time("until"),
+                    };
                     if respond_stream(reader.get_ref(), false, "application/vnd.docker.multiplexed-stream") {
                         log.stream_at(start, flag("follow"), tty, kinds, window, reader.get_ref());
                     }
@@ -4649,21 +5198,30 @@ impl Api {
             },
             ("GET", ["containers", key, "top"]) => self.top(key),
             ("POST", ["containers", key, action @ ("pause" | "unpause")]) => self.pause(key, *action == "pause"),
-            ("POST", ["containers", key, "exec"]) if resolve(key).is_ok_and(|id| self.inner.lock().unwrap().containers[&id].paused) => {
+            ("POST", ["containers", key, "exec"])
+                if resolve(key).is_ok_and(|id| self.inner.lock().unwrap().containers[&id].paused) =>
+            {
                 Err((409, format!("Container {key} is paused, unpause the container before exec")))
             }
             ("POST", ["containers", key, "exec"]) => resolve(key).map(|container| {
                 let id = random_hex(32);
-                self.inner.lock().unwrap().execs.insert(id.clone(), ExecState { container, body, running: false, exit_code: 0, session: None });
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .execs
+                    .insert(id.clone(), ExecState { container, body, running: false, exit_code: 0, session: None });
                 (201, json!({ "Id": id }))
             }),
             ("POST", ["exec", id, "start"]) => return (self.exec_start(id, &body, req, reader), None),
             ("GET", ["exec", id, "json"]) => match self.inner.lock().unwrap().execs.get(*id) {
-                Some(exec) => Ok((200, json!({
-                    "ID": id, "Running": exec.running, "ExitCode": exec.exit_code, "ContainerID": exec.container,
-                    "ProcessConfig": { "tty": exec.body["Tty"], "entrypoint": exec.body["Cmd"][0], "arguments": [] },
-                    "OpenStdin": exec.body["AttachStdin"], "OpenStdout": true, "OpenStderr": true, "Pid": 0,
-                }))),
+                Some(exec) => Ok((
+                    200,
+                    json!({
+                        "ID": id, "Running": exec.running, "ExitCode": exec.exit_code, "ContainerID": exec.container,
+                        "ProcessConfig": { "tty": exec.body["Tty"], "entrypoint": exec.body["Cmd"][0], "arguments": [] },
+                        "OpenStdin": exec.body["AttachStdin"], "OpenStdout": true, "OpenStderr": true, "Pid": 0,
+                    }),
+                )),
                 None => Err((404, format!("No such exec instance: {id}"))),
             },
 
@@ -4685,7 +5243,9 @@ impl Api {
                     // Every network is its own segment with its own range:
                     // the first one no other network has.
                     let range = |n: u8| format!("10.89.{n}.0/24");
-                    let free = (1..=255u8).find(|&n| inner.networks.values().all(|other| other["IPAM"]["Config"][0]["Subnet"] != range(n).as_str()));
+                    let free = (1..=255u8).find(|&n| {
+                        inner.networks.values().all(|other| other["IPAM"]["Config"][0]["Subnet"] != range(n).as_str())
+                    });
                     match free {
                         Some(n) => {
                             network["IPAM"]["Config"] = json!([{ "Subnet": range(n) }]);
@@ -4700,7 +5260,8 @@ impl Api {
             // Networks made by the user that no container is on.
             ("POST", ["networks", "prune"]) => {
                 let mut inner = self.inner.lock().unwrap();
-                let used: Vec<String> = inner.containers.values().flat_map(|c| networks_of(c).into_iter().map(|(name, _)| name)).collect();
+                let used: Vec<String> =
+                    inner.containers.values().flat_map(|c| networks_of(c).into_iter().map(|(name, _)| name)).collect();
                 let idle: Vec<(String, String)> = inner
                     .networks
                     .iter()
@@ -4713,13 +5274,23 @@ impl Api {
                 inner.save_networks();
                 Ok((200, json!({ "NetworksDeleted": idle.into_iter().map(|(_, name)| name).collect::<Vec<_>>() })))
             }
-            ("GET", ["networks", key]) => self.network(key).map(|n| (200, n)).ok_or((404, format!("network {key} not found"))),
+            ("GET", ["networks", key]) => {
+                self.network(key).map(|n| (200, n)).ok_or((404, format!("network {key} not found")))
+            }
             ("DELETE", ["networks", key]) => match self.network(key) {
                 Some(n) => {
                     let mut inner = self.inner.lock().unwrap();
-                    let on_it = |c: &Container| networks_of(c).keys().any(|name| n["Name"] == name.as_str() || n["Id"] == name.as_str());
+                    let on_it = |c: &Container| {
+                        networks_of(c).keys().any(|name| n["Name"] == name.as_str() || n["Id"] == name.as_str())
+                    };
                     if let Some(c) = inner.containers.values().find(|c| c.status == Status::Running && on_it(c)) {
-                        return (Done::Reply(409, json!({ "message": format!("network {key} is in use by container {}", c.name) })), Some(reader));
+                        return (
+                            Done::Reply(
+                                409,
+                                json!({ "message": format!("network {key} is in use by container {}", c.name) }),
+                            ),
+                            Some(reader),
+                        );
                     }
                     inner.networks.remove(n["Id"].as_str().unwrap_or(""));
                     inner.save_networks();
@@ -4765,7 +5336,8 @@ impl Api {
                     .flatten()
                     .filter_map(|e| volume(&e.file_name().to_string_lossy()))
                     .map(|mut v| {
-                        v["UsageData"]["RefCount"] = json!(used.iter().filter(|name| v["Name"] == name.as_str()).count());
+                        v["UsageData"]["RefCount"] =
+                            json!(used.iter().filter(|name| v["Name"] == name.as_str()).count());
                         v
                     })
                     .filter(|v| {
@@ -4789,7 +5361,11 @@ impl Api {
                             return Ok(());
                         }
                         let by = req.origin();
-                        std::fs::write(dir.join("meta.json"), json!({ "Labels": body["Labels"], "CreatedBy": by.as_ref().map(Origin::to_json) }).to_string())
+                        std::fs::write(
+                            dir.join("meta.json"),
+                            json!({ "Labels": body["Labels"], "CreatedBy": by.as_ref().map(Origin::to_json) })
+                                .to_string(),
+                        )
                     });
                     match made {
                         Ok(()) => Ok((201, volume(&name).unwrap_or(Value::Null))),
@@ -4800,13 +5376,16 @@ impl Api {
             // Volumes no container mounts: those Docker named itself, or
             // with the filter all=true the named ones too.
             ("POST", ["volumes", "prune"]) => {
-                let all = filters()["all"].as_array().is_some_and(|values| values.iter().any(|v| v == "true" || v == "1"));
+                let all =
+                    filters()["all"].as_array().is_some_and(|values| values.iter().any(|v| v == "true" || v == "1"));
                 let used: Vec<String> = self.inner.lock().unwrap().containers.values().flat_map(volumes_of).collect();
                 let (mut deleted, mut reclaimed) = (Vec::new(), 0);
                 for entry in std::fs::read_dir(paths::home().join("volumes")).into_iter().flatten().flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     let anonymous = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
-                    let Some(v) = volume(&name).filter(|_| (all || anonymous) && !used.contains(&name)) else { continue };
+                    let Some(v) = volume(&name).filter(|_| (all || anonymous) && !used.contains(&name)) else {
+                        continue;
+                    };
                     if std::fs::remove_dir_all(volume_dir(&name)).is_ok() {
                         reclaimed += v["UsageData"]["Size"].as_u64().unwrap_or(0);
                         deleted.push(name);
@@ -4814,21 +5393,34 @@ impl Api {
                 }
                 Ok((200, json!({ "VolumesDeleted": deleted, "SpaceReclaimed": reclaimed })))
             }
-            ("GET", ["volumes", name]) => volume(name).map(|v| (200, v)).ok_or((404, format!("get {name}: no such volume"))),
+            ("GET", ["volumes", name]) => {
+                volume(name).map(|v| (200, v)).ok_or((404, format!("get {name}: no such volume")))
+            }
             ("DELETE", ["volumes", name]) if !self.released(name) => {
                 Err((409, format!("remove {name}: volume is in use")))
             }
             ("DELETE", ["volumes", name]) => match volume(name) {
-                Some(_) => std::fs::remove_dir_all(volume_dir(name)).map(|()| (204, Value::Null)).map_err(|e| (500, e.to_string())),
+                Some(_) => std::fs::remove_dir_all(volume_dir(name))
+                    .map(|()| (204, Value::Null))
+                    .map_err(|e| (500, e.to_string())),
                 None => Err((404, format!("get {name}: no such volume"))),
             },
 
             // The image engine knows of no containers, so what is in use
             // is decided here: by its own lights every image is unused.
             ("POST", ["images", "prune"]) => self.prune_images(&filters()),
-            ("DELETE", ["images", reference @ ..]) if !req.query.get("force").is_some_and(|v| v == "1" || v == "true") && self.image_user(&reference.join("/")).is_some() => {
+            ("DELETE", ["images", reference @ ..])
+                if !req.query.get("force").is_some_and(|v| v == "1" || v == "true")
+                    && self.image_user(&reference.join("/")).is_some() =>
+            {
                 let reference = reference.join("/");
-                Err((409, format!("conflict: unable to remove {reference}: image is being used by container {}", self.image_user(&reference).unwrap_or_default())))
+                Err((
+                    409,
+                    format!(
+                        "conflict: unable to remove {reference}: image is being used by container {}",
+                        self.image_user(&reference).unwrap_or_default()
+                    ),
+                ))
             }
             ("GET" | "POST" | "DELETE" | "PUT", ["containers", ..]) | (_, ["exec", ..]) => {
                 Err((501, format!("{method} {} is not supported by Portal yet", req.path)))
@@ -4851,7 +5443,26 @@ fn connection(api: Arc<Api>, stream: UnixStream) {
         req.peer = peer;
         // Bodies of requests answered here are small JSON documents; anything
         // passed through is streamed, body and all, without being read.
-        let local = !matches!(req.path.trim_matches('/').split('/').next(), Some("images" | "build" | "session" | "grpc" | "auth" | "distribution" | "commit" | "system" | "plugins" | "swarm" | "nodes" | "services" | "tasks" | "secrets" | "configs"));
+        let local = !matches!(
+            req.path.trim_matches('/').split('/').next(),
+            Some(
+                "images"
+                    | "build"
+                    | "session"
+                    | "grpc"
+                    | "auth"
+                    | "distribution"
+                    | "commit"
+                    | "system"
+                    | "plugins"
+                    | "swarm"
+                    | "nodes"
+                    | "services"
+                    | "tasks"
+                    | "secrets"
+                    | "configs"
+            )
+        );
         let mut body = Value::Null;
         if local && !req.path.ends_with("/archive") {
             let length = req.header("Content-Length").and_then(|l| l.parse::<usize>().ok()).unwrap_or(0);
@@ -4910,22 +5521,26 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
             api.clone().watch_rules();
             // Stop the image engine once nothing has used it for a while.
             let idle = api.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(5));
-                let limit = std::env::var("PORTAL_ENGINE_IDLE").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
-                let due = {
-                    let engine = idle.engine.lock().unwrap();
-                    engine.id.is_some() && engine.users == 0 && engine.last_used.elapsed() > Duration::from_secs(limit)
-                };
-                if due {
-                    // Image rules want the engine: now, while it is still up.
-                    idle.clean(true);
-                    let still = {
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let limit = std::env::var("PORTAL_ENGINE_IDLE").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+                    let due = {
                         let engine = idle.engine.lock().unwrap();
-                        engine.id.is_some() && engine.users == 0
+                        engine.id.is_some()
+                            && engine.users == 0
+                            && engine.last_used.elapsed() > Duration::from_secs(limit)
                     };
-                    if still {
-                        idle.engine_stop();
+                    if due {
+                        // Image rules want the engine: now, while it is still up.
+                        idle.clean(true);
+                        let still = {
+                            let engine = idle.engine.lock().unwrap();
+                            engine.id.is_some() && engine.users == 0
+                        };
+                        if still {
+                            idle.engine_stop();
+                        }
                     }
                 }
             });
@@ -4975,7 +5590,12 @@ pub fn stop() -> Value {
     // served it a volume along.
     let kept: Vec<Attached> = api.inner.lock().unwrap().attached.drain().map(|(_, volume)| volume).collect();
     api.inner.lock().unwrap().save_volumes();
-    api.retire(kept.into_iter().filter(|volume| !volume.sandbox.is_empty()).map(|volume| (volume.sandbox, vec![volume.path])).collect());
+    api.retire(
+        kept.into_iter()
+            .filter(|volume| !volume.sandbox.is_empty())
+            .map(|volume| (volume.sandbox, vec![volume.path]))
+            .collect(),
+    );
     api.engine_stop();
     // End every open event stream, after the stops above have been reported
     // on it: a client following events (the desktop app, `docker events`)
@@ -5017,17 +5637,24 @@ impl Api {
                     let running = c.status == Status::Running;
                     // The run that started it last; a person starting it
                     // takes it over.
-                    let agent_gone = c.origin.as_ref().and_then(|o| o.agent.as_ref()).filter(|_| running).and_then(|agent| {
-                        let key = (agent.pid, agent.started);
-                        if origin::alive(agent) {
-                            gone.remove(&key);
-                            None
-                        } else {
-                            Some(gone.entry(key).or_insert_with(Instant::now).elapsed())
-                        }
-                    });
-                    let vm = c.sandbox.as_deref().map(client::vm_of).map(String::from).filter(|_| running && !c.ports.is_empty());
-                    let pod_used = inner.pods.values().find(|pod| vm.as_deref() == Some(pod.vm.as_str())).map(|pod| pod.last_used);
+                    let agent_gone =
+                        c.origin.as_ref().and_then(|o| o.agent.as_ref()).filter(|_| running).and_then(|agent| {
+                            let key = (agent.pid, agent.started);
+                            if origin::alive(agent) {
+                                gone.remove(&key);
+                                None
+                            } else {
+                                Some(gone.entry(key).or_insert_with(Instant::now).elapsed())
+                            }
+                        });
+                    let vm = c
+                        .sandbox
+                        .as_deref()
+                        .map(client::vm_of)
+                        .map(String::from)
+                        .filter(|_| running && !c.ports.is_empty());
+                    let pod_used =
+                        inner.pods.values().find(|pod| vm.as_deref() == Some(pod.vm.as_str())).map(|pod| pod.last_used);
                     let facts = rules::ContainerFacts {
                         id: c.id.clone(),
                         name: c.name.clone(),
@@ -5048,7 +5675,9 @@ impl Api {
         rows.into_iter()
             .map(|(mut facts, vm, pod_used)| {
                 if let Some(vm) = vm.filter(|_| with_idle) {
-                    let traffic = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm })).ok().and_then(|r| r["seconds"].as_u64());
+                    let traffic = daemon::handle(&self.daemon, &json!({ "op": "idle", "id": vm }))
+                        .ok()
+                        .and_then(|r| r["seconds"].as_u64());
                     facts.idle_for = traffic.map(|secs| {
                         let traffic = Duration::from_secs(secs);
                         pod_used.map_or(traffic, |used| traffic.min(used.elapsed()))
@@ -5062,9 +5691,7 @@ impl Api {
     /// The images and the build cache's size, when the engine is up (it is
     /// not started for this). Also forgets builds of tags that are gone.
     fn image_facts(&self) -> Option<(Vec<rules::ImageFacts>, Option<u64>)> {
-        if self.engine.lock().unwrap().id.is_none() {
-            return None;
-        }
+        self.engine.lock().unwrap().id.as_ref()?;
         let (status, body) = self.engine_request("GET", "/images/json").ok()?;
         let listed: Vec<Value> = serde_json::from_slice(&body).ok().filter(|_| status == 200)?;
         let used: Vec<String> = self.inner.lock().unwrap().containers.values().map(|c| c.image_id.clone()).collect();
@@ -5074,7 +5701,14 @@ impl Api {
         let mut tags_seen: Vec<String> = Vec::new();
         for image in listed {
             let id = image["Id"].as_str().unwrap_or("").to_string();
-            let tags: Vec<String> = image["RepoTags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|t| *t != "<none>:<none>").map(String::from).collect();
+            let tags: Vec<String> = image["RepoTags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|t| *t != "<none>:<none>")
+                .map(String::from)
+                .collect();
             tags_seen.extend(tags.iter().cloned());
             // The latest build that tagged it.
             let build = tags.iter().filter_map(|t| built.get(t)).max_by_key(|b| b["At"].as_u64().unwrap_or(0));
@@ -5102,7 +5736,9 @@ impl Api {
             .ok()
             .filter(|(status, _)| *status == 200)
             .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
-            .map(|df| df["BuildCache"].as_array().into_iter().flatten().filter_map(|entry| entry["Size"].as_u64()).sum());
+            .map(|df| {
+                df["BuildCache"].as_array().into_iter().flatten().filter_map(|entry| entry["Size"].as_u64()).sum()
+            });
         Some((images, cache))
     }
 
@@ -5121,7 +5757,8 @@ impl Api {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(v) = volume(&name) else { continue };
             let path = volume_dir(&name).join("meta.json");
-            let mut meta: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
+            let mut meta: Value =
+                std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
             if !meta.is_object() {
                 meta = json!({});
             }
@@ -5156,7 +5793,9 @@ impl Api {
     fn remove_unused_volume(&self, name: &str) -> Result<(), String> {
         // Held while removing: a container made meanwhile would want it.
         let inner = self.inner.lock().unwrap();
-        if inner.attached.contains_key(name) || inner.containers.values().any(|c| volumes_of(c).iter().any(|v| v == name)) {
+        if inner.attached.contains_key(name)
+            || inner.containers.values().any(|c| volumes_of(c).iter().any(|v| v == name))
+        {
             return Err("a container uses it now".into());
         }
         if volume(name).is_none() {
@@ -5171,7 +5810,8 @@ impl Api {
         let rules = self.rules();
         let with_idle = rules.rules.iter().any(|r| matches!(r.when, rules::When::Idle(_)));
         let containers = self.container_facts(with_idle);
-        let wants_images = rules.rules.iter().any(|r| matches!(r.target, rules::Target::Images(_) | rules::Target::BuildCache { .. }));
+        let wants_images =
+            rules.rules.iter().any(|r| matches!(r.target, rules::Target::Images(_) | rules::Target::BuildCache { .. }));
         // Kept current whether or not a volume rule is on, so turning one
         // on never acts on an old record.
         let volumes = self.volume_facts();
@@ -5195,7 +5835,7 @@ impl Api {
                 ("container", rules::Action::Stop) => self.stop(&step.id, &none).map(drop).map_err(|(_, e)| e),
                 ("container", rules::Action::Remove) => self.remove(&step.id, &none).map(drop).map_err(|(_, e)| e),
                 ("container", rules::Action::Sleep) => {
-                    let project = self.inner.lock().unwrap().containers.get(&step.id).and_then(stack_of).map(String::from);
+                    let project = self.inner.lock().unwrap().containers.get(&step.id).and_then(stack_of);
                     match project {
                         Some(project) if slept.contains(&project) => continue,
                         Some(project) => {
@@ -5218,7 +5858,9 @@ impl Api {
                     freed_images = true;
                     // keep-storage before API 1.48, reserved-space since.
                     let keep = &step.id;
-                    match self.engine_request("POST", &format!("/build/prune?keep-storage={keep}&reserved-space={keep}")) {
+                    match self
+                        .engine_request("POST", &format!("/build/prune?keep-storage={keep}&reserved-space={keep}"))
+                    {
                         Ok((200, _)) => Ok(()),
                         Ok((status, body)) => Err(format!("{status}: {}", String::from_utf8_lossy(&body).trim())),
                         Err(e) => Err(e),
@@ -5232,8 +5874,16 @@ impl Api {
                 Ok(()) => "done".to_string(),
                 Err(e) => format!("failed: {e}"),
             });
-            eprintln!("[rules] {} {} {}: {} ({})", step.action.name(), step.kind, step.what, entry["Result"].as_str().unwrap_or(""), step.why);
-            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(paths::home().join("cleanup.log")).ok();
+            eprintln!(
+                "[rules] {} {} {}: {} ({})",
+                step.action.name(),
+                step.kind,
+                step.what,
+                entry["Result"].as_str().unwrap_or(""),
+                step.why
+            );
+            let mut log =
+                std::fs::OpenOptions::new().create(true).append(true).open(paths::home().join("cleanup.log")).ok();
             if let Some(log) = log.as_mut() {
                 let _ = writeln!(log, "{entry}");
             }
@@ -5248,9 +5898,11 @@ impl Api {
     /// The rules for containers are checked every minute; for images, as
     /// the engine stops (see `serve`).
     fn watch_rules(self: Arc<Self>) {
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(60));
-            self.clean(false);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+                self.clean(false);
+            }
         });
     }
 }
@@ -5259,7 +5911,12 @@ impl Api {
 fn cleanup_log(n: usize) -> Value {
     let text = std::fs::read_to_string(paths::home().join("cleanup.log")).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
-    json!(lines[lines.len().saturating_sub(n)..].iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).collect::<Vec<_>>())
+    json!(
+        lines[lines.len().saturating_sub(n)..]
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>()
+    )
 }
 
 #[cfg(test)]
@@ -5268,12 +5925,14 @@ mod tests {
 
     #[test]
     fn only_namespaced_capabilities_share_a_vm() {
-        use super::{shareable, CAPABILITIES};
+        use super::{CAPABILITIES, shareable};
         let bit = |name: &str| 1u64 << CAPABILITIES.iter().position(|c| *c == name).unwrap();
         for name in ["CHOWN", "NET_RAW", "SETUID", "NET_ADMIN", "IPC_LOCK"] {
             assert_ne!(shareable() & bit(name), 0, "{name}");
         }
-        for name in ["SYS_ADMIN", "DAC_READ_SEARCH", "SYS_PTRACE", "SYS_MODULE", "SYS_NICE", "BPF", "CHECKPOINT_RESTORE"] {
+        for name in
+            ["SYS_ADMIN", "DAC_READ_SEARCH", "SYS_PTRACE", "SYS_MODULE", "SYS_NICE", "BPF", "CHECKPOINT_RESTORE"]
+        {
             assert_eq!(shareable() & bit(name), 0, "{name}");
         }
         // A capability past the known ones (CapAdd ALL) is never shareable.
@@ -5282,7 +5941,13 @@ mod tests {
 
     #[test]
     fn platforms() {
-        for (platform, arch) in [("linux/amd64", "amd64"), ("amd64", "amd64"), ("linux/x86_64", "amd64"), ("linux/arm64/v8", "arm64"), ("aarch64", "arm64")] {
+        for (platform, arch) in [
+            ("linux/amd64", "amd64"),
+            ("amd64", "amd64"),
+            ("linux/x86_64", "amd64"),
+            ("linux/arm64/v8", "arm64"),
+            ("aarch64", "arm64"),
+        ] {
             assert_eq!(arch_of(platform).as_deref(), Ok(arch), "{platform}");
         }
         for platform in ["linux/arm/v7", "linux/386", "linux/s390x", "windows/amd64"] {
@@ -5294,9 +5959,11 @@ mod tests {
     /// chunk, with a last line that has no newline yet counting as one.
     #[test]
     fn tail_counts_lines_across_chunks() {
-        use super::{proto, Log};
+        use super::{Log, proto};
         let log = Log::default();
-        for (kind, text) in [(proto::STDOUT, "a\nb"), (proto::STDOUT, "\nc\n"), (proto::STDERR, "x\n"), (proto::STDOUT, "d\ne")] {
+        for (kind, text) in
+            [(proto::STDOUT, "a\nb"), (proto::STDOUT, "\nc\n"), (proto::STDERR, "x\n"), (proto::STDOUT, "d\ne")]
+        {
             log.push(kind, text.as_bytes());
         }
         let shown = |lines: usize, kinds: (bool, bool)| {
@@ -5323,7 +5990,7 @@ mod tests {
     /// `-t`, `--since` and `--until`, and times kept in the file.
     #[test]
     fn times_are_kept_and_shown() {
-        use super::{proto, Log, Window};
+        use super::{Log, Window, proto};
         let log = Log::default();
         log.keep(proto::STDOUT, 1_000_000_000, b"a\nb");
         log.keep(proto::STDOUT, 2_000_000_000, b"c\n");
@@ -5335,7 +6002,10 @@ mod tests {
         };
         let t = |s: u64| format!("1970-01-01T00:00:0{s}.000000000Z");
         // A line that runs over two chunks takes the time of its start.
-        assert_eq!(shown(Window { timestamps: true, ..Window::default() }), format!("{} a\n{} bc\n{} x\n", t(1), t(1), t(3)));
+        assert_eq!(
+            shown(Window { timestamps: true, ..Window::default() }),
+            format!("{} a\n{} bc\n{} x\n", t(1), t(1), t(3))
+        );
         assert_eq!(shown(Window { since: 2_000_000_000, ..Window::default() }), "c\nx\n");
         assert_eq!(shown(Window { until: Some(2_000_000_000), ..Window::default() }), "a\nbc\n");
         assert_eq!(super::unix_nanos("2.5"), Some(2_500_000_000));

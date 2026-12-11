@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 use portal_proto::{self as proto, ExecRequest};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::client;
 
@@ -245,7 +245,9 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
                 return Err("image name must be lowercase letters, digits and dashes".into());
             }
-            if ["minimal", "kernel-alpine", "alpine", "docker", "containers", "podman"].contains(&name) || name.starts_with("portal") {
+            if ["minimal", "kernel-alpine", "alpine", "docker", "containers", "podman"].contains(&name)
+                || name.starts_with("portal")
+            {
                 return Err(format!("image name '{name}' is reserved"));
             }
             client::request(&json!({ "op": "snapshot", "id": owned(args)?, "name": name })).map(strip)
@@ -312,10 +314,10 @@ pub fn run() -> ! {
                 "error": { "code": -32700, "message": format!("parse error: {e}") }
             })),
         };
-        if let Some(reply) = reply {
-            if writeln!(stdout, "{reply}").and_then(|_| stdout.flush()).is_err() {
-                break;
-            }
+        if let Some(reply) = reply
+            && writeln!(stdout, "{reply}").and_then(|_| stdout.flush()).is_err()
+        {
+            break;
         }
     }
     std::process::exit(0);

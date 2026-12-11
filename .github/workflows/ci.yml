@@ -1,4 +1,5 @@
-# Every pull request, and every push to main: lint, unit tests, and a build
+# Every pull request, and every push to main: formatting and lint (any
+# clippy or Swift warning fails), unit tests, and a build
 # of everything that ships (the portal command, the guest agent, Portal.app).
 # The smoke suites need VMs, which GitHub's macOS runners cannot start: run
 # them on a Mac before asking for a merge (see the pull request template).
@@ -28,13 +29,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
+          components: clippy, rustfmt
           targets: aarch64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Clippy (reported, not enforced yet)
-        run: cargo clippy --release -p portal -p portal-proto
+      - name: Formatting and lint (scripts/lint.sh)
+        run: sh scripts/lint.sh
 
       - name: Unit tests
         run: cargo test --release -p portal -p portal-proto
@@ -42,8 +43,10 @@ jobs:
       - name: Guest agent (Linux arm64, static)
         run: cargo build --release -p portal-guest --target aarch64-unknown-linux-musl
 
-      - name: Portal.app
+      - name: Portal.app (Swift warnings are errors)
         run: sh scripts/mk-app.sh
+        env:
+          PORTAL_STRICT: 1
 
       - name: Smoke-check the build
         run: |

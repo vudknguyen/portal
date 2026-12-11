@@ -5,17 +5,15 @@
 use std::time::Instant;
 
 use block2::RcBlock;
-use objc2::rc::Retained;
 use objc2::AnyThread;
+use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSRunLoop, NSString, NSURL};
 use objc2_virtualization::{
-    VZBootLoader, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment,
-    VZDiskImageSynchronizationMode, VZEFIBootLoader, VZEFIVariableStore,
-    VZEFIVariableStoreInitializationOptions, VZEntropyDeviceConfiguration,
-    VZFileHandleSerialPortAttachment, VZNATNetworkDeviceAttachment,
-    VZNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZSerialPortAttachment,
-    VZSerialPortConfiguration, VZStorageDeviceAttachment, VZStorageDeviceConfiguration,
-    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZBootLoader, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment, VZDiskImageSynchronizationMode,
+    VZEFIBootLoader, VZEFIVariableStore, VZEFIVariableStoreInitializationOptions, VZEntropyDeviceConfiguration,
+    VZFileHandleSerialPortAttachment, VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment,
+    VZNetworkDeviceConfiguration, VZSerialPortAttachment, VZSerialPortConfiguration, VZStorageDeviceAttachment,
+    VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
     VZVirtioEntropyDeviceConfiguration, VZVirtioNetworkDeviceConfiguration, VZVirtualMachine,
     VZVirtualMachineConfiguration,
 };
@@ -44,10 +42,7 @@ unsafe fn block_device(path: &str, read_only: bool) -> Retained<VZStorageDeviceC
     .unwrap_or_else(|e| fail(path, &e));
     let attachment: &VZStorageDeviceAttachment = &attachment;
     Retained::into_super(unsafe {
-        VZVirtioBlockDeviceConfiguration::initWithAttachment(
-            VZVirtioBlockDeviceConfiguration::alloc(),
-            attachment,
-        )
+        VZVirtioBlockDeviceConfiguration::initWithAttachment(VZVirtioBlockDeviceConfiguration::alloc(), attachment)
     })
 }
 
@@ -73,12 +68,11 @@ pub unsafe fn config(
         let boot = VZEFIBootLoader::new();
         boot.setVariableStore(Some(&store));
 
-        let attachment =
-            VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
-                VZFileHandleSerialPortAttachment::alloc(),
-                None,
-                Some(&NSFileHandle::fileHandleWithStandardOutput()),
-            );
+        let attachment = VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
+            VZFileHandleSerialPortAttachment::alloc(),
+            None,
+            Some(&NSFileHandle::fileHandleWithStandardOutput()),
+        );
         let serial = VZVirtioConsoleDeviceSerialPortConfiguration::new();
         let attachment: &VZSerialPortAttachment = &attachment;
         serial.setAttachment(Some(attachment));
@@ -101,10 +95,7 @@ pub unsafe fn config(
         config.setSerialPorts(&NSArray::from_retained_slice(&[serial]));
         config.setNetworkDevices(&NSArray::from_retained_slice(&[net]));
         config.setEntropyDevices(&NSArray::from_retained_slice(&[entropy]));
-        config.setStorageDevices(&NSArray::from_retained_slice(&[
-            block_device(disk, false),
-            block_device(seed, true),
-        ]));
+        config.setStorageDevices(&NSArray::from_retained_slice(&[block_device(disk, false), block_device(seed, true)]));
         config
     }
 }

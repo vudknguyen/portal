@@ -5,21 +5,21 @@ use std::sync::mpsc::Sender;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_virtualization::{
-    VZBootLoader, VZDirectoryShare, VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare, VZDirectorySharingDeviceConfiguration, VZSharedDirectory,
-    VZSingleDirectoryShare, VZVirtioFileSystemDeviceConfiguration, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment,
-    VZDiskImageSynchronizationMode, VZEntropyDeviceConfiguration,
-    VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZMACAddress, VZNATNetworkDeviceAttachment,
-    VZNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZSerialPortAttachment,
-    VZSerialPortConfiguration, VZSocketDeviceConfiguration, VZStorageDeviceAttachment,
-    VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
-    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioNetworkDeviceConfiguration,
-    VZVirtioEntropyDeviceConfiguration, VZMemoryBalloonDeviceConfiguration,
-    VZVirtioTraditionalMemoryBalloonDevice, VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
-    VZVirtioSocketDeviceConfiguration, VZVirtioSocketListener, VZVirtioSocketListenerDelegate,
-    VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineDelegate,
+    VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration, VZDiskImageCachingMode,
+    VZDiskImageStorageDeviceAttachment, VZDiskImageSynchronizationMode, VZEntropyDeviceConfiguration,
+    VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader,
+    VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare, VZMACAddress, VZMemoryBalloonDeviceConfiguration,
+    VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZSerialPortAttachment,
+    VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare, VZSocketDeviceConfiguration,
+    VZStorageDeviceAttachment, VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
+    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
+    VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection,
+    VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration, VZVirtioSocketListener, VZVirtioSocketListenerDelegate,
+    VZVirtioTraditionalMemoryBalloonDevice, VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtualMachine,
+    VZVirtualMachineConfiguration, VZVirtualMachineDelegate,
 };
 
 /// Moves a main-thread-only object into closures that only touch it on the
@@ -79,7 +79,10 @@ define_class!(
         #[unsafe(method(virtualMachine:didStopWithError:))]
         fn stopped_with_error(&self, _vm: &VZVirtualMachine, error: &NSError) {
             eprintln!("[runner {}] VM stopped with an error: {}", std::process::id(), error.localizedDescription());
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("err VM stopped: {}\n", error.localizedDescription()).as_bytes());
+            let _ = std::io::Write::write_all(
+                &mut std::io::stdout(),
+                format!("err VM stopped: {}\n", error.localizedDescription()).as_bytes(),
+            );
             std::process::exit(1);
         }
     }
@@ -151,23 +154,17 @@ pub fn linux(
     memory: Option<Sender<RawFd>>,
 ) -> Result<LinuxVm, String> {
     unsafe {
-        let boot =
-            VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(spec.kernel));
+        let boot = VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(spec.kernel));
         boot.setInitialRamdiskURL(Some(&file_url(spec.initramfs)));
         // The dummy network driver, when built in, would otherwise give
         // every VM a `dummy0` device it never asked for.
         boot.setCommandLine(&NSString::from_str(&format!("console=hvc0 quiet dummy.numdummies=0 {}", spec.cmdline)));
 
-        let attachment =
-            VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
-                VZFileHandleSerialPortAttachment::alloc(),
-                None,
-                Some(&NSFileHandle::initWithFileDescriptor_closeOnDealloc(
-                    NSFileHandle::alloc(),
-                    spec.console,
-                    true,
-                )),
-            );
+        let attachment = VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
+            VZFileHandleSerialPortAttachment::alloc(),
+            None,
+            Some(&NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), spec.console, true)),
+        );
         let serial = VZVirtioConsoleDeviceSerialPortConfiguration::new();
         let attachment: &VZSerialPortAttachment = &attachment;
         serial.setAttachment(Some(attachment));
@@ -204,12 +201,11 @@ pub fn linux(
                 )
                 .map_err(|e| format!("{disk}: {}", e.localizedDescription()))?;
             let attachment: &VZStorageDeviceAttachment = &attachment;
-            let block: Retained<VZStorageDeviceConfiguration> = Retained::into_super(
-                VZVirtioBlockDeviceConfiguration::initWithAttachment(
+            let block: Retained<VZStorageDeviceConfiguration> =
+                Retained::into_super(VZVirtioBlockDeviceConfiguration::initWithAttachment(
                     VZVirtioBlockDeviceConfiguration::alloc(),
                     attachment,
-                ),
-            );
+                ));
             disks.push(block);
         }
         if !disks.is_empty() {
@@ -217,11 +213,8 @@ pub fn linux(
         }
         let mut shares = Vec::new();
         for (tag, host_path, read_only) in spec.shares {
-            let directory = VZSharedDirectory::initWithURL_readOnly(
-                VZSharedDirectory::alloc(),
-                &file_url(host_path),
-                *read_only,
-            );
+            let directory =
+                VZSharedDirectory::initWithURL_readOnly(VZSharedDirectory::alloc(), &file_url(host_path), *read_only);
             let share = VZSingleDirectoryShare::initWithDirectory(VZSingleDirectoryShare::alloc(), &directory);
             let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
                 VZVirtioFileSystemDeviceConfiguration::alloc(),
@@ -255,7 +248,9 @@ pub fn linux(
             let nat = VZNATNetworkDeviceAttachment::new();
             let nat: &VZNetworkDeviceAttachment = &nat;
             net.setAttachment(Some(nat));
-            if let Some(mac) = spec.mac.and_then(|mac| VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(mac))) {
+            if let Some(mac) =
+                spec.mac.and_then(|mac| VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(mac)))
+            {
                 net.setMACAddress(&mac);
             }
             nets.push(Retained::into_super(net));
@@ -275,9 +270,7 @@ pub fn linux(
             let nets: Vec<Retained<VZNetworkDeviceConfiguration>> = nets;
             config.setNetworkDevices(&NSArray::from_retained_slice(&nets));
         }
-        config
-            .validateWithError()
-            .map_err(|e| format!("invalid VM configuration: {}", e.localizedDescription()))?;
+        config.validateWithError().map_err(|e| format!("invalid VM configuration: {}", e.localizedDescription()))?;
 
         let vm = VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config);
         let stop: Retained<StopDelegate> = msg_send![StopDelegate::alloc(), init];
@@ -318,6 +311,15 @@ pub fn linux(
             socket.setSocketListener_forPort(&listener, portal_proto::PROXY_PORT);
             (listener, delegate)
         });
-        Ok(LinuxVm { balloon, _memory: memory, _proxy: proxy, vm, socket, _listener: listener, _delegate: delegate, _stop: stop })
+        Ok(LinuxVm {
+            balloon,
+            _memory: memory,
+            _proxy: proxy,
+            vm,
+            socket,
+            _listener: listener,
+            _delegate: delegate,
+            _stop: stop,
+        })
     }
 }
