@@ -2,3 +2,6 @@ target/
 assets/
 
 gui/.build/
+
+# Claude Code session files
+.claude/

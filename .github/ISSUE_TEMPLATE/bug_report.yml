@@ -1,0 +1,73 @@
+name: Bug report
+description: Something in Portal doesn't work as it should.
+title: "[Bug]: "
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please check the open issues first, and leave out anything private (tokens, internal host names) from logs.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands, compose file or clicks that show it. The smaller, the better.
+      placeholder: |
+        1. portal docker up
+        2. docker compose up -d
+        3. ...
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where
+      multiple: true
+      options:
+        - docker CLI / Docker API
+        - Docker Compose
+        - Kubernetes
+        - Podman
+        - Portal app (GUI)
+        - Networking / ports
+        - Volumes / file sharing
+        - Images / builds
+        - Clean-up rules
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Portal version
+      description: Output of `portal --version`, or the app's About box.
+      placeholder: portal 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      description: From  > About This Mac.
+      placeholder: macOS 26.2, MacBook Pro M3
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The end of ~/.portal/portald.log around the problem, and any error output.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Workarounds you found, whether it used to work, other tools running (Colima, Docker Desktop, OrbStack).
