@@ -7,7 +7,7 @@
 #
 # The build runs inside a Portal sandbox (a native Linux arm64 machine):
 #
-#   scripts/mk-kernel.sh          (needs: scripts/mk-image.sh alpine; ~10 min)
+#   scripts/mk-kernel.sh          (~10 min)
 #
 # Then scripts/mk-guest-assets.sh installs it as the stock kernel. The
 # container-engine images keep the full Alpine kernel, which has the
@@ -20,10 +20,8 @@ version=$(basename "$apk" | sed 's/linux-virt-\([0-9.]*\)-.*/\1/')
 out=assets/kernel
 mkdir -p "$out"
 
-id=$($P create --image alpine --net nat --cpus 8 --mem 8192)
-# KEEP=1 leaves the build sandbox running afterwards, for looking at failures.
-[ -n "$KEEP" ] || trap '$P destroy "$id"' EXIT
-echo "build sandbox: $id"
+. scripts/alpine-machine.sh
+alpine_machine --net nat --cpus 8 --mem 8192
 
 $P exec --timeout 600 "$id" apk add --no-cache build-base bc flex bison perl bash openssl-dev elfutils-dev linux-headers xz findutils diffutils
 $P exec --timeout 900 "$id" -- sh -c "mkdir -p /build && cd /build && wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz && tar -xf linux-$version.tar.xz && rm linux-$version.tar.xz && mv linux-$version linux"
