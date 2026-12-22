@@ -245,7 +245,7 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
                 return Err("image name must be lowercase letters, digits and dashes".into());
             }
-            if ["minimal", "kernel-alpine", "alpine", "docker", "containers", "podman"].contains(&name)
+            if ["minimal", "kernel-alpine", "docker", "containers", "podman"].contains(&name)
                 || name.starts_with("portal")
             {
                 return Err(format!("image name '{name}' is reserved"));
