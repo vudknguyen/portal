@@ -287,11 +287,23 @@ fn veth(pid: i32, outside: &str, within: &str, address: &str) -> Result<(), Stri
     ip_in(pid, &["link", "set", within, "up"])
 }
 
+/// A stack boots from the initramfs without a root disk, so the Alpine
+/// guest hasn't loaded the disk drivers. A volume can arrive before the
+/// first cell. Both paths need the drivers, but only once per VM.
+fn load_stack_modules() {
+    static MODULES: std::sync::Once = std::sync::Once::new();
+    MODULES.call_once(|| {
+        crate::load_group("disk");
+        crate::load_group("stack");
+    });
+}
+
 /// Once per VM: forwarding for the cells, out through eth0 only.
 fn prepare_vm(done: &mut bool) -> Result<(), String> {
     if *done {
         return Ok(());
     }
+    load_stack_modules();
     std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").map_err(|e| format!("ip_forward: {e}"))?;
     // Bridged frames must not meet the forwarding rules below, which are for
     // routed traffic: two cells on one Docker network talk over its bridge.
@@ -407,6 +419,7 @@ pub fn attach_volume(file: &str, path: &str) -> Result<(), String> {
     if !path.starts_with("/run/portal-vol/") || path.contains("..") {
         return Err(format!("bad volume path: {path}"));
     }
+    load_stack_modules();
     let (device, _open) = loop_attach(file)?;
     mount_disk(&device, path)?;
     // A freshly formatted disk has this one folder, which programs that

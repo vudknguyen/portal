@@ -83,7 +83,8 @@ services:
     command: sh -c "sleep 1; wget -q -O - http://web:8080/"
   loner:
     image: $img
-    command: sleep 300
+    command: sh -c "grep NoNewPrivs /proc/self/status > /tmp/nnp && exec sleep 300"
+    security_opt: ["no-new-privileges:true"]
     networks: [other]
   admin:
     image: $img
@@ -99,6 +100,9 @@ check "compose: published port reachable on localhost" "served-by-web" "$(curl -
 check "compose: a second up leaves running services alone" 0 "$(cd "$work" && docker compose up -d 2>&1 | grep -c Recreate)"
 # A stack's containers share one VM, each in a cell of its own.
 in_stack() { (cd "$work" && docker compose exec -T "$@" 2>/dev/null); }
+check "compose: no-new-privileges on the service" 1 "$(in_stack loner cut -f2 /tmp/nnp)"
+check "compose: no-new-privileges on exec" 1 "$(in_stack loner grep NoNewPrivs /proc/self/status | cut -f2)"
+check "compose: a sibling keeps its own setting" 0 "$(in_stack web grep NoNewPrivs /proc/self/status | cut -f2)"
 check "compose: a stack's containers share one VM" 1 "$([ -n "$(in_stack web cat /proc/sys/kernel/random/boot_id)" ] && [ "$(in_stack web cat /proc/sys/kernel/random/boot_id)" = "$(in_stack loner cat /proc/sys/kernel/random/boot_id)" ] && echo 1)"
 check "compose: one that adds SYS_ADMIN gets a VM of its own" 1 "$([ -n "$(in_stack admin cat /proc/sys/kernel/random/boot_id)" ] && [ "$(in_stack admin cat /proc/sys/kernel/random/boot_id)" != "$(in_stack web cat /proc/sys/kernel/random/boot_id)" ] && echo 1)"
 check "compose: each has its own host name and processes" "1 1" "$([ "$(in_stack web hostname)" != "$(in_stack loner hostname)" ] && echo 1) $(in_stack loner ps -o comm | grep -c httpd | awk '{ print ($1 == 0) }')"
@@ -239,6 +243,7 @@ docker volume create portal-smoke-rov >/dev/null 2>&1
 check "read-only volume: no writable way around" "0 held" "$(docker run --rm -v portal-smoke-rov:/data:ro $img sh -c 'touch /data/x && echo written; mount -o remount,rw /data && echo remounted; test -e /dev/vdb && echo device; mknod /tmp/disk b 254 16 && echo x | dd of=/tmp/disk conv=notrunc && echo raw; dd if=/dev/vdb of=/dev/null count=1 && echo read; echo "$(grep -c portal-volume /proc/mounts) held"' 2>/dev/null)"
 docker volume rm portal-smoke-rov >/dev/null 2>&1
 
+check "no-new-privileges on a standalone container" 1 "$(docker run --rm --security-opt no-new-privileges $img grep NoNewPrivs /proc/self/status 2>/dev/null | cut -f2)"
 # Capabilities: Docker's default set, changed by --cap-add and --cap-drop.
 caps() { docker run --rm "$@" $img sh -c 'grep CapEff /proc/self/status | cut -f2' 2>/dev/null; }
 check "capabilities: the default set" "00000000a80425fb" "$(caps)"
@@ -289,10 +294,11 @@ check "a privileged container sees the VM's devices" 1 "$(docker run --rm --priv
 check "a terminal still works" 1 "$(script -q /dev/null docker run --rm -t $img tty </dev/null 2>/dev/null | grep -c '/dev/pts/')"
 check "/dev/shm is 64 MB, as with Docker" 65536 "$(docker run --rm $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
 check "--shm-size sets it" 32768 "$(docker run --rm --shm-size 32m $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
-printf 'services:\n  s:\n    image: %s\n    shm_size: 16m\n    command: sleep 120\n' "$img" > "$work/shm.yaml"
+printf 'services:\n  s:\n    image: %s\n    shm_size: 16m\n    volumes: ["data:/data"]\n    command: sleep 120\nvolumes:\n  data:\n' "$img" > "$work/shm.yaml"
 docker compose -p portal-smoke-shm -f "$work/shm.yaml" up -d >/dev/null 2>&1
 check "and shm_size in a stack" 16384 "$(docker compose -p portal-smoke-shm -f "$work/shm.yaml" exec -T s df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
-docker compose -p portal-smoke-shm -f "$work/shm.yaml" down -t 1 >/dev/null 2>&1
+check "compose: a volume mounts before the first cell starts" "ext4" "$(docker compose -p portal-smoke-shm -f "$work/shm.yaml" exec -T s sh -c 'grep " /data " /proc/mounts | cut -d" " -f3' 2>/dev/null)"
+docker compose -p portal-smoke-shm -f "$work/shm.yaml" down -v -t 1 >/dev/null 2>&1
 
 # A stopped container's files, through a VM booted for the copy; /tmp is
 # on its root disk, as with Docker, so what was left there is kept.
