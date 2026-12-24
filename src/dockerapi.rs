@@ -1479,6 +1479,12 @@ fn capabilities(host_config: &Value) -> Result<Option<u64>, String> {
     Ok(Some((usual & !drop) | add))
 }
 
+fn no_new_privileges(host: &Value) -> bool {
+    host["SecurityOpt"].as_array().into_iter().flatten().any(|v| {
+        matches!(v.as_str(), Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true"))
+    })
+}
+
 fn caps_of(c: &Container) -> Option<u64> {
     capabilities(&c.body["HostConfig"]).unwrap_or(Some(0))
 }
@@ -1987,6 +1993,7 @@ impl Api {
             env,
             cwd: Some(cwd),
             user,
+            no_new_privileges: no_new_privileges(host_config),
             tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
             caps,
             // It runs on if this daemon goes; the next one attaches to it.
@@ -2483,6 +2490,7 @@ impl Api {
             env,
             cwd: Some(cwd),
             user,
+            no_new_privileges: no_new_privileges(host_config),
             tty: (body["Tty"].as_bool() == Some(true)).then(|| console_size(&host_config["ConsoleSize"])),
             caps,
             keep: true,
@@ -3312,11 +3320,11 @@ impl Api {
                 let inner = self.inner.lock().unwrap();
                 inner.containers.get(&id).filter(|c| this_run(c)).and_then(|c| {
                     let (_, env, cwd) = process_of(c);
-                    Some((c.sandbox.clone()?, env, cwd, user_of(c), caps_of(c)))
+                    Some((c.sandbox.clone()?, env, cwd, user_of(c), caps_of(c), no_new_privileges(&c.body["HostConfig"])))
                 })
             };
-            let Some((sandbox, env, cwd, user, caps)) = found else { return };
-            let request = proto::ExecRequest { argv: probe.argv.clone(), env, cwd: Some(cwd), user, tty: None, caps, keep: false };
+            let Some((sandbox, env, cwd, user, caps, no_new_privileges)) = found else { return };
+            let request = proto::ExecRequest { argv: probe.argv.clone(), env, cwd: Some(cwd), user, tty: None, caps, no_new_privileges, keep: false };
             let passed = client::exec(&sandbox, &request, None, Some(probe.timeout), |_, _| {}) == Ok(0);
             let mut inner = self.inner.lock().unwrap();
             let Some(c) = inner.containers.get_mut(&id).filter(|c| this_run(c)) else { return };
@@ -4100,12 +4108,12 @@ impl Api {
             exec.and_then(|(container, config)| {
                 let c = inner.containers.get(&container)?;
                 let (_, env, cwd) = process_of(c);
-                let found = (c.sandbox.clone()?, env, cwd, config, user_of(c), caps_of(c));
+                let found = (c.sandbox.clone()?, env, cwd, config, user_of(c), caps_of(c), no_new_privileges(&c.body["HostConfig"]));
                 inner.execs.get_mut(exec_id)?.running = true;
                 Some(found)
             })
         };
-        let Some((sandbox, mut env, cwd, config, user, caps)) = found else {
+        let Some((sandbox, mut env, cwd, config, user, caps, no_new_privileges)) = found else {
             let body = json!({ "message": "exec: the container is not running" }).to_string();
             respond(reader.get_ref(), 409, "application/json", body.as_bytes(), false);
             return Done::Closed;
@@ -4122,6 +4130,7 @@ impl Api {
             cwd: Some(config["WorkingDir"].as_str().filter(|w| !w.is_empty()).map_or(cwd, String::from)),
             user: config["User"].as_str().filter(|u| !u.is_empty()).map(String::from).or(user),
             tty: tty.then(|| console_size(&config["ConsoleSize"])),
+            no_new_privileges,
             // `exec --privileged` lifts the container's limits for one command.
             caps: caps.filter(|_| config["Privileged"].as_bool() != Some(true)),
             keep: false,
@@ -4367,13 +4376,13 @@ impl Api {
             let inner = self.inner.lock().unwrap();
             inner.resolve(key).map(|id| {
                 let c = &inner.containers[&id];
-                (id.clone(), c.sandbox.clone().filter(|_| c.status == Status::Running), c.paused, caps_of(c))
+                (id.clone(), c.sandbox.clone().filter(|_| c.status == Status::Running), c.paused, caps_of(c), no_new_privileges(&c.body["HostConfig"]))
             })
         };
-        let (id, running, caps) = match found {
+        let (id, running, caps, no_new_privileges) = match found {
             None => return fail(404, format!("No such container: {key}"), reader),
-            Some((_, _, true, _)) => return fail(409, format!("Container {key} is paused, unpause the container before copying files"), reader),
-            Some((id, running, false, caps)) => (id, running, caps),
+            Some((_, _, true, _, _)) => return fail(409, format!("Container {key} is paused, unpause the container before copying files"), reader),
+            Some((id, running, false, caps, nnp)) => (id, running, caps, nnp),
         };
         if !path.starts_with('/') || path.contains('\n') {
             return fail(400, format!("invalid path: {path}"), reader);
@@ -4404,7 +4413,7 @@ impl Api {
         }
         let run = |argv: &[&str], input: Option<Vec<u8>>, mut output: &UnixStream| {
             // The container's own tar, with no more rights than the container has.
-            let request = proto::ExecRequest { argv: argv.iter().map(|word| word.to_string()).collect(), caps, ..Default::default() };
+            let request = proto::ExecRequest { argv: argv.iter().map(|word| word.to_string()).collect(), caps, no_new_privileges, ..Default::default() };
             let input = input.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Box<dyn Read + Send>);
             let mut errors = Vec::new();
             let code = client::exec(&sandbox, &request, input, Some(Duration::from_secs(600)), |kind, data| match kind {
@@ -5265,6 +5274,19 @@ fn cleanup_log(n: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::arch_of;
+
+    #[test]
+    fn no_new_privileges_security_option() {
+        use super::no_new_privileges;
+        use serde_json::json;
+
+        for option in ["no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"] {
+            assert!(no_new_privileges(&json!({"SecurityOpt": [option]})));
+        }
+        assert!(!no_new_privileges(&json!({"SecurityOpt": ["no-new-privileges=false"]})));
+        assert!(!no_new_privileges(&json!({})));
+        assert!(!no_new_privileges(&json!({"SecurityOpt": ["no-new-privileges:false", "label=disable"]})));
+    }
 
     #[test]
     fn only_namespaced_capabilities_share_a_vm() {
