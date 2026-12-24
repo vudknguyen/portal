@@ -289,10 +289,11 @@ check "a privileged container sees the VM's devices" 1 "$(docker run --rm --priv
 check "a terminal still works" 1 "$(script -q /dev/null docker run --rm -t $img tty </dev/null 2>/dev/null | grep -c '/dev/pts/')"
 check "/dev/shm is 64 MB, as with Docker" 65536 "$(docker run --rm $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
 check "--shm-size sets it" 32768 "$(docker run --rm --shm-size 32m $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
-printf 'services:\n  s:\n    image: %s\n    shm_size: 16m\n    command: sleep 120\n' "$img" > "$work/shm.yaml"
+printf 'services:\n  s:\n    image: %s\n    shm_size: 16m\n    volumes: ["data:/data"]\n    command: sleep 120\nvolumes:\n  data:\n' "$img" > "$work/shm.yaml"
 docker compose -p portal-smoke-shm -f "$work/shm.yaml" up -d >/dev/null 2>&1
 check "and shm_size in a stack" 16384 "$(docker compose -p portal-smoke-shm -f "$work/shm.yaml" exec -T s df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
-docker compose -p portal-smoke-shm -f "$work/shm.yaml" down -t 1 >/dev/null 2>&1
+check "compose: a volume mounts before the first cell starts" "ext4" "$(docker compose -p portal-smoke-shm -f "$work/shm.yaml" exec -T s sh -c 'grep " /data " /proc/mounts | cut -d" " -f3' 2>/dev/null)"
+docker compose -p portal-smoke-shm -f "$work/shm.yaml" down -v -t 1 >/dev/null 2>&1
 
 # A stopped container's files, through a VM booted for the copy; /tmp is
 # on its root disk, as with Docker, so what was left there is kept.
