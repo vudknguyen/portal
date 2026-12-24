@@ -1921,7 +1921,10 @@ fn main() {
         load_group("net");
     }
     let rosetta = boot_option("portal.rosetta").is_some();
-    if !boot_options("portal.mount").is_empty() || rosetta {
+    // Alpine ships fuse with virtiofs. A device mapping can need it even
+    // when there are no shared directories.
+    let needs_fuse = boot_options("portal.device").iter().any(|d| d.starts_with("/dev/fuse:"));
+    if !boot_options("portal.mount").is_empty() || rosetta || needs_fuse {
         load_group("share");
     }
     if rosetta {
