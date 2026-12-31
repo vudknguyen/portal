@@ -330,6 +330,28 @@ check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" |
 check "docker down leaves no VM running" 0 "$($P ls | grep -c running)"
 $P docker env >/dev/null 2>&1; check "docker env fails when down" 125 $?
 
+# A VM uses the address macOS has leased to its MAC at once, and renews the
+# lease on the side.
+fetch="wget -q -T 10 -O - http://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz | wc -c"
+$P docker up >/dev/null
+docker run --rm $img true # there is a lease from here on
+check "a leased address is used at once, and is the one DHCP confirms" "same" "$(docker run --rm $img sh -c '
+  a=$(sed "s/.*portal.lease=\([0-9.]*\).*/\1/" /proc/cmdline); sleep 1
+  ip -4 addr show eth0 | grep -q "inet $a/" && [ "$(ip route | grep -c "^default")" = 1 ] && echo same')"
+check "with a leased address a container reaches the internet, by name" 1 "$(docker run --rm $img sh -c "$fetch" 2>/dev/null | awk '{ print ($1 > 100000) }')"
+# A record that is wrong: every address of this home's block says .199.
+$P docker down >/dev/null; $P shutdown >/dev/null
+mac=$(sed -n 's/.*hw_address=1,\(2:50:4f:[0-9a-f]*\):0:0$/\1/p' /var/db/dhcpd_leases)
+for m in $mac; do for n in 0 1 2 3 4 5; do
+  printf '{\n\tip_address=192.168.64.199\n\thw_address=1,%s:0:%s\n\tlease=0xffffffff\n}\n' "$m" "$n"
+done; done > "$PORTAL_HOME/wrong-leases"
+PORTAL_LEASES="$PORTAL_HOME/wrong-leases" $P docker up >/dev/null
+check "a wrong lease record is put right by DHCP" "started with .199, ended without" "$(docker run --rm $img sh -c '
+  grep -q "portal.lease=192.168.64.199:" /proc/cmdline && echo "started with .199, ended $(sleep 2; ip -4 addr show eth0 | grep -q "\.199/" && echo with || echo without)"')"
+check "and the container still reaches the internet, by name" 1 "$(docker run --rm $img sh -c "sleep 2; $fetch" 2>/dev/null | awk '{ print ($1 > 100000) }')"
+$P docker down >/dev/null; $P shutdown >/dev/null
+rm "$PORTAL_HOME/wrong-leases"
+
 # The Mac's DHCP server for VMs is sometimes unreachable (security software
 # has been seen dropping every request to it). A container then takes an
 # address set aside for it, and still has a network.

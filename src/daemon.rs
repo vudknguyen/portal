@@ -153,21 +153,58 @@ impl Mac {
     /// the two cannot meet in ordinary use. The usual home takes .254 down
     /// to .155; any other home .154 down to .115.
     fn fallback(&self) -> Option<String> {
+        let gateway = Mac::gateway();
+        let [a, b, c, _] = gateway.octets();
+        let (top, count) = if Mac::home_block() == 0 { (254, 100) } else { (154, 40) };
+        (self.0 < count).then(|| format!("{a}.{b}.{c}.{}:{gateway}", top - self.0))
+    }
+
+    /// The Mac's address on the NAT network: 192.168.64.1 unless it has been
+    /// changed in the system's settings for shared VM networks.
+    fn gateway() -> std::net::Ipv4Addr {
         static GATEWAY: std::sync::OnceLock<std::net::Ipv4Addr> = std::sync::OnceLock::new();
-        // The network's address is 192.168.64.1 unless it has been changed
-        // in the system's settings for shared VM networks.
-        let gateway = GATEWAY.get_or_init(|| {
+        *GATEWAY.get_or_init(|| {
             Command::new("/usr/bin/defaults")
                 .args(["read", "/Library/Preferences/SystemConfiguration/com.apple.vmnet.plist", "Shared_Net_Address"])
                 .output()
                 .ok()
                 .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
                 .unwrap_or(std::net::Ipv4Addr::new(192, 168, 64, 1))
-        });
-        let [a, b, c, _] = gateway.octets();
-        let (top, count) = if Mac::home_block() == 0 { (254, 100) } else { (154, 40) };
-        (self.0 < count).then(|| format!("{a}.{b}.{c}.{}:{gateway}", top - self.0))
+        })
     }
+
+    /// The address macOS has already leased to this MAC, as
+    /// `ADDRESS:GATEWAY`, if the lease is good for a while yet. The VM uses
+    /// it from the start and renews it on the side, rather than have every
+    /// boot wait for DHCP, which takes longer than the kernel does.
+    fn lease(&self) -> Option<String> {
+        // PORTAL_LEASES names another file, for the smoke suite to be wrong in.
+        let file = std::env::var("PORTAL_LEASES").unwrap_or("/var/db/dhcpd_leases".into());
+        let leases = std::fs::read_to_string(file).ok()?;
+        let gateway = Mac::gateway();
+        leased(&leases, &self.address(), gateway, now()).map(|address| format!("{address}:{gateway}"))
+    }
+}
+
+/// The address `leases` (macOS's /var/db/dhcpd_leases) holds for `mac` on
+/// the /24 network of `gateway`, if it stays valid for two more minutes:
+/// time enough to renew it. The file writes the MAC's bytes without leading
+/// zeros, after the hardware type (1), and when the lease ends in hex.
+fn leased(leases: &str, mac: &str, gateway: std::net::Ipv4Addr, now: u64) -> Option<std::net::Ipv4Addr> {
+    let bytes: Option<Vec<String>> =
+        mac.split(':').map(|b| u8::from_str_radix(b, 16).ok().map(|b| format!("{b:x}"))).collect();
+    let hardware = format!("1,{}", bytes?.join(":"));
+    let latest = leases
+        .split('}')
+        .filter_map(|entry| {
+            let field = |key: &str| entry.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='));
+            let ends = u64::from_str_radix(field("lease")?.strip_prefix("0x")?, 16).ok()?;
+            let address: std::net::Ipv4Addr = field("ip_address")?.parse().ok()?;
+            (field("hw_address")? == hardware).then_some((ends, address))
+        })
+        .max()?;
+    let (ends, address) = latest;
+    (ends > now + 120 && address != gateway && address.octets()[..3] == gateway.octets()[..3]).then_some(address)
 }
 
 impl Drop for Mac {
@@ -547,6 +584,13 @@ fn boot_once(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         .arg(format!("net={}", spec.net))
         .args(mac.as_ref().map(|mac| format!("mac={}", mac.address())))
         .args(mac.as_ref().and_then(Mac::fallback).map(|fallback| format!("fallback={fallback}")))
+        // PORTAL_DHCP=wait has every VM wait for DHCP, lease or not.
+        .args(
+            mac.as_ref()
+                .filter(|_| std::env::var("PORTAL_DHCP").is_err())
+                .and_then(Mac::lease)
+                .map(|lease| format!("lease={lease}")),
+        )
         // PORTAL_DHCP=off skips DHCP and uses the fallback address at once.
         .args(std::env::var("PORTAL_DHCP").ok().filter(|v| v == "off").map(|_| "dhcp=off"))
         .arg(format!("socket={}", paths::sandbox_socket(&id).display()))
@@ -1168,4 +1212,36 @@ pub fn run() -> ! {
         std::thread::spawn(move || client(state, stream));
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEASES: &str = "{\n\tip_address=192.168.64.4\n\thw_address=1,2:50:4f:5a:0:0\n\tidentifier=1,2:50:4f:5a:0:0\n\tlease=0x3e8\n}\n{\n\tname=colima\n\tip_address=192.168.64.5\n\thw_address=1,2:50:4f:5a:0:10\n\tlease=0xfff\n}\n{\n\tip_address=192.168.64.9\n\thw_address=1,2:50:4f:5a:0:0\n\tlease=0x7d0\n}\n";
+    const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 168, 64, 1);
+
+    fn find(mac: &str, now: u64) -> Option<String> {
+        leased(LEASES, mac, GATEWAY, now).map(|a| a.to_string())
+    }
+
+    #[test]
+    fn a_lease_is_found_by_mac() {
+        // The latest of several; bytes are written without leading zeros.
+        assert_eq!(find("02:50:4f:5a:00:00", 100).as_deref(), Some("192.168.64.9"));
+        assert_eq!(find("02:50:4f:5a:00:10", 100).as_deref(), Some("192.168.64.5"));
+        // :01 is not :10, and an unknown MAC has none.
+        assert_eq!(find("02:50:4f:5a:00:01", 100), None);
+        assert_eq!(leased("", "02:50:4f:5a:00:00", GATEWAY, 0), None);
+        assert_eq!(leased("{ lease=zz }", "02:50:4f:5a:00:00", GATEWAY, 0), None);
+    }
+
+    #[test]
+    fn a_lease_that_ends_soon_or_is_for_another_network_is_not_used() {
+        assert_eq!(find("02:50:4f:5a:00:00", 2000 - 121).as_deref(), Some("192.168.64.9"));
+        assert_eq!(find("02:50:4f:5a:00:00", 2000 - 120), None);
+        assert_eq!(find("02:50:4f:5a:00:00", 5000), None);
+        let moved = std::net::Ipv4Addr::new(192, 168, 65, 1);
+        assert_eq!(leased(LEASES, "02:50:4f:5a:00:00", moved, 100), None);
+    }
 }

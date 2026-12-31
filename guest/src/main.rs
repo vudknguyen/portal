@@ -706,18 +706,52 @@ fn default_route(gateway: std::net::Ipv4Addr) -> Result<(), String> {
 /// been seen dropping every request to it), while the network itself works.
 fn network_fallback() {
     let Some(option) = boot_option("portal.fallback") else { return };
-    let Some((address, gateway)) = option.split_once(':') else { return };
-    let set = interface_address("eth0", address, "255.255.255.0")
-        .and_then(|()| gateway.parse().map_err(|_| format!("bad gateway: {gateway}")))
-        .and_then(default_route);
-    match set {
+    match network_static(&option) {
         Ok(()) => {
-            let _ = std::fs::create_dir_all("/etc");
-            let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {gateway}\n"));
-            let _ = std::fs::write("/run/portal-address", address);
-            log(&format!("network: no DHCP answer; using {address}"));
+            network_names(&option);
+            log(&format!("network: no DHCP answer; using {option}"));
         }
         Err(e) => log(&format!("network: no DHCP answer, and the fallback address failed: {e}")),
+    }
+}
+
+/// Give eth0 an `ADDRESS:GATEWAY`, and the default route through the latter.
+fn network_static(option: &str) -> Result<(), String> {
+    let (address, gateway) = option.split_once(':').ok_or("bad address option")?;
+    let gateway = gateway.parse().map_err(|_| format!("bad gateway: {gateway}"))?;
+    interface_address("eth0", address, "255.255.255.0")?;
+    default_route(gateway)
+}
+
+/// Record an `ADDRESS:GATEWAY` given to eth0, and the gateway as the DNS
+/// server, which on this network it is.
+fn network_names(option: &str) {
+    let Some((address, gateway)) = option.split_once(':') else { return };
+    let _ = std::fs::create_dir_all("/etc");
+    let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {gateway}\n"));
+    let _ = std::fs::write("/run/portal-address", address);
+}
+
+/// The address the Mac has already leased to this VM's MAC, if the host
+/// found one that is still good (`portal.lease=ADDRESS:GATEWAY`).
+fn network_lease() -> Option<String> {
+    boot_option("portal.lease").filter(|_| boot_option("portal.dhcp").is_none())
+}
+
+/// The renewal of a lease already in use, on the side. The answer is the
+/// same address in all but odd cases (the Mac's VM network was renumbered);
+/// the lease script then put the new one on eth0, and what recorded the old
+/// one follows. No answer changes nothing: the lease had time left.
+fn network_renewed(dhcp: std::process::Child, lease: &str) {
+    let mut text = String::new();
+    // Not `wait`: this is PID 1, whose main loop reaps every process.
+    let _ = dhcp.stdout.map(|mut out| out.read_to_string(&mut text));
+    let value = |key: &str| text.lines().find_map(|l| l.strip_prefix(key));
+    if let (Some(address), Some(server)) = (value("address "), value("nameserver ")) {
+        if lease.split_once(':').is_some_and(|(leased, _)| leased != address) {
+            network_names(&format!("{address}:{server}"));
+            log(&format!("network: leased {address} in place of {lease}"));
+        }
     }
 }
 
@@ -729,22 +763,20 @@ fn network_start() -> Option<std::process::Child> {
     // With a fallback address at hand, a few seconds without an answer is
     // enough; without one, DHCP is the only way to a network.
     let tries = if boot_option("portal.fallback").is_some() { "3" } else { "20" };
-    let busybox = |args: &[&str]| {
-        let mut cmd = Command::new("/bin/busybox");
-        cmd.args(args).stdin(Stdio::null());
-        cmd
-    };
-    if !busybox(&["ip", "link", "set", "eth0", "up"]).status().map(|s| s.success()).unwrap_or(false) {
-        log("network: cannot bring eth0 up");
+    let lease = network_lease();
+    if let Err(e) = lease.as_deref().map_or_else(|| link_up("eth0"), network_static) {
+        log(&format!("network: {e}"));
     }
     if boot_option("portal.dhcp").as_deref() == Some("off") {
         return None;
     }
-    busybox(&["udhcpc", "-i", "eth0", "-f", "-q", "-n", "-t", tries, "-T", "1", "-s", "/etc/udhcpc.script"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| log(&format!("network: udhcpc: {e}")))
-        .ok()
+    let mut cmd = Command::new("/bin/busybox");
+    cmd.args(["udhcpc", "-i", "eth0", "-f", "-q", "-n", "-t", tries, "-T", "1", "-s", "/etc/udhcpc.script"]);
+    if let Some((address, _)) = lease.as_deref().and_then(|lease| lease.split_once(':')) {
+        // The script leaves eth0 alone if this is what it gets.
+        cmd.args(["-r", address]).env("PORTAL_LEASE", address);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|e| log(&format!("network: udhcpc: {e}"))).ok()
 }
 
 /// Wait for the lease and record the DNS servers it came with.
@@ -2137,8 +2169,15 @@ fn main() {
 
     // The network is up before the sandbox reports ready, but a boot hook
     // that needs it immediately must wait for the default route itself.
+    let mut renewal = None;
     if wants_network {
-        network_finish(dhcp);
+        match (network_lease(), dhcp) {
+            (Some(lease), dhcp) => {
+                network_names(&lease);
+                renewal = dhcp.map(|dhcp| (dhcp, lease));
+            }
+            (None, dhcp) => network_finish(dhcp),
+        }
     }
 
     // When the guest runs out of memory the kernel kills processes to make
@@ -2151,6 +2190,10 @@ fn main() {
     let mut agent_pid = unsafe { libc::fork() };
     if agent_pid == 0 {
         agent();
+    }
+    // After the fork, which would copy only one of this process's threads.
+    if let Some((dhcp, lease)) = renewal {
+        std::thread::spawn(move || network_renewed(dhcp, &lease));
     }
     // PID 1: reap everything. The agent exiting cleanly is the host asking
     // for shutdown; the agent dying any other way is an accident, and the VM

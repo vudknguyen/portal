@@ -53,6 +53,7 @@ MCP server for coding agents.
 ```sh
 cargo test -p portal -p portal-proto
 sh scripts/smoke-vm-docker.sh     # end to end; needs a Mac that can start VMs
+scripts/bench-docker.py           # how long starts, stops and requests take
 ```
 
 The smoke suites run in a Portal home of their own (`~/.portal-test`), so

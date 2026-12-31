@@ -24,9 +24,13 @@ cat > "$stage/etc/udhcpc.script" <<'SCRIPT'
 # udhcpc lease handler for sandboxes created with network access.
 case "$1" in
   bound|renew)
-    /bin/busybox ip addr flush dev "$interface"
-    /bin/busybox ip addr add "$ip/${mask:-24}" dev "$interface"
-    [ -n "$router" ] && /bin/busybox ip route add default via "${router%% *}"
+    # The address of a lease that is already in use stays as it is: taking
+    # it away, even for a moment, would break the connections on it.
+    if [ "$ip" != "$PORTAL_LEASE" ]; then
+      /bin/busybox ip addr flush dev "$interface"
+      /bin/busybox ip addr add "$ip/${mask:-24}" dev "$interface"
+      [ -n "$router" ] && /bin/busybox ip route add default via "${router%% *}"
+    fi
     # The agent reads the DNS servers from our output.
     for d in $dns; do echo "nameserver $d"; done
     echo "address $ip"

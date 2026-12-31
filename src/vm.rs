@@ -158,7 +158,12 @@ pub fn linux(
         boot.setInitialRamdiskURL(Some(&file_url(spec.initramfs)));
         // The dummy network driver, when built in, would otherwise give
         // every VM a `dummy0` device it never asked for.
-        boot.setCommandLine(&NSString::from_str(&format!("console=hvc0 quiet dummy.numdummies=0 {}", spec.cmdline)));
+        // Expedited RCU: freezing a disk, and setting up or taking down a
+        // namespace, wait for grace periods, of 10 to 20 ms each otherwise.
+        boot.setCommandLine(&NSString::from_str(&format!(
+            "console=hvc0 quiet dummy.numdummies=0 rcupdate.rcu_expedited=1 {}",
+            spec.cmdline
+        )));
 
         let attachment = VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
             VZFileHandleSerialPortAttachment::alloc(),

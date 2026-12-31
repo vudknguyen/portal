@@ -366,6 +366,10 @@ pub fn run(args: &[String]) -> ! {
         if let Some(fallback) = arg("fallback") {
             cmdline.push_str(&format!("portal.fallback={fallback} "));
         }
+        // lease=ADDRESS:GATEWAY: what it uses at once, while DHCP renews it.
+        if let Some(lease) = arg("lease") {
+            cmdline.push_str(&format!("portal.lease={lease} "));
+        }
         if arg("dhcp") == Some("off") {
             cmdline.push_str("portal.dhcp=off ");
         }
