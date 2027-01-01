@@ -25,13 +25,13 @@
 //! A container's Docker networks ride one trunk into its VM, a VLAN per
 //! network (see `switch`), so it joins or leaves one while it runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portal_proto as proto;
@@ -877,6 +877,8 @@ struct Api {
     inner: Mutex<Inner>,
     changed: Condvar,
     engine: Mutex<Engine>,
+    /// A create can be using a cached disk before the container is visible.
+    creating: RwLock<()>,
     /// One image conversion at a time.
     converting: Mutex<()>,
     /// One stack VM boots at a time.
@@ -1072,9 +1074,15 @@ impl Api {
     }
 
     /// Stop the image engine cleanly, so its disk is consistent.
-    fn engine_stop(&self) {
+    fn engine_stop(&self, idle: bool) {
         let mut engine = self.engine.lock().unwrap();
+        if idle && engine.users != 0 {
+            return;
+        }
         if let Some(id) = engine.id.take() {
+            if engine.users == 0 {
+                self.prune_oci(&id);
+            }
             let stop = "kill $(pidof dockerd) 2>/dev/null; i=0; while pidof dockerd >/dev/null && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; sync; fstrim /var/lib/docker 2>/dev/null; umount /var/lib/docker 2>/dev/null; sync";
             let _ = engine_sh(&id, stop, 15);
             let _ = daemon::handle(&self.daemon, &json!({ "op": "destroy", "id": id }));
@@ -1170,23 +1178,57 @@ impl Api {
 
     fn engine_request(&self, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
         let id = self.engine_acquire()?;
-        let result = (|| {
-            let mut stream = client::tunnel(&id, &format!("unix:{ENGINE_SOCKET}"))?;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-            // A path may name its own API version (newer than Portal's).
-            let version = if path.starts_with("/v1.") { String::new() } else { format!("/v{API_VERSION}") };
-            write!(stream, "{method} {version}{path} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
-            let mut reply = Vec::new();
-            (&stream).take(16 << 20).read_to_end(&mut reply).map_err(|e| e.to_string())?;
-            let split = reply.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad reply from the image engine")?;
-            let status = std::str::from_utf8(&reply[..split])
-                .ok()
-                .and_then(|h| h.split(' ').nth(1)?.parse().ok())
-                .ok_or("bad reply from the image engine")?;
-            Ok((status, reply[split + 4..].to_vec()))
-        })();
+        let result = Self::request_on(&id, method, path, Duration::from_secs(60));
         self.engine_release();
         result
+    }
+
+    fn request_on(id: &str, method: &str, path: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+        let mut stream = client::tunnel(id, &format!("unix:{ENGINE_SOCKET}"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        // A path may name its own API version (newer than Portal's).
+        let version = if path.starts_with("/v1.") { String::new() } else { format!("/v{API_VERSION}") };
+        write!(stream, "{method} {version}{path} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
+        let mut reply = Vec::new();
+        (&stream).take(16 << 20).read_to_end(&mut reply).map_err(|e| e.to_string())?;
+        let split = reply.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad reply from the image engine")?;
+        let status = std::str::from_utf8(&reply[..split])
+            .ok()
+            .and_then(|h| h.split(' ').nth(1)?.parse().ok())
+            .ok_or("bad reply from the image engine")?;
+        Ok((status, reply[split + 4..].to_vec()))
+    }
+
+    /// Called with the engine locked and no users, after any image rules.
+    /// No pull or retag can race the inventory. Never wait for a create or
+    /// conversion here: it might itself be waiting for the engine.
+    fn prune_oci(&self, id: &str) {
+        let (Ok(_creating), Ok(_converting)) = (self.creating.try_write(), self.converting.try_lock()) else { return };
+        let Ok((200, body)) =
+            Self::request_on(id, "GET", "/v1.49/images/json?all=1&manifests=1", Duration::from_secs(5))
+        else {
+            return;
+        };
+        let Some(mut keep) = image_prefixes(&body) else { return };
+        {
+            let Ok(inner) = self.inner.try_lock() else { return };
+            for c in inner.containers.values() {
+                let Some(prefix) = image_prefix(&c.image_id) else { return };
+                keep.insert(prefix.to_string());
+            }
+        }
+        prune_disks(&paths::home().join("oci"), &keep);
+
+        // An interrupted export can also leave its unpacked tree on the
+        // engine disk. Remove only our staging directories before fstrim.
+        let cleanup = r#"for t in /var/lib/docker/portal-tmp-*; do
+            [ -d "$t" ] || continue
+            key=${t#/var/lib/docker/portal-tmp-}
+            key=${key%-amd64}
+            case "$key" in *[!0-9a-f]*) continue ;; esac
+            [ "${#key}" = 24 ] && rm -rf "$t"
+        done"#;
+        let _ = engine_sh(id, cleanup, 10);
     }
 
     /// Image id, config and architecture for a reference, from the cache
@@ -1284,13 +1326,13 @@ impl Api {
         // container can grow to, not what it takes.
         let script = format!(
             "set -e; export DOCKER_HOST=unix://{ENGINE_SOCKET}; d=/oci/{name}; t=/var/lib/docker/portal-tmp-{name}; \
-             rm -rf $t; mkdir -p $d $t; \
+             trap 'rm -f $d/rootfs.tmp; rm -rf $t' EXIT; rm -rf $t; mkdir -p $d $t; \
              s={image_id}; docker image inspect $s >/dev/null 2>&1 || s={reference}; \
              c=$(docker create --platform linux/{arch} $s 2>/dev/null || docker create --platform linux/{arch} $s /portal-no-command); \
              docker export $c | tar -x -C $t; docker rm $c >/dev/null; \
              mkdir -p $t/etc $t/proc $t/sys $t/dev $t/tmp $t/run; \
              mke2fs -q -t ext4 -d $t -E lazy_itable_init=1,lazy_journal_init=1 $d/rootfs.tmp 16G; \
-             mv $d/rootfs.tmp $d/rootfs.img; rm -rf $t"
+             mv $d/rootfs.tmp $d/rootfs.img"
         );
         let result = engine_sh(&id, &script, 900);
         self.engine_release();
@@ -1321,6 +1363,53 @@ fn oci_dir(image_id: &str, arch: &str) -> PathBuf {
     let hex: String = image_id.trim_start_matches("sha256:").chars().filter(char::is_ascii_hexdigit).take(24).collect();
     let name = if hex.is_empty() { "unknown".to_string() } else { hex };
     paths::home().join("oci").join(if arch == "amd64" { format!("{name}-amd64") } else { name })
+}
+
+fn image_prefix(id: &str) -> Option<&str> {
+    let hex = id.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| &hex[..24])
+}
+
+/// An image list normally gives index IDs, but the disks are named for
+/// individual platform manifests. Skip collection if the list is incomplete.
+fn image_prefixes(body: &[u8]) -> Option<HashSet<String>> {
+    let images: Vec<Value> = serde_json::from_slice(body).ok()?;
+    let mut keep = HashSet::new();
+    for image in images {
+        keep.insert(image_prefix(image["Id"].as_str()?)?.to_string());
+        let manifests = image["Manifests"].as_array()?;
+        if manifests.is_empty() {
+            return None;
+        }
+        for manifest in manifests {
+            keep.insert(image_prefix(manifest["ID"].as_str()?)?.to_string());
+        }
+    }
+    Some(keep)
+}
+
+fn prune_disks(oci: &Path, keep: &HashSet<String>) {
+    if oci.is_symlink() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(oci) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let prefix = name.strip_suffix("-amd64").unwrap_or(name);
+        if prefix.len() != 24 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dir = entry.path();
+        let _ = std::fs::remove_file(dir.join("rootfs.tmp"));
+        if !keep.contains(prefix) && std::fs::remove_file(dir.join("rootfs.img")).is_ok() {
+            eprintln!("[docker] removed unused image disk {name}");
+        }
+        let _ = std::fs::remove_dir(dir); // only if empty
+    }
 }
 
 /// Run a shell script in the image engine; returns its exit code and output.
@@ -1842,6 +1931,7 @@ impl Api {
             return Err((400, "no image specified".into()));
         }
         capabilities(&body["HostConfig"]).map_err(|e| (400, e))?;
+        let _creating = self.creating.read().unwrap();
         let (image_id, image_config, arch) = self.image(&image, query.get("platform").map(String::as_str))?;
         let mut inner = self.inner.lock().unwrap();
         let id = random_hex(32);
@@ -5511,6 +5601,7 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
                 inner: Mutex::default(),
                 changed: Condvar::new(),
                 engine: Mutex::new(Engine { id: None, users: 0, last_used: Instant::now() }),
+                creating: RwLock::new(()),
                 converting: Mutex::new(()),
                 pod_boot: Mutex::new(()),
                 agents_gone: Mutex::default(),
@@ -5534,13 +5625,7 @@ pub fn serve(daemon: &daemon::Shared) -> Result<Value, String> {
                     if due {
                         // Image rules want the engine: now, while it is still up.
                         idle.clean(true);
-                        let still = {
-                            let engine = idle.engine.lock().unwrap();
-                            engine.id.is_some() && engine.users == 0
-                        };
-                        if still {
-                            idle.engine_stop();
-                        }
+                        idle.engine_stop(true);
                     }
                 }
             });
@@ -5596,7 +5681,7 @@ pub fn stop() -> Value {
             .map(|volume| (volume.sandbox, vec![volume.path]))
             .collect(),
     );
-    api.engine_stop();
+    api.engine_stop(false);
     // End every open event stream, after the stops above have been reported
     // on it: a client following events (the desktop app, `docker events`)
     // learns from the closed stream that Portal is no longer serving.
@@ -6024,5 +6109,53 @@ mod tests {
         let chunks = read.chunks.lock().unwrap().0.clone();
         assert_eq!(chunks, vec![(proto::STDOUT, 0, b"old".to_vec()), (proto::STDERR, 5_000_000_000, b"new".to_vec())]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_image_lists_do_not_authorize_collection() {
+        use super::image_prefixes;
+        let id = format!("sha256:{}", "a".repeat(64));
+        assert!(image_prefixes(b"[").is_none());
+        assert!(image_prefixes(b"[]").unwrap().is_empty());
+        for image in [
+            serde_json::json!({"Id": id}),
+            serde_json::json!({"Id": id, "Manifests": []}),
+            serde_json::json!({"Id": id, "Manifests": [{"ID": id}, {"ID": "sha256:abc"}]}),
+        ] {
+            assert!(image_prefixes(&serde_json::to_vec(&[image]).unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn collection_keeps_index_and_platform_disks_and_unrelated_files() {
+        use std::fs;
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        let images = serde_json::json!([{"Id": digest("a"), "Manifests": [{"ID": digest("b")}, {"ID": digest("c")}]}]);
+        let keep = super::image_prefixes(&serde_json::to_vec(&images).unwrap()).unwrap();
+        let root = std::env::temp_dir().join(format!("portal-oci-test-{}", super::random_hex(8)));
+        let oci = root.join("oci");
+        let index = oci.join("a".repeat(24));
+        let arm = oci.join("b".repeat(24));
+        let amd = oci.join(format!("{}-amd64", "c".repeat(24)));
+        let old = oci.join("d".repeat(24));
+        let other = oci.join("not-a-digest");
+        let outside = root.join("outside");
+        for dir in [&index, &arm, &amd, &old, &other, &outside] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("rootfs.img"), []).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, oci.join("e".repeat(24))).unwrap();
+        fs::write(oci.join("volume.img"), []).unwrap();
+        fs::write(arm.join("rootfs.tmp"), []).unwrap();
+        fs::write(old.join("other"), []).unwrap();
+        super::prune_disks(&oci, &keep);
+        for dir in [&index, &arm, &amd, &other, &outside] {
+            assert!(dir.join("rootfs.img").exists());
+        }
+        assert!(oci.join("volume.img").exists());
+        assert!(old.join("other").exists());
+        assert!(!old.join("rootfs.img").exists());
+        assert!(!arm.join("rootfs.tmp").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

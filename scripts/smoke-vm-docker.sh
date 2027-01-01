@@ -68,6 +68,13 @@ docker volume rm portal-smoke-vol >/dev/null 2>&1
 printf 'FROM %s\nRUN echo built > /out\nCMD ["cat", "/out"]\n' $img > "$work/Dockerfile"
 docker build -q -t portal-smoke "$work" >/dev/null 2>&1
 check "docker build, then run the built image" "built" "$(docker run --rm portal-smoke 2>/dev/null)"
+# Rebuilding the tag drops the old platform manifest from the engine.
+# A container created before the rebuild still needs it for its first start.
+docker create --name portal-smoke-old portal-smoke >/dev/null 2>&1
+old=$(docker inspect --format '{{.Image}}' portal-smoke-old | cut -c8-31)
+disk="$PORTAL_HOME/oci/$old/rootfs.img"
+printf 'FROM %s\nRUN echo rebuilt > /out\n' $img | docker build -q -t portal-smoke - >/dev/null 2>&1
+check "a tag can be rebuilt while the old build is in use" 0 "$?"
 docker rmi -f portal-smoke >/dev/null 2>&1
 
 cat > "$work/compose.yaml" <<YAML
@@ -326,6 +333,7 @@ else
 fi
 
 $P docker down
+check "a created container pins its old image disk" yes "$(test -f "$disk" && echo yes)"
 check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^docker.sock$')"
 check "docker down leaves no VM running" 0 "$($P ls | grep -c running)"
 $P docker env >/dev/null 2>&1; check "docker env fails when down" 125 $?
@@ -360,7 +368,11 @@ check "without DHCP a container still reaches the internet, by name" 1 "$(docker
 docker run -d --name portal-smoke-static $img sleep 30 >/dev/null 2>&1
 check "two such containers get different addresses" 2 "$( (docker exec portal-smoke-static ip -4 -o addr show eth0; docker run --rm $img ip -4 -o addr show eth0) 2>/dev/null | awk '{ print $4 }' | sort -u | wc -l | tr -d ' ')"
 docker rm -f portal-smoke-static >/dev/null 2>&1
+check "the original build still starts" built "$(docker start -a portal-smoke-old 2>/dev/null)"
+docker rm portal-smoke-old >/dev/null 2>&1
+docker image ls >/dev/null 2>&1
 $P docker down
+check "an unreferenced image disk is reclaimed" yes "$(test ! -e "$disk" && echo yes)"
 
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"

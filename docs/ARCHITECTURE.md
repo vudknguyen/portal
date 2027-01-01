@@ -58,6 +58,10 @@ it cannot start VMs.
    `~/.portal/engine/data.img`.
 2. **Bootable disk.** On first use, the image's filesystem is exported into
    an ext4 disk image, `~/.portal/oci/<image id>/`, once per image.
+   Before the idle engine stops, Portal checks Docker's image and platform
+   manifest IDs and every container's image ID, including stopped containers.
+   It drops cached disks with no remaining reference and clears interrupted
+   conversions. If the engine cannot list the manifests, Portal skips the sweep.
 3. **Create.** The container gets `~/.portal/containers/<id>/` with
    `config.json` (what it is, and its state) and `log`. On its first start
    it also gets `rootfs.img`: an APFS clone of the image's disk. A clone is
