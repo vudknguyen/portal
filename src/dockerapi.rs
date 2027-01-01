@@ -2114,11 +2114,7 @@ impl Api {
         };
         let _ = client::control(&sandbox, &format!("hostname {hostname}"));
         if let Some(size) = shm_size(&body) {
-<<<<<<< HEAD
-            client::control(&sandbox, &format!("shm {size}")).map_err(&abandon)?;
-=======
             client::control(&sandbox, &format!("shm {size}")).map_err(abandon)?;
->>>>>>> origin/main
         }
         let gateway = match network {
             true => client::control_reply(&sandbox, "gateway")
@@ -2130,11 +2126,7 @@ impl Api {
         let trunk = usize::from(network);
         for (n, link) in links.iter().enumerate() {
             client::control(&sandbox, &format!("vlan eth{trunk} {} {} 255.255.255.0", n + 1, link.address))
-<<<<<<< HEAD
-                .map_err(&abandon)?;
-=======
                 .map_err(abandon)?;
->>>>>>> origin/main
         }
 
         // Published ports appear on localhost.
@@ -2164,21 +2156,12 @@ impl Api {
 
         self.refresh_hosts_with(Some((&id, &sandbox, &gateway)));
         if host_config["ReadonlyRootfs"].as_bool() == Some(true) {
-<<<<<<< HEAD
-            client::control(&sandbox, "readonly").map_err(&abandon)?;
-        }
-        // Last of the setup: after it the VM's disks cannot be opened.
-        let caps = capabilities(host_config).map_err(&abandon)?;
-        if caps.is_some() {
-            client::control(&sandbox, "confine").map_err(&abandon)?;
-=======
             client::control(&sandbox, "readonly").map_err(abandon)?;
         }
         // Last of the setup: after it the VM's disks cannot be opened.
         let caps = capabilities(host_config).map_err(abandon)?;
         if caps.is_some() {
             client::control(&sandbox, "confine").map_err(abandon)?;
->>>>>>> origin/main
         }
 
         // The container's main process.
@@ -2345,11 +2328,7 @@ impl Api {
             self.changed.notify_all();
         }
         for remote in &remotes {
-<<<<<<< HEAD
-            remote_volume(remote, &sandbox).map_err(&abandon)?;
-=======
             remote_volume(remote, &sandbox).map_err(abandon)?;
->>>>>>> origin/main
         }
         Ok((sandbox, mounts.names))
     }
