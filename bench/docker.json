@@ -1,0 +1,22 @@
+{
+ "daemon start": 33.55995798483491,
+ "engine VM boot, first image list": 806.0041670687497,
+ "VM boot, network none": 195.18,
+ "VM boot, network nat": 190.875,
+ "container create": 0.7025415543466806,
+ "container start": 224.71552097704262,
+ "container exit and wait": 5.4218125296756625,
+ "container remove": 0.4941044608131051,
+ "container, all steps": 232.31814557220787,
+ "docker run --rm": 250.04806194920093,
+ "run + first answer from the network": 246.2001875974238,
+ "start until a published port answers": 226.2231254717335,
+ "run with a volume": 279.9484374700114,
+ "compose up, 3 services": 744.3841248750687,
+ "compose down, 3 services": 87.51783287152648,
+ "exec": 1.391166471876204,
+ "list containers": 0.28541695792227983,
+ "inspect": 0.1775209093466401,
+ "list images": 50.322792027145624,
+ "remove a running container": 4.308333504013717
+}

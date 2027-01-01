@@ -35,7 +35,11 @@ fn errno() -> Errno {
 }
 
 fn check(rc: libc::c_int) -> Result<libc::c_int, Errno> {
-    if rc < 0 { Err(errno()) } else { Ok(rc) }
+    if rc < 0 {
+        Err(errno())
+    } else {
+        Ok(rc)
+    }
 }
 
 fn owned(fd: libc::c_int) -> Result<OwnedFd, Errno> {
@@ -306,7 +310,7 @@ impl Server {
                 out.extend_from_slice(&(fs.f_type as u32).to_le_bytes());
                 out.extend_from_slice(&(fs.f_bsize as u32).to_le_bytes());
                 for field in [fs.f_blocks, fs.f_bfree, fs.f_bavail, fs.f_files, fs.f_ffree] {
-                    out.extend_from_slice(&(field as u64).to_le_bytes());
+                    out.extend_from_slice(&field.to_le_bytes());
                 }
                 out.extend_from_slice(&[0u8; 8]);
                 out.extend_from_slice(&(fs.f_namelen as u32).to_le_bytes());
@@ -321,8 +325,11 @@ impl Server {
                 for field in [st.st_mode, st.st_uid, st.st_gid] {
                     out.extend_from_slice(&field.to_le_bytes());
                 }
-                let times = [st.st_atime, st.st_atime_nsec, st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec];
-                for field in [st.st_nlink as u64, st.st_rdev, st.st_size as u64, st.st_blksize as u64, st.st_blocks as u64] {
+                let times =
+                    [st.st_atime, st.st_atime_nsec, st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec];
+                for field in
+                    [st.st_nlink as u64, st.st_rdev, st.st_size as u64, st.st_blksize as u64, st.st_blocks as u64]
+                {
                     out.extend_from_slice(&field.to_le_bytes());
                 }
                 for field in times {
@@ -343,7 +350,9 @@ impl Server {
                 if valid & 0x6 != 0 {
                     let uid = if valid & 0x2 != 0 { uid } else { u32::MAX };
                     let gid = if valid & 0x4 != 0 { gid } else { u32::MAX };
-                    check(unsafe { libc::fchownat(fd, c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW) })?;
+                    check(unsafe {
+                        libc::fchownat(fd, c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW)
+                    })?;
                 }
                 if valid & 0x8 != 0 {
                     match &fid.file {
@@ -394,22 +403,23 @@ impl Server {
                 // is an ordinary file, never a device or a pipe, which
                 // would be opened in this VM.
                 let create = wanted | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-                let (file, path) = match owned(unsafe { libc::openat(dir.path.as_raw_fd(), name.as_ptr(), create, mode & 0o7777) }) {
-                    Ok(file) => {
-                        check(unsafe { libc::fchown(file.as_raw_fd(), dir.uid, gid) })?;
-                        let path = open_path(dir.path.as_raw_fd(), &name)?;
-                        (file, path)
-                    }
-                    Err(libc::EEXIST) if wanted & libc::O_EXCL == 0 => {
-                        let path = open_path(dir.path.as_raw_fd(), &name)?;
-                        if stat_of(path.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
-                            return Err(libc::EEXIST);
+                let (file, path) =
+                    match owned(unsafe { libc::openat(dir.path.as_raw_fd(), name.as_ptr(), create, mode & 0o7777) }) {
+                        Ok(file) => {
+                            check(unsafe { libc::fchown(file.as_raw_fd(), dir.uid, gid) })?;
+                            let path = open_path(dir.path.as_raw_fd(), &name)?;
+                            (file, path)
                         }
-                        let by_path = through_proc(path.as_raw_fd());
-                        (owned(unsafe { libc::open(by_path.as_ptr(), wanted) })?, path)
-                    }
-                    Err(e) => return Err(e),
-                };
+                        Err(libc::EEXIST) if wanted & libc::O_EXCL == 0 => {
+                            let path = open_path(dir.path.as_raw_fd(), &name)?;
+                            if stat_of(path.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
+                                return Err(libc::EEXIST);
+                            }
+                            let by_path = through_proc(path.as_raw_fd());
+                            (owned(unsafe { libc::open(by_path.as_ptr(), wanted) })?, path)
+                        }
+                        Err(e) => return Err(e),
+                    };
                 put_stat_qid(out, &stat_of(path.as_raw_fd())?);
                 out.extend_from_slice(&0u32.to_le_bytes());
                 // The handle now stands for the new file.
@@ -427,7 +437,14 @@ impl Server {
             18 => {
                 let dir = self.fid(m.u32()?)?;
                 let (name, mode, major, minor, gid) = (m.name()?, m.u32()?, m.u32()?, m.u32()?, m.u32()?);
-                check(unsafe { libc::mknodat(dir.path.as_raw_fd(), name.as_ptr(), mode & (libc::S_IFMT | 0o7777), libc::makedev(major, minor)) })?;
+                check(unsafe {
+                    libc::mknodat(
+                        dir.path.as_raw_fd(),
+                        name.as_ptr(),
+                        mode & (libc::S_IFMT | 0o7777),
+                        libc::makedev(major, minor),
+                    )
+                })?;
                 put_stat_qid(out, &self.give(dir, &name, gid)?);
             }
             // Tmkdir
@@ -441,7 +458,9 @@ impl Server {
             22 => {
                 let fid = self.fid(m.u32()?)?;
                 let mut target = vec![0u8; libc::PATH_MAX as usize];
-                let n = unsafe { libc::readlinkat(fid.path.as_raw_fd(), c"".as_ptr(), target.as_mut_ptr().cast(), target.len()) };
+                let n = unsafe {
+                    libc::readlinkat(fid.path.as_raw_fd(), c"".as_ptr(), target.as_mut_ptr().cast(), target.len())
+                };
                 if n < 0 {
                     return Err(errno());
                 }
@@ -460,7 +479,8 @@ impl Server {
                 // u64-aligned, as the kernel's entries are.
                 let mut entries = vec![0u64; 1024];
                 'fill: loop {
-                    let got = unsafe { libc::syscall(libc::SYS_getdents64, dir, entries.as_mut_ptr(), entries.len() * 8) };
+                    let got =
+                        unsafe { libc::syscall(libc::SYS_getdents64, dir, entries.as_mut_ptr(), entries.len() * 8) };
                     if got < 0 {
                         return Err(errno());
                     }
@@ -475,7 +495,8 @@ impl Server {
                         let next = &bytes[at + 8..at + 16];
                         let length = u16::from_le_bytes(bytes[at + 16..at + 18].try_into().unwrap()) as usize;
                         let kind = bytes[at + 18];
-                        let name = CStr::from_bytes_until_nul(&bytes[at + 19..at + length]).map_err(|_| libc::EIO)?.to_bytes();
+                        let name =
+                            CStr::from_bytes_until_nul(&bytes[at + 19..at + length]).map_err(|_| libc::EIO)?.to_bytes();
                         if out.len() - start + 13 + 8 + 1 + 2 + name.len() > room {
                             break 'fill;
                         }
@@ -493,7 +514,13 @@ impl Server {
             50 => {
                 let (number, data_only) = (m.u32()?, m.u32()?);
                 let fd = self.open_file(number)?.as_raw_fd();
-                check(unsafe { if data_only != 0 { libc::fdatasync(fd) } else { libc::fsync(fd) } })?;
+                check(unsafe {
+                    if data_only != 0 {
+                        libc::fdatasync(fd)
+                    } else {
+                        libc::fsync(fd)
+                    }
+                })?;
             }
             // Tlock and Tgetlock. The locks are held by the opened file,
             // so two clients, or two opens by one, exclude each other.
@@ -540,13 +567,23 @@ impl Server {
             70 => {
                 let (dir, target, name) = (self.fid(m.u32()?)?, self.fid(m.u32()?)?, m.name()?);
                 let by_path = through_proc(target.path.as_raw_fd());
-                check(unsafe { libc::linkat(libc::AT_FDCWD, by_path.as_ptr(), dir.path.as_raw_fd(), name.as_ptr(), libc::AT_SYMLINK_FOLLOW) })?;
+                check(unsafe {
+                    libc::linkat(
+                        libc::AT_FDCWD,
+                        by_path.as_ptr(),
+                        dir.path.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::AT_SYMLINK_FOLLOW,
+                    )
+                })?;
             }
             // Trenameat
             74 => {
                 let (from, old) = (self.fid(m.u32()?)?, m.name()?);
                 let (to, new) = (self.fid(m.u32()?)?, m.name()?);
-                check(unsafe { libc::renameat(from.path.as_raw_fd(), old.as_ptr(), to.path.as_raw_fd(), new.as_ptr()) })?;
+                check(unsafe {
+                    libc::renameat(from.path.as_raw_fd(), old.as_ptr(), to.path.as_raw_fd(), new.as_ptr())
+                })?;
             }
             // Tunlinkat
             76 => {
@@ -574,7 +611,14 @@ impl Server {
                 let fd = self.open_file(number)?.as_raw_fd();
                 let mut done = 0;
                 while done < data.len() {
-                    let n = unsafe { libc::pwrite(fd, data[done..].as_ptr().cast(), data.len() - done, (offset + done as u64) as libc::off_t) };
+                    let n = unsafe {
+                        libc::pwrite(
+                            fd,
+                            data[done..].as_ptr().cast(),
+                            data.len() - done,
+                            (offset + done as u64) as libc::off_t,
+                        )
+                    };
                     if n < 0 && done == 0 {
                         return Err(errno());
                     }

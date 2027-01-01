@@ -76,7 +76,9 @@ fn is_internal(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let s = v6.segments();
-            let v4 = |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8));
+            let v4 = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8))
+            };
             // Forms that carry an IPv4 address inside are judged by that
             // address, and only where the layout is unambiguous: mapped,
             // compatible, well-known NAT64 (/96) and 6to4. The other
@@ -85,9 +87,12 @@ fn is_internal(ip: IpAddr) -> bool {
             if (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] != [0; 4]) || (s[0] == 0x2001 && s[1] < 0x200) {
                 return true;
             }
-            let embedded = if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) && (s[6], s[7]) != (0, 0) && (s[6], s[7]) != (0, 1) {
-                Some(v4(s[6], s[7]))
-            } else if s[0] == 0x64 && s[1] == 0xff9b {
+            let embedded = if s[..5] == [0; 5]
+                && (s[5] == 0xffff || s[5] == 0)
+                && (s[6], s[7]) != (0, 0)
+                && (s[6], s[7]) != (0, 1)
+                || s[0] == 0x64 && s[1] == 0xff9b
+            {
                 Some(v4(s[6], s[7]))
             } else if s[0] == 0x2002 {
                 Some(v4(s[1], s[2]))
@@ -206,9 +211,17 @@ pub fn serve(guest: File, policy: &Policy) {
         }
     } else if target.starts_with("https://") {
         // Some simple clients (busybox wget) cannot tunnel HTTPS through a proxy.
-        return refuse(&guest, "400 Bad Request", "Portal: HTTPS must be tunnelled with CONNECT; this client does not support HTTPS through a proxy");
+        return refuse(
+            &guest,
+            "400 Bad Request",
+            "Portal: HTTPS must be tunnelled with CONNECT; this client does not support HTTPS through a proxy",
+        );
     } else {
-        return refuse(&guest, "400 Bad Request", "Portal: this is an HTTP proxy; send an absolute http:// URL or CONNECT");
+        return refuse(
+            &guest,
+            "400 Bad Request",
+            "Portal: this is an HTTP proxy; send an absolute http:// URL or CONNECT",
+        );
     };
     let Some((host, port)) = split_host_port(authority, if tunnel { 443 } else { 80 }) else {
         return refuse(&guest, "400 Bad Request", "Portal: bad destination");
@@ -263,8 +276,29 @@ mod tests {
 
     #[test]
     fn internal_addresses() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.64.1", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1", "100.64.0.1",
-            "0.1.2.3", "::10.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::a00:1", "64:ff9b:1::101:101", "64:ff9b:0:1::101:101", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2002:c0a8:101::1", "fec0::1", "::", "fe80::1", "ff02::1", "240.0.0.1"] {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.64.1",
+            "169.254.169.254",
+            "::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+            "100.64.0.1",
+            "0.1.2.3",
+            "::10.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1::101:101",
+            "64:ff9b:0:1::101:101",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2002:c0a8:101::1",
+            "fec0::1",
+            "::",
+            "fe80::1",
+            "ff02::1",
+            "240.0.0.1",
+        ] {
             assert!(is_internal(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["1.1.1.1", "151.101.0.223", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1"] {
@@ -274,7 +308,14 @@ mod tests {
 
     #[test]
     fn forwarded_request_uses_the_checked_host() {
-        let headers = ["Host: evil.example", "host : also-evil.example", "User-Agent: t", "Proxy-Connection: keep-alive", "Connection: keep-alive", ""];
+        let headers = [
+            "Host: evil.example",
+            "host : also-evil.example",
+            "User-Agent: t",
+            "Proxy-Connection: keep-alive",
+            "Connection: keep-alive",
+            "",
+        ];
         let out = origin_request("GET", "/x", "HTTP/1.1", "pypi.org", 80, &headers);
         assert_eq!(out, "GET /x HTTP/1.1\r\nHost: pypi.org\r\nUser-Agent: t\r\nConnection: close\r\n\r\n");
         assert!(origin_request("GET", "/", "HTTP/1.1", "a.com", 8080, &[]).contains("Host: a.com:8080\r\n"));

@@ -53,6 +53,7 @@ MCP server for coding agents.
 ```sh
 cargo test -p portal -p portal-proto
 sh scripts/smoke-vm-docker.sh     # end to end; needs a Mac that can start VMs
+scripts/bench-docker.py           # how long starts, stops and requests take
 ```
 
 The smoke suites run in a Portal home of their own (`~/.portal-test`), so
@@ -61,9 +62,16 @@ they leave your containers alone.
 ## Contributing
 
 Issues and pull requests are welcome; the templates ask for what helps. CI
-builds and unit-tests every pull request on macOS; please run the smoke
-suites that cover your change before asking for review. Report security
-problems privately (see [SECURITY.md](SECURITY.md)).
+checks formatting and lint, builds and unit-tests every pull request on
+macOS; please run the smoke suites that cover your change before asking for
+review.
+
+Formatting (rustfmt, swift-format) and lint (clippy, Swift compiler
+warnings) are enforced: any warning fails CI. Run `sh scripts/lint.sh` to
+check as CI does, or `sh scripts/lint.sh --fix` to format and apply
+clippy's fixes.
+
+Report security problems privately (see [SECURITY.md](SECURITY.md)).
 
 ## License
 

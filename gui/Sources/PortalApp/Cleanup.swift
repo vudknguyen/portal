@@ -19,11 +19,18 @@ struct CleanupView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Clean-up")
-        .navigationSubtitle(leftBehind == 0 ? "Nothing left behind by agents" : "\(counted(leftBehind, "container")) left running by agents")
+        .navigationSubtitle(
+            leftBehind == 0
+                ? "Nothing left behind by agents" : "\(counted(leftBehind, "container")) left running by agents"
+        )
         .toolbar {
             ToolbarItem {
-                Button { store.loadCleanup(images: withImages) } label: { Label("Check Again", systemImage: "arrow.clockwise") }
-                    .help("Check the rules again")
+                Button {
+                    store.loadCleanup(images: withImages)
+                } label: {
+                    Label("Check Again", systemImage: "arrow.clockwise")
+                }
+                .help("Check the rules again")
             }
         }
         .onAppear { store.loadCleanup() }
@@ -36,8 +43,12 @@ struct CleanupView: View {
     private var now: some View {
         SwiftUI.Section("Would be cleaned now") {
             if store.cleanupPlan.isEmpty {
-                Text(withImages && store.cleanupImagesChecked ? "Nothing: no rule applies to any container, volume or image." : "Nothing: no rule applies to any container or volume.")
-                    .foregroundStyle(.secondary)
+                Text(
+                    withImages && store.cleanupImagesChecked
+                        ? "Nothing: no rule applies to any container, volume or image."
+                        : "Nothing: no rule applies to any container or volume."
+                )
+                .foregroundStyle(.secondary)
             }
             ForEach(Array(store.cleanupPlan.enumerated()), id: \.offset) { _, step in
                 StepRow(step: step)
@@ -45,7 +56,9 @@ struct CleanupView: View {
             HStack {
                 Toggle("Include images", isOn: $withImages)
                     .toggleStyle(.checkbox)
-                    .help("Images and the build cache are checked by themselves whenever the image engine has been idle for a while; this checks them now, starting the engine")
+                    .help(
+                        "Images and the build cache are checked by themselves whenever the image engine has been idle for a while; this checks them now, starting the engine"
+                    )
                     .onChange(of: withImages) { store.loadCleanup(images: withImages) }
                 Spacer()
                 Button(store.cleaning ? "Cleaning…" : "Clean Up Now") { store.cleanNow(images: withImages) }
@@ -86,7 +99,8 @@ struct StepRow: View {
                     Text(text("Kind").replacingOccurrences(of: "-", with: " ")).foregroundStyle(.secondary)
                     Text(text("What")).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                 }
-                Text(failed ? text("Result") : text("Why")).font(.callout).foregroundStyle(failed ? Color.red : Color.secondary)
+                Text(failed ? text("Result") : text("Why")).font(.callout).foregroundStyle(
+                    failed ? Color.red : Color.secondary)
                 Text("Rule: " + text("Rule")).font(.caption).foregroundStyle(.tertiary)
             }
             Spacer(minLength: 8)
@@ -136,13 +150,19 @@ struct RulesEditor: View {
 
     var body: some View {
         SwiftUI.Section {
-            Toggle(isOn: Binding(get: { enabled }, set: { on in
-                var changed = rules
-                changed["enabled"] = on
-                store.saveRules(changed)
-            })) {
+            Toggle(
+                isOn: Binding(
+                    get: { enabled },
+                    set: { on in
+                        var changed = rules
+                        changed["enabled"] = on
+                        store.saveRules(changed)
+                    })
+            ) {
                 Text("Clean up automatically")
-                Text("Coding agents start containers, build images and make volumes, then move on. These rules stop and remove what they leave; what you made yourself is left alone unless a rule says all containers. Label anything dev.portal.keep=true to keep it.")
+                Text(
+                    "Coding agents start containers, build images and make volumes, then move on. These rules stop and remove what they leave; what you made yourself is left alone unless a rule says all containers. Label anything dev.portal.keep=true to keep it."
+                )
             }
             .toggleStyle(.switch)
         }
@@ -205,7 +225,8 @@ struct RuleRow: View {
         let action = (rule["then"] as? String ?? "").capitalized
         if let containers = rule["containers"] as? [String: Any] {
             let by = containers["created_by"] as? String ?? "anyone"
-            let whose = by == "anyone" ? "all containers" : by == "agent" ? "containers an agent made" : "containers \(by) made"
+            let whose =
+                by == "anyone" ? "all containers" : by == "agent" ? "containers an agent made" : "containers \(by) made"
             return "\(action) \(whose)" + ((containers["project"] as? String).map { " in \($0)" } ?? "")
         }
         if let volumes = rule["volumes"] as? [String: Any] {
@@ -241,13 +262,18 @@ struct RuleRow: View {
                     Text(value == 1 ? field.unit.0 : field.unit.1).foregroundStyle(.secondary)
                     if !field.after.isEmpty { Text(field.after).foregroundStyle(.secondary) }
                 }
-                Toggle("", isOn: Binding(get: { on }, set: { value in
-                    if value, rule["volumes"] != nil {
-                        confirming = true
-                    } else {
-                        turn(value)
-                    }
-                }))
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { on },
+                        set: { value in
+                            if value, rule["volumes"] != nil {
+                                confirming = true
+                            } else {
+                                turn(value)
+                            }
+                        })
+                )
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()
@@ -263,7 +289,9 @@ struct RuleRow: View {
         .confirmationDialog("Remove volumes agents left?", isPresented: $confirming) {
             Button("Turn On", role: .destructive) { turn(true) }
         } message: {
-            Text("A volume's data is deleted with it and cannot be pulled or built again. Only volumes an agent made are removed, never ones you made, and only once no container has used them for as long as the rule says, counted from when this rule first saw them unused. Label a volume dev.portal.keep=true to keep it.")
+            Text(
+                "A volume's data is deleted with it and cannot be pulled or built again. Only volumes an agent made are removed, never ones you made, and only once no container has used them for as long as the rule says, counted from when this rule first saw them unused. Label a volume dev.portal.keep=true to keep it."
+            )
         }
     }
 

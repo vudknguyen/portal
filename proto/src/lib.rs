@@ -14,7 +14,8 @@
 //!
 //! Or with CONNECT, whose payload names a socket inside the guest
 //! (`unix:/path` or `tcp:host:port`). After the EXIT 0 reply the stream is a
-//! raw byte tunnel to that socket, with no further framing.
+//! raw byte tunnel to that socket, with no further framing. With
+//! `udp:host:port` every datagram, either way, is a frame (of any kind).
 //!
 //! Two more CONNECT targets pass a volume from the VM that holds its disk
 //! to another: `volume:/path` makes the stream a 9P2000.L connection to a
@@ -104,6 +105,8 @@ pub struct ExecRequest {
     /// The capabilities the command may hold, one bit per capability number.
     /// Without it the command keeps them all.
     pub caps: Option<u64>,
+    /// Set Linux no_new_privs before running this command.
+    pub no_new_privileges: bool,
     /// The command outlives its session: it runs on when the connection is
     /// lost, and its output and exit code wait for a session that opens
     /// with ATTACH. One command per guest can be kept.
@@ -155,7 +158,7 @@ impl ExecRequest {
             b.extend_from_slice(&n.to_le_bytes());
         }
         // Later additions: a word of flags, then what the flags announce.
-        let flags = u32::from(self.caps.is_some()) | u32::from(self.keep) << 1;
+        let flags = u32::from(self.caps.is_some()) | u32::from(self.keep) << 1 | u32::from(self.no_new_privileges) << 2;
         b.extend_from_slice(&flags.to_le_bytes());
         if let Some(caps) = self.caps {
             b.extend_from_slice(&caps.to_le_bytes());
@@ -166,9 +169,7 @@ impl ExecRequest {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut c = Cursor(bytes);
         let argv = (0..c.u32()?).map(|_| c.string()).collect::<Option<Vec<_>>>()?;
-        let env = (0..c.u32()?)
-            .map(|_| Some((c.string()?, c.string()?)))
-            .collect::<Option<Vec<_>>>()?;
+        let env = (0..c.u32()?).map(|_| Some((c.string()?, c.string()?))).collect::<Option<Vec<_>>>()?;
         let cwd = Some(c.string()?).filter(|s| !s.is_empty());
         let user = Some(c.string()?).filter(|s| !s.is_empty());
         let (on, rows, cols) = (c.u32()?, c.u32()? as u16, c.u32()? as u16);
@@ -178,7 +179,16 @@ impl ExecRequest {
             0 => None,
             _ => Some(u64::from_le_bytes(*c.0.first_chunk::<8>()?)),
         };
-        (!argv.is_empty()).then_some(Self { argv, env, cwd, user, tty, caps, keep: flags & 2 != 0 })
+        (!argv.is_empty()).then_some(Self {
+            argv,
+            env,
+            cwd,
+            user,
+            tty,
+            caps,
+            keep: flags & 2 != 0,
+            no_new_privileges: flags & 4 != 0,
+        })
     }
 }
 
@@ -195,10 +205,11 @@ mod tests {
             user: Some("1000:1000".into()),
             tty: Some((24, 80)),
             caps: Some(0xa80425fb),
+            no_new_privileges: true,
             keep: true,
         };
         assert_eq!(ExecRequest::decode(&req.encode()), Some(req.clone()));
-        let all = ExecRequest { caps: None, ..req };
+        let all = ExecRequest { caps: None, no_new_privileges: false, ..req };
         assert_eq!(ExecRequest::decode(&all.encode()), Some(all));
         assert_eq!(ExecRequest::decode(&[1, 0, 0]), None);
         assert_eq!(ExecRequest::decode(&ExecRequest::default().encode()), None);

@@ -19,11 +19,8 @@ fn connect_daemon() -> Result<UnixStream, String> {
     }
     // Not running: start it detached, logging to portald.log.
     std::fs::create_dir_all(paths::home()).map_err(|e| e.to_string())?;
-    let log = std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(paths::daemon_log())
-        .map_err(|e| e.to_string())?;
+    let log =
+        std::fs::File::options().create(true).append(true).open(paths::daemon_log()).map_err(|e| e.to_string())?;
     Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
         .arg("daemon")
         // Not read: it says, in a process list, which home this daemon is
@@ -67,7 +64,8 @@ pub fn connect(id: &str) -> Result<UnixStream, String> {
     if !paths::is_safe_name(sandbox) {
         return Err(format!("invalid sandbox id: {id}"));
     }
-    let mut stream = UnixStream::connect(paths::sandbox_socket(sandbox)).map_err(|_| format!("no such sandbox: {sandbox}"))?;
+    let mut stream =
+        UnixStream::connect(paths::sandbox_socket(sandbox)).map_err(|_| format!("no such sandbox: {sandbox}"))?;
     if let Some(cell) = cell {
         proto::write_frame(&mut stream, proto::CELL, cell.as_bytes()).map_err(|e| e.to_string())?;
     }

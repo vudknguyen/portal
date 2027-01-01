@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end checks for disk images, fork, snapshot and NAT networking.
-# Needs the alpine image: scripts/mk-image.sh alpine
+# Builds a throwaway Alpine disk image in the test home and removes it after.
 cd "$(dirname "$0")/.."
 . scripts/test-home.sh
 P=target/release/portal
@@ -9,7 +9,10 @@ check() { # check <name> <expected> <actual>
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected '$2', got '$3'"; fails=$((fails + 1)); fi
 }
 
-a=$($P create --image alpine)
+alpine="smoke-alpine-$$"
+sh scripts/mk-image.sh "$alpine" alpine >/dev/null || { echo "FAIL could not build the alpine test image"; exit 1; }
+
+a=$($P create --image "$alpine")
 check "root is the ext4 disk" "/dev/vda ext4" "$($P exec "$a" -- sh -c 'mount | grep " / "' | cut -d' ' -f1,5)"
 check "alpine userland" "1" "$($P exec "$a" -- sh -c 'test -x /sbin/apk && grep -c . /etc/alpine-release')"
 check "no network by default" "lo" "$($P exec "$a" ls /sys/class/net | tr '\n' ' ' | sed 's/ $//')"
@@ -38,18 +41,18 @@ $P snapshot "$a" "$snap" 2>/dev/null; check "snapshot will not overwrite an imag
 m=$($P create); $P fork "$m" 2>/dev/null; check "fork of a memory-only sandbox is refused" 125 $?
 
 # Fresh sandboxes never see another sandbox's writes.
-d=$($P create --image alpine)
+d=$($P create --image "$alpine")
 check "fresh sandbox is clean" 0 "$($P exec "$d" -- sh -c 'ls /root | wc -l' | tr -d ' ')"
 
 # Network on request.
-n=$($P create --image alpine --net nat)
+n=$($P create --image "$alpine" --net nat)
 check "nat sandbox has an address" 1 "$($P exec "$n" -- sh -c 'ip -4 addr show eth0 | grep -c "inet "')"
 check "nat sandbox resolves and fetches" 1 "$($P exec --timeout 30 "$n" -- sh -c 'wget -q -O - http://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz | wc -c | awk "{ print (\$1 > 100000) }"')"
 $P create --net bogus 2>/dev/null; check "unknown network mode is refused" 125 $?
 
 # Filtered network: no device, only allowlisted hosts through the proxy.
 index=dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz
-f=$($P create --image alpine --net filtered --allow dl-cdn.alpinelinux.org --allow localhost:19999)
+f=$($P create --image "$alpine" --net filtered --allow dl-cdn.alpinelinux.org --allow localhost:19999)
 check "filtered sandbox has no network device" "lo" "$($P exec "$f" ls /sys/class/net | tr '\n' ' ' | sed 's/ $//')"
 check "filtered: allowed host over http" 1 "$($P exec --timeout 30 "$f" -- sh -c "wget -q -O - http://$index | wc -c" | awk '{ print ($1 > 100000) }')"
 connect() { $P exec --timeout 30 "$f" -- sh -c "printf 'CONNECT $1 HTTP/1.1\r\n\r\n' | nc -w 5 127.0.0.1 3128 | head -1 | cut -d' ' -f2"; }
@@ -69,6 +72,7 @@ check "disk clones are deleted with their sandboxes" 0 "$(ls "${PORTAL_HOME:-$HO
 $P rmi "$snap"
 check "removed image is gone" 0 "$($P images | grep -c "^$snap ")"
 $P rmi minimal 2>/dev/null; check "the stock image cannot be removed" 125 $?
+$P rmi "$alpine" >/dev/null
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"
 exit "$fails"

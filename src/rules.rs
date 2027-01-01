@@ -21,7 +21,7 @@
 //! decides; the Docker API (`dockerapi`) gathers the facts and carries the
 //! plan out.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,12 +45,19 @@ pub enum Images {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
-    Containers { created_by: Who, project: Option<String> },
+    Containers {
+        created_by: Who,
+        project: Option<String>,
+    },
     Images(Images),
     /// Volumes an agent made (never `Anyone`: one a person made may hold
     /// the only copy of their data).
-    Volumes { created_by: Who },
-    BuildCache { max_bytes: u64 },
+    Volumes {
+        created_by: Who,
+    },
+    BuildCache {
+        max_bytes: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,10 +137,10 @@ fn volume_rule() -> Value {
 /// Saved rules, with the kinds of rule added since they were saved (off):
 /// so they show up to be turned on.
 pub fn with_new_kinds(mut value: Value) -> Value {
-    if let Some(rules) = value["rules"].as_array_mut() {
-        if !rules.iter().any(|r| r.get("volumes").is_some()) {
-            rules.push(volume_rule());
-        }
+    if let Some(rules) = value["rules"].as_array_mut()
+        && !rules.iter().any(|r| r.get("volumes").is_some())
+    {
+        rules.push(volume_rule());
     }
     value
 }
@@ -143,7 +150,11 @@ impl Rules {
         let rules = value["rules"].as_array().ok_or("rules: a list is needed")?;
         Ok(Rules {
             enabled: value["enabled"].as_bool().unwrap_or(true),
-            rules: rules.iter().enumerate().map(|(i, rule)| Rule::parse(rule).map_err(|e| format!("rule {}: {e}", i + 1))).collect::<Result<_, _>>()?,
+            rules: rules
+                .iter()
+                .enumerate()
+                .map(|(i, rule)| Rule::parse(rule).map_err(|e| format!("rule {}: {e}", i + 1)))
+                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -151,7 +162,9 @@ impl Rules {
 impl Rule {
     fn parse(value: &Value) -> Result<Rule, String> {
         let name = value["name"].as_str().filter(|n| !n.is_empty()).ok_or("a name is needed")?.to_string();
-        let minutes = |key: &str, per: u64| value["when"][key].as_f64().filter(|n| *n >= 0.0).map(|n| Duration::from_secs_f64(n * per as f64 * 60.0));
+        let minutes = |key: &str, per: u64| {
+            value["when"][key].as_f64().filter(|n| *n >= 0.0).map(|n| Duration::from_secs_f64(n * per as f64 * 60.0))
+        };
         let when = [
             ("agent_gone_minutes", 1, When::AgentGone as fn(Duration) -> When),
             ("stopped_minutes", 1, When::Stopped),
@@ -176,9 +189,13 @@ impl Rule {
                 Some("agent") => Who::Agent,
                 Some(name) => Who::Named(name.to_string()),
             };
-            let when = when.ok_or("when: agent_gone_minutes, stopped_minutes, stopped_hours, running_hours or idle_minutes")?;
+            let when =
+                when.ok_or("when: agent_gone_minutes, stopped_minutes, stopped_hours, running_hours or idle_minutes")?;
             if matches!(when, When::Age(_) | When::Unused(_)) || then == Action::Prune {
-                return Err("containers are stopped, put to sleep or removed, after agent_gone, stopped, running or idle".into());
+                return Err(
+                    "containers are stopped, put to sleep or removed, after agent_gone, stopped, running or idle"
+                        .into(),
+                );
             }
             let project = containers.get("project").and_then(Value::as_str).map(String::from);
             (Target::Containers { created_by, project }, when)
@@ -189,7 +206,8 @@ impl Rule {
                 "unused" => Images::Unused,
                 other => return Err(format!("images: dangling, built-by-agent or unused, not {other}")),
             };
-            let when = when.filter(|w| matches!(w, When::Age(_) | When::Unused(_))).ok_or("when: age_hours or unused_days")?;
+            let when =
+                when.filter(|w| matches!(w, When::Age(_) | When::Unused(_))).ok_or("when: age_hours or unused_days")?;
             if then != Action::Remove {
                 return Err("images are removed".into());
             }
@@ -198,7 +216,11 @@ impl Rule {
             let created_by = match volumes.get("created_by").and_then(Value::as_str) {
                 Some("agent") => Who::Agent,
                 Some(name) if name != "anyone" => Who::Named(name.to_string()),
-                _ => return Err("volumes: created_by agent or an agent's name; volumes people made are never removed".into()),
+                _ => {
+                    return Err(
+                        "volumes: created_by agent or an agent's name; volumes people made are never removed".into()
+                    );
+                }
             };
             let when = when.filter(|w| matches!(w, When::Unused(_))).ok_or("when: unused_days")?;
             if then != Action::Remove {
@@ -299,7 +321,13 @@ fn size(b: u64) -> String {
 
 /// What the rules say to do now. A container, image or volume is handled
 /// by the first rule that takes it.
-pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts], volumes: &[VolumeFacts], cache_bytes: Option<u64>) -> Vec<Step> {
+pub fn plan(
+    rules: &Rules,
+    containers: &[ContainerFacts],
+    images: &[ImageFacts],
+    volumes: &[VolumeFacts],
+    cache_bytes: Option<u64>,
+) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     if !rules.enabled {
         return steps;
@@ -322,14 +350,33 @@ pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts],
                         continue;
                     }
                     let why = match rule.when {
-                        When::AgentGone(limit) => c.agent_gone.filter(|gone| *gone >= limit).map(|gone| format!("{} that started it ended {} ago", c.created_by.as_deref().unwrap_or("the agent"), ago(gone))),
-                        When::Stopped(limit) => c.stopped_for.filter(|d| *d >= limit).map(|d| format!("stopped for {}", ago(d))),
-                        When::Running(limit) => c.running_for.filter(|d| *d >= limit).map(|d| format!("running for {}", ago(d))),
-                        When::Idle(limit) => c.idle_for.filter(|d| *d >= limit).map(|d| format!("unused for {}", ago(d))),
+                        When::AgentGone(limit) => c.agent_gone.filter(|gone| *gone >= limit).map(|gone| {
+                            format!(
+                                "{} that started it ended {} ago",
+                                c.created_by.as_deref().unwrap_or("the agent"),
+                                ago(gone)
+                            )
+                        }),
+                        When::Stopped(limit) => {
+                            c.stopped_for.filter(|d| *d >= limit).map(|d| format!("stopped for {}", ago(d)))
+                        }
+                        When::Running(limit) => {
+                            c.running_for.filter(|d| *d >= limit).map(|d| format!("running for {}", ago(d)))
+                        }
+                        When::Idle(limit) => {
+                            c.idle_for.filter(|d| *d >= limit).map(|d| format!("unused for {}", ago(d)))
+                        }
                         _ => None,
                     };
                     if let Some(why) = why {
-                        steps.push(Step { rule: rule.name.clone(), action: rule.then, kind: "container", id: c.id.clone(), what: c.name.clone(), why });
+                        steps.push(Step {
+                            rule: rule.name.clone(),
+                            action: rule.then,
+                            kind: "container",
+                            id: c.id.clone(),
+                            what: c.name.clone(),
+                            why,
+                        });
                     }
                 }
             }
@@ -345,7 +392,9 @@ pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts],
                     };
                     let age = image.built_ago.unwrap_or(image.age);
                     let why = match rule.when {
-                        When::Age(limit) if matches && image.age >= limit => Some(format!("untagged, made {} ago", ago(image.age))),
+                        When::Age(limit) if matches && image.age >= limit => {
+                            Some(format!("untagged, made {} ago", ago(image.age)))
+                        }
                         When::Unused(limit) if matches && age >= limit => Some(match &image.built_by {
                             Some(agent) => format!("built by {agent} {} ago; no container uses it", ago(age)),
                             None => format!("made {} ago; no container uses it", ago(age)),
@@ -353,8 +402,19 @@ pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts],
                         _ => None,
                     };
                     if let Some(why) = why {
-                        let what = image.tags.first().cloned().unwrap_or_else(|| image.id.trim_start_matches("sha256:").chars().take(12).collect());
-                        steps.push(Step { rule: rule.name.clone(), action: Action::Remove, kind: "image", id: image.id.clone(), what, why });
+                        let what = image
+                            .tags
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| image.id.trim_start_matches("sha256:").chars().take(12).collect());
+                        steps.push(Step {
+                            rule: rule.name.clone(),
+                            action: Action::Remove,
+                            kind: "image",
+                            id: image.id.clone(),
+                            what,
+                            why,
+                        });
                     }
                 }
             }
@@ -370,14 +430,31 @@ pub fn plan(rules: &Rules, containers: &[ContainerFacts], images: &[ImageFacts],
                     let Some(unused) = v.unused_for.filter(|d| by && *d >= limit) else { continue };
                     let id = format!("volume:{}", v.name);
                     if !taken(&steps, &id) {
-                        let why = format!("made by {agent}; no container has used it for {} ({})", ago(unused), size(v.bytes));
-                        steps.push(Step { rule: rule.name.clone(), action: Action::Remove, kind: "volume", id, what: v.name.clone(), why });
+                        let why = format!(
+                            "made by {agent}; no container has used it for {} ({})",
+                            ago(unused),
+                            size(v.bytes)
+                        );
+                        steps.push(Step {
+                            rule: rule.name.clone(),
+                            action: Action::Remove,
+                            kind: "volume",
+                            id,
+                            what: v.name.clone(),
+                            why,
+                        });
                     }
                 }
             }
             Target::BuildCache { max_bytes } => {
                 if let Some(size) = cache_bytes.filter(|size| size > max_bytes) {
-                    let gb = |b: u64| if b >= 1 << 30 { format!("{:.1} GB", b as f64 / (1u64 << 30) as f64) } else { format!("{} MB", b >> 20) };
+                    let gb = |b: u64| {
+                        if b >= 1 << 30 {
+                            format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
+                        } else {
+                            format!("{} MB", b >> 20)
+                        }
+                    };
                     steps.push(Step {
                         rule: rule.name.clone(),
                         action: Action::Prune,
@@ -400,7 +477,13 @@ mod tests {
     const MIN: Duration = Duration::from_secs(60);
 
     fn agent_container(id: &str) -> ContainerFacts {
-        ContainerFacts { id: id.into(), name: id.into(), created_by: Some("Codex".into()), running: true, ..Default::default() }
+        ContainerFacts {
+            id: id.into(),
+            name: id.into(),
+            created_by: Some("Codex".into()),
+            running: true,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -420,9 +503,15 @@ mod tests {
         assert!(bad(json!({ "containers": {}, "when": { "idle_minutes": 5 }, "then": "stop" })));
         // Volumes: only an agent's, only removed, only when unused.
         assert!(bad(json!({ "name": "x", "volumes": {}, "when": { "unused_days": 1 }, "then": "remove" })));
-        assert!(bad(json!({ "name": "x", "volumes": { "created_by": "anyone" }, "when": { "unused_days": 1 }, "then": "remove" })));
-        assert!(bad(json!({ "name": "x", "volumes": { "created_by": "agent" }, "when": { "age_hours": 1 }, "then": "remove" })));
-        assert!(bad(json!({ "name": "x", "volumes": { "created_by": "agent" }, "when": { "unused_days": 1 }, "then": "prune" })));
+        assert!(bad(
+            json!({ "name": "x", "volumes": { "created_by": "anyone" }, "when": { "unused_days": 1 }, "then": "remove" })
+        ));
+        assert!(bad(
+            json!({ "name": "x", "volumes": { "created_by": "agent" }, "when": { "age_hours": 1 }, "then": "remove" })
+        ));
+        assert!(bad(
+            json!({ "name": "x", "volumes": { "created_by": "agent" }, "when": { "unused_days": 1 }, "then": "prune" })
+        ));
     }
 
     #[test]
@@ -457,7 +546,8 @@ mod tests {
 
     #[test]
     fn saved_rules_get_the_volume_rule() {
-        let saved = json!({ "rules": [{ "name": "x", "images": "dangling", "when": { "age_hours": 1 }, "then": "remove" }] });
+        let saved =
+            json!({ "rules": [{ "name": "x", "images": "dangling", "when": { "age_hours": 1 }, "then": "remove" }] });
         let rules = with_new_kinds(saved);
         assert_eq!(rules["rules"].as_array().unwrap().len(), 2);
         assert_eq!(rules["rules"][1]["enabled"], false);
@@ -492,8 +582,23 @@ mod tests {
         let day = 24 * 60 * MIN;
         let images = [
             ImageFacts { id: "a".into(), age: 2 * 60 * MIN, ..Default::default() },
-            ImageFacts { id: "b".into(), tags: vec!["app:1".into()], age: 8 * day, built_by: Some("Claude Code".into()), built_ago: Some(8 * day), ..Default::default() },
-            ImageFacts { id: "c".into(), tags: vec!["app:2".into()], age: 8 * day, built_by: Some("Claude Code".into()), built_ago: Some(8 * day), used: true, ..Default::default() },
+            ImageFacts {
+                id: "b".into(),
+                tags: vec!["app:1".into()],
+                age: 8 * day,
+                built_by: Some("Claude Code".into()),
+                built_ago: Some(8 * day),
+                ..Default::default()
+            },
+            ImageFacts {
+                id: "c".into(),
+                tags: vec!["app:2".into()],
+                age: 8 * day,
+                built_by: Some("Claude Code".into()),
+                built_ago: Some(8 * day),
+                used: true,
+                ..Default::default()
+            },
             ImageFacts { id: "d".into(), tags: vec!["nginx:1".into()], age: 30 * day, ..Default::default() },
         ];
         let steps = plan(&rules, &[], &images, &[], Some(6 << 30));

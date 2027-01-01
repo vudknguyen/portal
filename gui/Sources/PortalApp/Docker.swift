@@ -13,7 +13,11 @@ struct DockerError: LocalizedError {
 final class Connection {
     private let fd: Int32
     private var buffer = Data()
-    private enum Body { case none, length(Int), chunked, untilClose }
+    private enum Body {
+        case none
+        case length(Int)
+        case chunked, untilClose
+    }
     private var body = Body.none
     private(set) var status = 0
 
@@ -125,7 +129,9 @@ final class Connection {
             body = .length(left - data.count)
             return data
         case .chunked:
-            guard let sizeLine = line(), let size = Int(sizeLine.split(separator: ";").first ?? "", radix: 16) else { return nil }
+            guard let sizeLine = line(), let size = Int(sizeLine.split(separator: ";").first ?? "", radix: 16) else {
+                return nil
+            }
             if size == 0 {
                 body = .none
                 return nil
@@ -184,7 +190,9 @@ struct Docker {
     func open(_ path: String, method: String = "GET") throws -> Connection {
         let connection = try Connection(socketPath: socketPath)
         try connection.send(method, path)
-        guard connection.status == 200 else { throw DockerError(message: "Portal returned HTTP status \(connection.status)") }
+        guard connection.status == 200 else {
+            throw DockerError(message: "Portal returned HTTP status \(connection.status)")
+        }
         return connection
     }
 }

@@ -27,7 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{client, paths};
 
@@ -139,7 +139,8 @@ impl Mac {
                 return 0;
             }
             // FNV-1a: stable across runs, unlike the standard hasher.
-            let hash = home.to_string_lossy().bytes().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x01000193));
+            let hash =
+                home.to_string_lossy().bytes().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x01000193));
             1 + (hash % 15) as u8
         })
     }
@@ -152,21 +153,58 @@ impl Mac {
     /// the two cannot meet in ordinary use. The usual home takes .254 down
     /// to .155; any other home .154 down to .115.
     fn fallback(&self) -> Option<String> {
+        let gateway = Mac::gateway();
+        let [a, b, c, _] = gateway.octets();
+        let (top, count) = if Mac::home_block() == 0 { (254, 100) } else { (154, 40) };
+        (self.0 < count).then(|| format!("{a}.{b}.{c}.{}:{gateway}", top - self.0))
+    }
+
+    /// The Mac's address on the NAT network: 192.168.64.1 unless it has been
+    /// changed in the system's settings for shared VM networks.
+    fn gateway() -> std::net::Ipv4Addr {
         static GATEWAY: std::sync::OnceLock<std::net::Ipv4Addr> = std::sync::OnceLock::new();
-        // The network's address is 192.168.64.1 unless it has been changed
-        // in the system's settings for shared VM networks.
-        let gateway = GATEWAY.get_or_init(|| {
+        *GATEWAY.get_or_init(|| {
             Command::new("/usr/bin/defaults")
                 .args(["read", "/Library/Preferences/SystemConfiguration/com.apple.vmnet.plist", "Shared_Net_Address"])
                 .output()
                 .ok()
                 .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
                 .unwrap_or(std::net::Ipv4Addr::new(192, 168, 64, 1))
-        });
-        let [a, b, c, _] = gateway.octets();
-        let (top, count) = if Mac::home_block() == 0 { (254, 100) } else { (154, 40) };
-        (self.0 < count).then(|| format!("{a}.{b}.{c}.{}:{gateway}", top - self.0))
+        })
     }
+
+    /// The address macOS has already leased to this MAC, as
+    /// `ADDRESS:GATEWAY`, if the lease is good for a while yet. The VM uses
+    /// it from the start and renews it on the side, rather than have every
+    /// boot wait for DHCP, which takes longer than the kernel does.
+    fn lease(&self) -> Option<String> {
+        // PORTAL_LEASES names another file, for the smoke suite to be wrong in.
+        let file = std::env::var("PORTAL_LEASES").unwrap_or("/var/db/dhcpd_leases".into());
+        let leases = std::fs::read_to_string(file).ok()?;
+        let gateway = Mac::gateway();
+        leased(&leases, &self.address(), gateway, now()).map(|address| format!("{address}:{gateway}"))
+    }
+}
+
+/// The address `leases` (macOS's /var/db/dhcpd_leases) holds for `mac` on
+/// the /24 network of `gateway`, if it stays valid for two more minutes:
+/// time enough to renew it. The file writes the MAC's bytes without leading
+/// zeros, after the hardware type (1), and when the lease ends in hex.
+fn leased(leases: &str, mac: &str, gateway: std::net::Ipv4Addr, now: u64) -> Option<std::net::Ipv4Addr> {
+    let bytes: Option<Vec<String>> =
+        mac.split(':').map(|b| u8::from_str_radix(b, 16).ok().map(|b| format!("{b:x}"))).collect();
+    let hardware = format!("1,{}", bytes?.join(":"));
+    let latest = leases
+        .split('}')
+        .filter_map(|entry| {
+            let field = |key: &str| entry.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='));
+            let ends = u64::from_str_radix(field("lease")?.strip_prefix("0x")?, 16).ok()?;
+            let address: std::net::Ipv4Addr = field("ip_address")?.parse().ok()?;
+            (field("hw_address")? == hardware).then_some((ends, address))
+        })
+        .max()?;
+    let (ends, address) = latest;
+    (ends > now + 120 && address != gateway && address.octets()[..3] == gateway.octets()[..3]).then_some(address)
 }
 
 impl Drop for Mac {
@@ -246,7 +284,17 @@ impl Sandbox {
         let mut pid: libc::pid_t = 0;
         let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
         use std::os::fd::AsRawFd;
-        if unsafe { libc::getsockopt(control.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, &mut pid as *mut _ as *mut _, &mut len) } != 0 || pid <= 0 {
+        if unsafe {
+            libc::getsockopt(
+                control.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                &mut pid as *mut _ as *mut _,
+                &mut len,
+            )
+        } != 0
+            || pid <= 0
+        {
             return Err("cannot tell which process the runner is".into());
         }
         // Its private network devices: the runner hands over their switch ends.
@@ -266,7 +314,12 @@ impl Sandbox {
             req: record["req"].clone(),
             kept: true,
             disk: record["disk"].as_str().map(PathBuf::from),
-            forwards: record["forwards"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect(),
+            forwards: record["forwards"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(String::from))
+                .collect(),
             boot_ms: record["boot_ms"].as_u64().unwrap_or(0),
             created: record["created"].as_u64().unwrap_or(0),
             _mac: record["mac"].as_u64().map(|number| Mac::claim(number as u16)),
@@ -281,7 +334,11 @@ impl Sandbox {
         if !self.running() {
             let log = paths::console_log(&self.id);
             let _ = std::fs::rename(&log, log.with_extension("exited"));
-            eprintln!("[portald] sandbox {} had stopped on its own; console kept at {}", self.id, log.with_extension("exited").display());
+            eprintln!(
+                "[portald] sandbox {} had stopped on its own; console kept at {}",
+                self.id,
+                log.with_extension("exited").display()
+            );
         }
         match &mut self.child {
             Some(child) => {
@@ -339,7 +396,8 @@ fn evict(s: &mut State) -> Vec<Sandbox> {
     let mut evicted = Vec::new();
     while s.pool.values().map(Vec::len).sum::<usize>() > pool_max() {
         let rank = |spec: &Spec| s.recent.iter().position(|r| r == spec).unwrap_or(usize::MAX);
-        let Some(coldest) = s.pool.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k).max_by_key(|k| rank(k)).cloned()
+        let Some(coldest) =
+            s.pool.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k).max_by_key(|k| rank(k)).cloned()
         else {
             break;
         };
@@ -357,9 +415,7 @@ fn now() -> u64 {
 
 fn new_id() -> String {
     let mut bytes = [0u8; 4];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .expect("/dev/urandom");
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).expect("/dev/urandom");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -435,7 +491,8 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
         }
         Ok(found)
     };
-    let tmpfs: Vec<String> = req["tmpfs"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+    let tmpfs: Vec<String> =
+        req["tmpfs"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
     if let Some(bad) = tmpfs.iter().find(|path| !plain(path)) {
         return Err(format!("tmpfs: '{bad}' must be an absolute path without spaces or colons"));
     }
@@ -446,7 +503,9 @@ fn parse_spec(req: &Value) -> Result<Spec, String> {
             for entry in list {
                 let (vm, root) = (entry["vm"].as_str().unwrap_or(""), entry["root"].as_str().unwrap_or(""));
                 if !plain(vm) || !plain(root) || !vm.starts_with("/dev/") {
-                    return Err(format!("devices: '{vm}' must be under /dev, and both absolute paths without spaces or colons"));
+                    return Err(format!(
+                        "devices: '{vm}' must be under /dev, and both absolute paths without spaces or colons"
+                    ));
                 }
                 found.push((vm.to_string(), root.to_string()));
             }
@@ -525,6 +584,13 @@ fn boot_once(spec: &Spec, root_from: Option<&Path>) -> Result<Sandbox, String> {
         .arg(format!("net={}", spec.net))
         .args(mac.as_ref().map(|mac| format!("mac={}", mac.address())))
         .args(mac.as_ref().and_then(Mac::fallback).map(|fallback| format!("fallback={fallback}")))
+        // PORTAL_DHCP=wait has every VM wait for DHCP, lease or not.
+        .args(
+            mac.as_ref()
+                .filter(|_| std::env::var("PORTAL_DHCP").is_err())
+                .and_then(Mac::lease)
+                .map(|lease| format!("lease={lease}")),
+        )
         // PORTAL_DHCP=off skips DHCP and uses the fallback address at once.
         .args(std::env::var("PORTAL_DHCP").ok().filter(|v| v == "off").map(|_| "dhcp=off"))
         .arg(format!("socket={}", paths::sandbox_socket(&id).display()))
@@ -720,11 +786,11 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
     };
     // keep: true has the sandbox outlive this daemon.
     sandbox.req = req.clone();
-    if req["keep"].as_bool() == Some(true) {
-        if let Err(e) = sandbox.keep() {
-            sandbox.stop();
-            return Err(e);
-        }
+    if req["keep"].as_bool() == Some(true)
+        && let Err(e) = sandbox.keep()
+    {
+        sandbox.stop();
+        return Err(e);
     }
     let reply = json!({
         "id": sandbox.id,
@@ -742,11 +808,7 @@ fn create(state: &Shared, req: &Value) -> Result<Value, String> {
 /// Run `f` on one sandbox without holding the daemon lock: the sandbox is
 /// taken out of the table for the duration, so a guest that stalls (these
 /// operations wait on the guest) delays only requests for itself.
-fn with_sandbox<T>(
-    state: &Shared,
-    id: &str,
-    f: impl FnOnce(&mut Sandbox) -> Result<T, String>,
-) -> Result<T, String> {
+fn with_sandbox<T>(state: &Shared, id: &str, f: impl FnOnce(&mut Sandbox) -> Result<T, String>) -> Result<T, String> {
     let mut sandbox = state.lock().unwrap().active.remove(id).ok_or(format!("no such sandbox: {id}"))?;
     let result = f(&mut sandbox);
     state.lock().unwrap().active.insert(id.to_string(), sandbox);
@@ -807,16 +869,23 @@ fn snapshot(state: &Shared, req: &Value) -> Result<Value, String> {
 }
 
 fn check_forward(host: &str, guest: &str) -> Result<(), String> {
-    let loopback_tcp = host.strip_prefix("tcp:127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok());
-    if !(loopback_tcp || host.starts_with('/')) || host.contains(char::is_whitespace) {
-        return Err("host address must be an absolute socket path or tcp:127.0.0.1:PORT, without spaces".into());
+    let port = |kind: &str| host.strip_prefix(kind).is_some_and(|p| p.parse::<u16>().is_ok());
+    let udp = port("udp:127.0.0.1:");
+    if !(udp || port("tcp:127.0.0.1:") || host.starts_with('/')) || host.contains(char::is_whitespace) {
+        return Err(
+            "host address must be an absolute socket path, tcp:127.0.0.1:PORT or udp:127.0.0.1:PORT, without spaces"
+                .into(),
+        );
     }
     // `@<cell>/` first: a container that shares the VM (see `client::connect`).
     let guest = match guest.strip_prefix('@').and_then(|rest| rest.split_once('/')) {
         Some((cell, rest)) if cell.bytes().all(|b| b.is_ascii_alphanumeric()) => rest,
         _ => guest,
     };
-    if !(guest.starts_with("unix:/") || guest.starts_with("tcp:")) || guest.contains(char::is_whitespace) {
+    if udp != guest.starts_with("udp:") {
+        return Err("a UDP port can only be joined to a UDP port".into());
+    }
+    if !(udp || guest.starts_with("unix:/") || guest.starts_with("tcp:")) || guest.contains(char::is_whitespace) {
         return Err("guest address must be unix:/path or tcp:host:port, without spaces".into());
     }
     Ok(())
@@ -841,9 +910,7 @@ fn published_ports(id: &str, engine_socket: &str) -> Result<Vec<u16>, String> {
     let mut stream = client::tunnel(id, &format!("unix:{engine_socket}"))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-    stream
-        .write_all(b"GET /v1.41/containers/json HTTP/1.0\r\nHost: portal\r\n\r\n")
-        .map_err(|e| e.to_string())?;
+    stream.write_all(b"GET /v1.41/containers/json HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
     // The guest answers this; bound how much and how long we listen.
     let mut reply = Vec::new();
     (&stream).take(4 << 20).read_to_end(&mut reply).map_err(|e| e.to_string())?;
@@ -867,7 +934,8 @@ fn container_events(id: &str, engine_socket: &str) -> Result<std::os::unix::net:
     let mut stream = client::tunnel(id, &format!("unix:{engine_socket}"))?;
     // filters={"type":["container"],"event":["start","die"]}
     let filters = "%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B%22start%22%2C%22die%22%5D%7D";
-    write!(stream, "GET /v1.41/events?filters={filters} HTTP/1.0\r\nHost: portal\r\n\r\n").map_err(|e| e.to_string())?;
+    write!(stream, "GET /v1.41/events?filters={filters} HTTP/1.0\r\nHost: portal\r\n\r\n")
+        .map_err(|e| e.to_string())?;
     // Read the response head; what follows is one line per event.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut head = Vec::new();
@@ -1048,7 +1116,8 @@ pub(crate) fn handle(state: &Shared, req: &Value) -> Result<Value, String> {
         // in it runs meanwhile, and its clock is set right afterwards.
         Some(op @ ("pause" | "resume")) => {
             let id = req["id"].as_str().ok_or("missing id")?;
-            with_sandbox(state, id, |sandbox| if op == "pause" { sandbox.command("pause") } else { wake(sandbox) }).map(|()| json!({}))
+            with_sandbox(state, id, |sandbox| if op == "pause" { sandbox.command("pause") } else { wake(sandbox) })
+                .map(|()| json!({}))
         }
         // A VM nobody uses sleeps; it wakes for the next session or
         // connection to a published port by itself (see the runner).
@@ -1118,7 +1187,8 @@ pub fn run() -> ! {
     // Sandboxes an earlier daemon kept are taken over; everything else it
     // left is cleared away.
     let state: Shared = Arc::default();
-    let left: Vec<PathBuf> = std::fs::read_dir(paths::run_dir()).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    let left: Vec<PathBuf> =
+        std::fs::read_dir(paths::run_dir()).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
     for path in left.iter().filter(|path| path.extension().is_some_and(|e| e == "json")) {
         let record: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         match Sandbox::adopt(&record) {
@@ -1137,10 +1207,10 @@ pub fn run() -> ! {
         }
     }
     // They were the Docker API's, so it serves again without being asked.
-    if !adopted.is_empty() {
-        if let Err(e) = crate::dockerapi::serve(&state) {
-            eprintln!("[portald] docker api: {e}");
-        }
+    if !adopted.is_empty()
+        && let Err(e) = crate::dockerapi::serve(&state)
+    {
+        eprintln!("[portald] docker api: {e}");
     }
     // No spare VM is booted in advance: Docker containers never use one.
     // With PORTAL_POOL set, the first `create` of a kind starts one for the next.
@@ -1149,4 +1219,36 @@ pub fn run() -> ! {
         std::thread::spawn(move || client(state, stream));
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEASES: &str = "{\n\tip_address=192.168.64.4\n\thw_address=1,2:50:4f:5a:0:0\n\tidentifier=1,2:50:4f:5a:0:0\n\tlease=0x3e8\n}\n{\n\tname=colima\n\tip_address=192.168.64.5\n\thw_address=1,2:50:4f:5a:0:10\n\tlease=0xfff\n}\n{\n\tip_address=192.168.64.9\n\thw_address=1,2:50:4f:5a:0:0\n\tlease=0x7d0\n}\n";
+    const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 168, 64, 1);
+
+    fn find(mac: &str, now: u64) -> Option<String> {
+        leased(LEASES, mac, GATEWAY, now).map(|a| a.to_string())
+    }
+
+    #[test]
+    fn a_lease_is_found_by_mac() {
+        // The latest of several; bytes are written without leading zeros.
+        assert_eq!(find("02:50:4f:5a:00:00", 100).as_deref(), Some("192.168.64.9"));
+        assert_eq!(find("02:50:4f:5a:00:10", 100).as_deref(), Some("192.168.64.5"));
+        // :01 is not :10, and an unknown MAC has none.
+        assert_eq!(find("02:50:4f:5a:00:01", 100), None);
+        assert_eq!(leased("", "02:50:4f:5a:00:00", GATEWAY, 0), None);
+        assert_eq!(leased("{ lease=zz }", "02:50:4f:5a:00:00", GATEWAY, 0), None);
+    }
+
+    #[test]
+    fn a_lease_that_ends_soon_or_is_for_another_network_is_not_used() {
+        assert_eq!(find("02:50:4f:5a:00:00", 2000 - 121).as_deref(), Some("192.168.64.9"));
+        assert_eq!(find("02:50:4f:5a:00:00", 2000 - 120), None);
+        assert_eq!(find("02:50:4f:5a:00:00", 5000), None);
+        let moved = std::net::Ipv4Addr::new(192, 168, 65, 1);
+        assert_eq!(leased(LEASES, "02:50:4f:5a:00:00", moved, 100), None);
+    }
 }

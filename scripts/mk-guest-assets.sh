@@ -24,9 +24,13 @@ cat > "$stage/etc/udhcpc.script" <<'SCRIPT'
 # udhcpc lease handler for sandboxes created with network access.
 case "$1" in
   bound|renew)
-    /bin/busybox ip addr flush dev "$interface"
-    /bin/busybox ip addr add "$ip/${mask:-24}" dev "$interface"
-    [ -n "$router" ] && /bin/busybox ip route add default via "${router%% *}"
+    # The address of a lease that is already in use stays as it is: taking
+    # it away, even for a moment, would break the connections on it.
+    if [ "$ip" != "$PORTAL_LEASE" ]; then
+      /bin/busybox ip addr flush dev "$interface"
+      /bin/busybox ip addr add "$ip/${mask:-24}" dev "$interface"
+      [ -n "$router" ] && /bin/busybox ip route add default via "${router%% *}"
+    fi
     # The agent reads the DNS servers from our output.
     for d in $dns; do echo "nameserver $d"; done
     echo "address $ip"
@@ -70,6 +74,15 @@ add_module disk virtio_blk
 add_module disk ext4
 add_module net virtio_net
 add_module net af_packet
+# Docker networks share a VLAN trunk, including in single-container VMs.
+add_module net 8021q
+# Compose cells mount disk images and route their traffic through the VM.
+add_module stack loop
+add_module stack veth
+add_module stack bridge
+add_module stack nft_chain_nat
+add_module stack nft_ct
+add_module stack nft_masq
 add_module share virtiofs
 # Running x86-64 programs with Rosetta (see `rosetta` in the agent).
 add_module rosetta binfmt_misc

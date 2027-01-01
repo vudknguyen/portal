@@ -75,7 +75,11 @@ final class StackUsage {
         Thread { [self] in
             guard let stream = try? docker.open(path) else { return }
             lock.lock()
-            if stopped { lock.unlock(); stream.cancel(); return }
+            if stopped {
+                lock.unlock()
+                stream.cancel()
+                return
+            }
             streams[key] = stream
             lock.unlock()
             var pending = Data()
@@ -98,8 +102,10 @@ final class StackUsage {
                     let asleep = sample["Asleep"] as? Bool
                     let cells = sample["Cells"] as? [String]
                     let ceiling = (sample["Ceiling"] as? [String: Any]).map { c in
-                        Ceiling(mb: (c["MB"] as? NSNumber)?.intValue ?? 0, source: c["Source"] as? String ?? "",
-                                next: (c["NextMB"] as? NSNumber)?.intValue ?? 0, nextSource: c["NextSource"] as? String ?? "")
+                        Ceiling(
+                            mb: (c["MB"] as? NSNumber)?.intValue ?? 0, source: c["Source"] as? String ?? "",
+                            next: (c["NextMB"] as? NSNumber)?.intValue ?? 0,
+                            nextSource: c["NextSource"] as? String ?? "")
                     }
                     DispatchQueue.main.async { [self] in
                         guard !stopped else { return }
@@ -127,7 +133,9 @@ final class StackUsage {
 
     private static func usage(_ sample: [String: Any]) -> Usage {
         var usage = Usage()
-        let busy = number(sample, "cpu_stats", "cpu_usage", "total_usage") - number(sample, "precpu_stats", "cpu_usage", "total_usage")
+        let busy =
+            number(sample, "cpu_stats", "cpu_usage", "total_usage")
+            - number(sample, "precpu_stats", "cpu_usage", "total_usage")
         let all = number(sample, "cpu_stats", "system_cpu_usage") - number(sample, "precpu_stats", "system_cpu_usage")
         usage.cpus = Int(number(sample, "cpu_stats", "online_cpus"))
         if all > 0 && number(sample, "precpu_stats", "system_cpu_usage") > 0 {
@@ -147,14 +155,16 @@ final class StackUsage {
         let received = networks.reduce(0) { $0 + (($1["rx_bytes"] as? NSNumber)?.doubleValue ?? 0) }
         let sent = networks.reduce(0) { $0 + (($1["tx_bytes"] as? NSNumber)?.doubleValue ?? 0) }
         let disks = ((sample["blkio_stats"] as? [String: Any])?["io_service_bytes_recursive"] as? [[String: Any]]) ?? []
-        let sum = { (op: String) in disks.filter { $0["op"] as? String == op }.reduce(0) { $0 + (($1["value"] as? NSNumber)?.doubleValue ?? 0) } }
+        let sum = { (op: String) in
+            disks.filter { $0["op"] as? String == op }.reduce(0) { $0 + (($1["value"] as? NSNumber)?.doubleValue ?? 0) }
+        }
         return [received, sent, sum("read"), sum("write")]
     }
 
     func stop() {
         lock.lock()
         stopped = true
-        streams.values.forEach { $0.cancel() }
+        for stream in streams.values { stream.cancel() }
         lock.unlock()
     }
 }
@@ -225,9 +235,11 @@ struct StackResources: View {
                                 .disabled(usage.ceiling == nil)
                         }
                         if let vm, !usage.asleep, vm.held > 0 {
-                            Text("Taking \(bytes(max(vm.held, vm.memory))) from your Mac; it takes more only as its programs need it.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text(
+                                "Taking \(bytes(max(vm.held, vm.memory))) from your Mac; it takes more only as its programs need it."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -243,8 +255,11 @@ struct StackResources: View {
                         }
                     } else if let vm {
                         HStack(spacing: 10) {
-                            Sparkline(values: (usage.history[""] ?? []).map { $0 / Double(max(vm.cpus, 1)) }, colour: .accentColor)
-                                .frame(width: 120, height: 16)
+                            Sparkline(
+                                values: (usage.history[""] ?? []).map { $0 / Double(max(vm.cpus, 1)) },
+                                colour: .accentColor
+                            )
+                            .frame(width: 120, height: 16)
                             // Of the whole VM, not of one CPU.
                             Text("\(percent(vm.cpu / Double(max(vm.cpus, 1)))) of \(vm.cpus) CPUs")
                                 .monospacedDigit()
@@ -260,8 +275,10 @@ struct StackResources: View {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.06)))
         .sheet(isPresented: $changing) {
-            StackMemorySheet(stack: stack, current: usage.ceiling?.mb ?? Int(ceiling / 1_048_576), chosen: store.stackMemory(stack))
-                .environment(store)
+            StackMemorySheet(
+                stack: stack, current: usage.ceiling?.mb ?? Int(ceiling / 1_048_576), chosen: store.stackMemory(stack)
+            )
+            .environment(store)
         }
     }
 
@@ -276,7 +293,8 @@ struct StackResources: View {
     /// system's in grey, then what the VM holds of the Mac's memory but
     /// does not use, then the rest it could still take.
     private func memoryBar(vm: Usage, ceiling: Double, usage: StackUsage) -> some View {
-        let parts = shared(usage).compactMap { c in usage.services[c.id].map { (c, $0.memory) } }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
+        let parts = shared(usage).compactMap { c in usage.services[c.id].map { (c, $0.memory) } }.filter { $0.1 > 0 }
+            .sorted { $0.1 > $1.1 }
         let system = max(vm.memory - parts.reduce(0) { $0 + $1.1 }, 0)
         let idle = max(vm.held - vm.memory, 0)
         let fraction = { (bytes: Double) in CGFloat(min(bytes / max(ceiling, 1), 1)) }
@@ -306,15 +324,19 @@ struct StackResources: View {
     private func notices(_ usage: StackUsage, vm: Usage?, ceiling: Double) -> some View {
         // Kills of a service at its own limit are its own; the rest are
         // the VM's, at the ceiling.
-        let own = shared(usage).compactMap { usage.services[$0.id] }.filter { $0.limit > 0 && $0.limit < (vm?.limit ?? 0) * 0.98 }.reduce(0) { $0 + $1.oomKills }
+        let own = shared(usage).compactMap { usage.services[$0.id] }.filter {
+            $0.limit > 0 && $0.limit < (vm?.limit ?? 0) * 0.98
+        }.reduce(0) { $0 + $1.oomKills }
         if let vm, !usage.asleep, vm.oomKills > own {
-            notice("exclamationmark.octagon.fill", .red,
-                   "The VM ran out of memory: its kernel stopped \(plural(vm.oomKills - own, "process", "processes")) to free some. Give the stack a higher ceiling.",
-                   action: ("Change…", { changing = true }))
+            notice(
+                "exclamationmark.octagon.fill", .red,
+                "The VM ran out of memory: its kernel stopped \(plural(vm.oomKills - own, "process", "processes")) to free some. Give the stack a higher ceiling.",
+                action: ("Change…", { changing = true }))
         } else if let vm, !usage.asleep, ceiling > 0, vm.memory / ceiling >= 0.85 {
-            notice("exclamationmark.triangle.fill", .orange,
-                   "Using \(percent(vm.memory / ceiling * 100)) of its ceiling. If it runs out, the kernel stops a process to free memory.",
-                   action: ("Change…", { changing = true }))
+            notice(
+                "exclamationmark.triangle.fill", .orange,
+                "Using \(percent(vm.memory / ceiling * 100)) of its ceiling. If it runs out, the kernel stops a process to free memory.",
+                action: ("Change…", { changing = true }))
         }
         if let c = usage.ceiling, c.mb > 0, c.next > 0, c.next != c.mb {
             if store.restarting.contains(stack) {
@@ -324,9 +346,10 @@ struct StackResources: View {
                 }
                 .font(.callout)
             } else {
-                notice("arrow.clockwise.circle.fill", .blue,
-                       "It gets \(memoryText(c.next)) (\(ceilingSource(c.nextSource))) when it starts again.",
-                       action: ("Restart Now", { store.restart(stack: stack) }))
+                notice(
+                    "arrow.clockwise.circle.fill", .blue,
+                    "It gets \(memoryText(c.next)) (\(ceilingSource(c.nextSource))) when it starts again.",
+                    action: ("Restart Now", { store.restart(stack: stack) }))
             }
         }
     }
@@ -375,16 +398,20 @@ struct StackResources: View {
                         Text(c.service ?? c.name).fontWeight(.medium)
                         if !usage.cells.isEmpty && !usage.cells.contains(c.id) && c.running {
                             Text("own VM").font(.caption2).foregroundStyle(.secondary)
-                                .help("It has a VM of its own (it asked for something a shared VM cannot give), so the stack's VM figures leave it out")
+                                .help(
+                                    "It has a VM of its own (it asked for something a shared VM cannot give), so the stack's VM figures leave it out"
+                                )
                         }
                         if let u = usage.services[c.id], c.running, u.oomKills > 0 {
                             let own = u.limit > 0 && u.limit < (usage.vm?.limit ?? 0) * 0.98
                             Label("\(u.oomKills) killed", systemImage: "exclamationmark.octagon.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.red)
-                                .help(own
-                                      ? "The kernel stopped \(plural(u.oomKills, "process", "processes")) of it at its memory limit (\(bytes(u.limit))). Raise its mem_limit."
-                                      : "The kernel stopped \(plural(u.oomKills, "process", "processes")) of it when the VM ran out of memory. Give the stack a higher ceiling.")
+                                .help(
+                                    own
+                                        ? "The kernel stopped \(plural(u.oomKills, "process", "processes")) of it at its memory limit (\(bytes(u.limit))). Raise its mem_limit."
+                                        : "The kernel stopped \(plural(u.oomKills, "process", "processes")) of it when the VM ran out of memory. Give the stack a higher ceiling."
+                                )
                         }
                     }
                     if let u = usage.services[c.id], c.running, !usage.asleep {
@@ -405,7 +432,9 @@ struct StackResources: View {
                     } else if c.oomKilled && !c.running {
                         Label("Stopped: out of memory", systemImage: "exclamationmark.octagon.fill")
                             .foregroundStyle(.red)
-                            .help("The kernel killed it for want of memory. Raise its memory limit (mem_limit), or the stack's ceiling.")
+                            .help(
+                                "The kernel killed it for want of memory. Raise its memory limit (mem_limit), or the stack's ceiling."
+                            )
                             .gridCellColumns(5)
                     } else {
                         Text(usage.asleep && c.running ? "asleep" : "not running")
@@ -469,8 +498,9 @@ struct Sparkline: View {
             let top = max(values.max() ?? 0, 5)
             var path = Path()
             for (n, value) in values.enumerated() {
-                let point = CGPoint(x: size.width * CGFloat(n) / CGFloat(59),
-                                    y: size.height - size.height * CGFloat(value / top))
+                let point = CGPoint(
+                    x: size.width * CGFloat(n) / CGFloat(59),
+                    y: size.height - size.height * CGFloat(value / top))
                 if n == 0 { path.move(to: point) } else { path.addLine(to: point) }
             }
             context.stroke(path, with: .color(colour), lineWidth: 1.2)

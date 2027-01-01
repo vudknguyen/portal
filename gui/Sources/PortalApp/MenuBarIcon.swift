@@ -20,7 +20,8 @@ enum MenuBarIcon {
             context.setAlpha(alpha)
             context.beginTransparencyLayer(auxiliaryInfo: nil)
             // The grid's P spans x 26-78, y 20-82: centre it.
-            context.translateBy(x: (size.width - 52 * scale) / 2 - 26 * scale, y: (size.height - 62 * scale) / 2 - 20 * scale)
+            context.translateBy(
+                x: (size.width - 52 * scale) / 2 - 26 * scale, y: (size.height - 62 * scale) / 2 - 20 * scale)
             context.scaleBy(x: scale, y: scale)
             context.setFillColor(NSColor.black.cgColor)
 
@@ -28,7 +29,8 @@ enum MenuBarIcon {
             let letter = CGMutablePath()
             letter.move(to: CGPoint(x: 26, y: 20))
             letter.addLine(to: CGPoint(x: 56, y: 20))
-            letter.addArc(center: CGPoint(x: 56, y: 42), radius: 22, startAngle: -.pi / 2, endAngle: .pi / 2, clockwise: false)
+            letter.addArc(
+                center: CGPoint(x: 56, y: 42), radius: 22, startAngle: -.pi / 2, endAngle: .pi / 2, clockwise: false)
             letter.addLine(to: CGPoint(x: 40, y: 64))
             letter.addLine(to: CGPoint(x: 40, y: 82))
             letter.addLine(to: CGPoint(x: 26, y: 82))

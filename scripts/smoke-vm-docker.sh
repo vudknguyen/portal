@@ -68,6 +68,13 @@ docker volume rm portal-smoke-vol >/dev/null 2>&1
 printf 'FROM %s\nRUN echo built > /out\nCMD ["cat", "/out"]\n' $img > "$work/Dockerfile"
 docker build -q -t portal-smoke "$work" >/dev/null 2>&1
 check "docker build, then run the built image" "built" "$(docker run --rm portal-smoke 2>/dev/null)"
+# Rebuilding the tag drops the old platform manifest from the engine.
+# A container created before the rebuild still needs it for its first start.
+docker create --name portal-smoke-old portal-smoke >/dev/null 2>&1
+old=$(docker inspect --format '{{.Image}}' portal-smoke-old | cut -c8-31)
+disk="$PORTAL_HOME/oci/$old/rootfs.img"
+printf 'FROM %s\nRUN echo rebuilt > /out\n' $img | docker build -q -t portal-smoke - >/dev/null 2>&1
+check "a tag can be rebuilt while the old build is in use" 0 "$?"
 docker rmi -f portal-smoke >/dev/null 2>&1
 
 cat > "$work/compose.yaml" <<YAML
@@ -83,7 +90,8 @@ services:
     command: sh -c "sleep 1; wget -q -O - http://web:8080/"
   loner:
     image: $img
-    command: sleep 300
+    command: sh -c "grep NoNewPrivs /proc/self/status > /tmp/nnp && exec sleep 300"
+    security_opt: ["no-new-privileges:true"]
     networks: [other]
   admin:
     image: $img
@@ -99,6 +107,9 @@ check "compose: published port reachable on localhost" "served-by-web" "$(curl -
 check "compose: a second up leaves running services alone" 0 "$(cd "$work" && docker compose up -d 2>&1 | grep -c Recreate)"
 # A stack's containers share one VM, each in a cell of its own.
 in_stack() { (cd "$work" && docker compose exec -T "$@" 2>/dev/null); }
+check "compose: no-new-privileges on the service" 1 "$(in_stack loner cut -f2 /tmp/nnp)"
+check "compose: no-new-privileges on exec" 1 "$(in_stack loner grep NoNewPrivs /proc/self/status | cut -f2)"
+check "compose: a sibling keeps its own setting" 0 "$(in_stack web grep NoNewPrivs /proc/self/status | cut -f2)"
 check "compose: a stack's containers share one VM" 1 "$([ -n "$(in_stack web cat /proc/sys/kernel/random/boot_id)" ] && [ "$(in_stack web cat /proc/sys/kernel/random/boot_id)" = "$(in_stack loner cat /proc/sys/kernel/random/boot_id)" ] && echo 1)"
 check "compose: one that adds SYS_ADMIN gets a VM of its own" 1 "$([ -n "$(in_stack admin cat /proc/sys/kernel/random/boot_id)" ] && [ "$(in_stack admin cat /proc/sys/kernel/random/boot_id)" != "$(in_stack web cat /proc/sys/kernel/random/boot_id)" ] && echo 1)"
 check "compose: each has its own host name and processes" "1 1" "$([ "$(in_stack web hostname)" != "$(in_stack loner hostname)" ] && echo 1) $(in_stack loner ps -o comm | grep -c httpd | awk '{ print ($1 == 0) }')"
@@ -239,6 +250,7 @@ docker volume create portal-smoke-rov >/dev/null 2>&1
 check "read-only volume: no writable way around" "0 held" "$(docker run --rm -v portal-smoke-rov:/data:ro $img sh -c 'touch /data/x && echo written; mount -o remount,rw /data && echo remounted; test -e /dev/vdb && echo device; mknod /tmp/disk b 254 16 && echo x | dd of=/tmp/disk conv=notrunc && echo raw; dd if=/dev/vdb of=/dev/null count=1 && echo read; echo "$(grep -c portal-volume /proc/mounts) held"' 2>/dev/null)"
 docker volume rm portal-smoke-rov >/dev/null 2>&1
 
+check "no-new-privileges on a standalone container" 1 "$(docker run --rm --security-opt no-new-privileges $img grep NoNewPrivs /proc/self/status 2>/dev/null | cut -f2)"
 # Capabilities: Docker's default set, changed by --cap-add and --cap-drop.
 caps() { docker run --rm "$@" $img sh -c 'grep CapEff /proc/self/status | cut -f2' 2>/dev/null; }
 check "capabilities: the default set" "00000000a80425fb" "$(caps)"
@@ -289,10 +301,11 @@ check "a privileged container sees the VM's devices" 1 "$(docker run --rm --priv
 check "a terminal still works" 1 "$(script -q /dev/null docker run --rm -t $img tty </dev/null 2>/dev/null | grep -c '/dev/pts/')"
 check "/dev/shm is 64 MB, as with Docker" 65536 "$(docker run --rm $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
 check "--shm-size sets it" 32768 "$(docker run --rm --shm-size 32m $img df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
-printf 'services:\n  s:\n    image: %s\n    shm_size: 16m\n    command: sleep 120\n' "$img" > "$work/shm.yaml"
+printf 'services:\n  s:\n    image: %s\n    shm_size: 16m\n    volumes: ["data:/data"]\n    command: sleep 120\nvolumes:\n  data:\n' "$img" > "$work/shm.yaml"
 docker compose -p portal-smoke-shm -f "$work/shm.yaml" up -d >/dev/null 2>&1
 check "and shm_size in a stack" 16384 "$(docker compose -p portal-smoke-shm -f "$work/shm.yaml" exec -T s df -k /dev/shm 2>/dev/null | awk 'NR == 2 { print $2 }')"
-docker compose -p portal-smoke-shm -f "$work/shm.yaml" down -t 1 >/dev/null 2>&1
+check "compose: a volume mounts before the first cell starts" "ext4" "$(docker compose -p portal-smoke-shm -f "$work/shm.yaml" exec -T s sh -c 'grep " /data " /proc/mounts | cut -d" " -f3' 2>/dev/null)"
+docker compose -p portal-smoke-shm -f "$work/shm.yaml" down -v -t 1 >/dev/null 2>&1
 
 # A stopped container's files, through a VM booted for the copy; /tmp is
 # on its root disk, as with Docker, so what was left there is kept.
@@ -326,9 +339,32 @@ else
 fi
 
 $P docker down
+check "a created container pins its old image disk" yes "$(test -f "$disk" && echo yes)"
 check "docker down removes the socket" 0 "$(ls "${PORTAL_HOME:-$HOME/.portal}" | grep -c '^docker.sock$')"
 check "docker down leaves no VM running" 0 "$($P ls | grep -c running)"
 $P docker env >/dev/null 2>&1; check "docker env fails when down" 125 $?
+
+# A VM uses the address macOS has leased to its MAC at once, and renews the
+# lease on the side.
+fetch="wget -q -T 10 -O - http://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz | wc -c"
+$P docker up >/dev/null
+docker run --rm $img true # there is a lease from here on
+check "a leased address is used at once, and is the one DHCP confirms" "same" "$(docker run --rm $img sh -c '
+  a=$(sed "s/.*portal.lease=\([0-9.]*\).*/\1/" /proc/cmdline); sleep 1
+  ip -4 addr show eth0 | grep -q "inet $a/" && [ "$(ip route | grep -c "^default")" = 1 ] && echo same')"
+check "with a leased address a container reaches the internet, by name" 1 "$(docker run --rm $img sh -c "$fetch" 2>/dev/null | awk '{ print ($1 > 100000) }')"
+# A record that is wrong: every address of this home's block says .199.
+$P docker down >/dev/null; $P shutdown >/dev/null
+mac=$(sed -n 's/.*hw_address=1,\(2:50:4f:[0-9a-f]*\):0:0$/\1/p' /var/db/dhcpd_leases)
+for m in $mac; do for n in 0 1 2 3 4 5; do
+  printf '{\n\tip_address=192.168.64.199\n\thw_address=1,%s:0:%s\n\tlease=0xffffffff\n}\n' "$m" "$n"
+done; done > "$PORTAL_HOME/wrong-leases"
+PORTAL_LEASES="$PORTAL_HOME/wrong-leases" $P docker up >/dev/null
+check "a wrong lease record is put right by DHCP" "started with .199, ended without" "$(docker run --rm $img sh -c '
+  grep -q "portal.lease=192.168.64.199:" /proc/cmdline && echo "started with .199, ended $(sleep 2; ip -4 addr show eth0 | grep -q "\.199/" && echo with || echo without)"')"
+check "and the container still reaches the internet, by name" 1 "$(docker run --rm $img sh -c "sleep 2; $fetch" 2>/dev/null | awk '{ print ($1 > 100000) }')"
+$P docker down >/dev/null; $P shutdown >/dev/null
+rm "$PORTAL_HOME/wrong-leases"
 
 # The Mac's DHCP server for VMs is sometimes unreachable (security software
 # has been seen dropping every request to it). A container then takes an
@@ -338,7 +374,11 @@ check "without DHCP a container still reaches the internet, by name" 1 "$(docker
 docker run -d --name portal-smoke-static $img sleep 30 >/dev/null 2>&1
 check "two such containers get different addresses" 2 "$( (docker exec portal-smoke-static ip -4 -o addr show eth0; docker run --rm $img ip -4 -o addr show eth0) 2>/dev/null | awk '{ print $4 }' | sort -u | wc -l | tr -d ' ')"
 docker rm -f portal-smoke-static >/dev/null 2>&1
+check "the original build still starts" built "$(docker start -a portal-smoke-old 2>/dev/null)"
+docker rm portal-smoke-old >/dev/null 2>&1
+docker image ls >/dev/null 2>&1
 $P docker down
+check "an unreferenced image disk is reclaimed" yes "$(test ! -e "$disk" && echo yes)"
 
 echo
 [ "$fails" = 0 ] && echo "all passed" || echo "$fails failed"

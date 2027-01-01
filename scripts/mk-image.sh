@@ -4,7 +4,7 @@
 # Linux filesystem tools.
 #
 #   scripts/mk-image.sh NAME ROOTFS.tar.gz [SIZE_MB]
-#   scripts/mk-image.sh alpine            # downloads the Alpine minirootfs
+#   scripts/mk-image.sh NAME alpine [SIZE_MB]   # from the Alpine minirootfs
 #
 # The result is $PORTAL_HOME/images/NAME/rootfs.img, booted with the stock
 # kernel and agent. The disk is sparse: SIZE_MB (default 8192) is its limit,
@@ -18,8 +18,11 @@ home="${PORTAL_HOME:-$HOME/.portal}"
 repo=https://dl-cdn.alpinelinux.org/alpine/v3.23
 fetch() { [ -f "$2" ] || curl -sfL -o "$2" "$1" || { echo "download failed: $1" >&2; exit 1; }; }
 
-if [ -z "$rootfs" ] && [ "$name" = alpine ]; then
+alpine=
+if [ "$rootfs" = alpine ]; then
+  alpine=1
   rootfs=assets/alpine/alpine-minirootfs-3.23.8-aarch64.tar.gz
+  mkdir -p assets/alpine
   fetch "$repo/releases/aarch64/$(basename "$rootfs")" "$rootfs"
 fi
 [ -f "$rootfs" ] || { echo "no such rootfs tarball: $rootfs" >&2; exit 1; }
@@ -27,7 +30,7 @@ fi
 # mke2fs and the libraries it needs, run in the build sandbox from /tmp.
 tools=target/guest/mkfs-tools
 if [ ! -f "$tools.tar" ] || [ "$0" -nt "$tools.tar" ]; then
-  mkdir -p "$tools"
+  mkdir -p "$tools" assets/apk
   for pkg in e2fsprogs-1.47.3-r0 e2fsprogs-libs-1.47.3-r0 libblkid-2.41.6-r1 \
              libcom_err-1.47.3-r0 libuuid-2.41.6-r1 musl-1.2.5-r24 libeconf-0.8.3-r0; do
     fetch "$repo/main/aarch64/$pkg.apk" "assets/apk/$pkg.apk"
@@ -54,7 +57,7 @@ case "$rootfs" in
   *)          $P exec -i "$id" tar -x -C /mnt < "$rootfs" ;;
 esac
 $P exec "$id" -- sh -c 'sync && umount /mnt'
-if [ "$name" = alpine ]; then
+if [ -n "$alpine" ]; then
   echo '{"description":"Alpine Linux 3.23, busybox userland, apk package manager","package_hosts":["dl-cdn.alpinelinux.org"]}' > "$img/info.json"
 fi
 built=1

@@ -8,7 +8,7 @@
 # podman -> image `containers`: Podman's Docker-compatible API.
 #
 # Built with Portal's own primitives: start an Alpine sandbox with network,
-# install into it, snapshot it as the new image. Needs: scripts/mk-image.sh alpine
+# install into it, snapshot it as the new image.
 set -e
 cd "$(dirname "$0")/.."
 P=target/release/portal
@@ -22,8 +22,8 @@ case "$engine" in
   *) echo "usage: $0 [docker|podman]" >&2; exit 2 ;;
 esac
 
-id=$($P create --image alpine --net nat --mem 2048)
-trap '$P destroy "$id"' EXIT
+. scripts/alpine-machine.sh
+alpine_machine --net nat --mem 2048
 
 $P exec --timeout 300 "$id" apk add --no-cache $packages
 
