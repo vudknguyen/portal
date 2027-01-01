@@ -83,7 +83,8 @@ it cannot start VMs.
    VM's socket (`run/<id>.sock`). Output goes to the container's `log` in
    chunks, which `logs --tail` reads from the end. Published ports are
    *forwards*: a listener on `127.0.0.1:<port>` on the Mac, tunnelled over
-   vsock to the port inside the VM.
+   vsock to the port inside the VM. For UDP each client has a tunnel of its
+   own, a frame per datagram, until it has been quiet for a minute.
 7. **Exit.** When the command ends the VM is destroyed, so its memory goes
    back to macOS at once. The root disk stays, so the next `docker start`
    has the same files. `docker cp` on a stopped container boots a short-lived
@@ -225,6 +226,8 @@ sh scripts/mk-app.sh              # the app
 
 The `scripts/smoke*.sh` suites drive the real thing end to end:
 - `smoke-vm-docker.sh`: Docker API behaviour;
+- `smoke-docker-compat.sh`: what scripts and tools count on: filters, `docker
+  ps`, `--rm` with a restart, UDP and `-P` (half a minute);
 - `smoke.sh`: sandboxes;
 - `smoke-k8s.sh`: k3s;
 - and others for disks, restarts and the context.

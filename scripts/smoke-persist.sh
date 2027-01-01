@@ -66,7 +66,7 @@ mine=$(docker ps -aq --no-trunc --filter label=portal-smoke=persist 2>/dev/null)
 docker container prune -f --filter label=portal-smoke=persist >/dev/null 2>&1
 check "prune removes stopped containers" "1 0" "$(echo "$mine" | grep -c .) $(docker ps -aq --filter label=portal-smoke=persist 2>/dev/null | wc -l | tr -d ' ')"
 check "removed containers leave nothing on disk" 0 "$(for id in $mine $crashed; do ls -d "$home/containers/$id" 2>/dev/null; done | wc -l | tr -d ' ')"
-check "a prune with a filter Portal does not know is refused" 1 "$(docker container prune -f --filter until=1h 2>&1 | grep -c 'by label only')"
+check "a prune with a filter Portal does not know is refused" 1 "$(docker container prune -f --filter until=1h 2>&1 | grep -c 'not supported here')"
 docker rm -f portal-keep >/dev/null 2>&1
 docker network rm portal-keep-net >/dev/null 2>&1
 $P docker down >/dev/null 2>&1

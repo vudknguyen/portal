@@ -329,6 +329,9 @@ struct Container {
     restarts: u64,
     /// Stopped or killed on request, so its restart policy stands down.
     asked_to_stop: bool,
+    /// Being stopped to be started again (`docker restart`): with `--rm` it
+    /// stays this once.
+    restarting: bool,
     /// Its VM stands still (`docker pause`); it still counts as running.
     paused: bool,
     /// As an earlier daemon saved it while it ran; it may be running still
@@ -407,6 +410,7 @@ impl Container {
             failing: 0,
             restarts: 0,
             asked_to_stop: false,
+            restarting: false,
             paused: false,
             left_running: (state["Status"] == "running").then(|| state["Run"].clone()),
             origin: Origin::from_json(&state["Origin"]),
@@ -1115,8 +1119,8 @@ impl Api {
     /// `docker image prune`: remove images no container was made from;
     /// only untagged ones, unless the filter dangling=false asks for all.
     fn prune_images(&self, filters: &Value) -> Reply {
-        let untagged_only =
-            !filters["dangling"].as_array().is_some_and(|values| values.iter().any(|v| v == "false" || v == "0"));
+        only_filters(filters, &["dangling", "label", "label!"])?;
+        let untagged_only = filter_values(filters, "dangling").iter().all(|v| is_true(v));
         let (status, body) = self.engine_request("GET", "/images/json").map_err(|e| (500, e))?;
         let images: Vec<Value> = serde_json::from_slice(&body)
             .ok()
@@ -1127,7 +1131,8 @@ impl Api {
         for image in images {
             let id = image["Id"].as_str().unwrap_or("");
             let tagged = image["RepoTags"].as_array().is_some_and(|tags| tags.iter().any(|t| t != "<none>:<none>"));
-            if id.is_empty() || used.iter().any(|u| u == id) || (untagged_only && tagged) {
+            let wanted = passes(filters, |key, value| key != "label" || label_matches(&image["Labels"], value));
+            if id.is_empty() || used.iter().any(|u| u == id) || (untagged_only && tagged) || !wanted {
                 continue;
             }
             if let Ok((200, said)) = self.engine_request("DELETE", &format!("/images/{id}?force=1")) {
@@ -1484,10 +1489,50 @@ fn networks_of(c: &Container) -> serde_json::Map<String, Value> {
     nets
 }
 
+/// The ports a container says it listens on: its image's and its own.
+fn exposed_ports(body: &Value, image_config: &Value) -> std::collections::BTreeSet<String> {
+    [image_config, body]
+        .iter()
+        .filter_map(|v| v["ExposedPorts"].as_object())
+        .flatten()
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// The ports to publish (`-p`, and with `-P` every exposed one), each with
+/// the port asked for on the Mac, or None for any free one.
+fn wanted_ports(body: &Value, image_config: &Value) -> Result<Vec<(String, Option<u16>)>, String> {
+    let host_config = &body["HostConfig"];
+    let mut wanted = Vec::new();
+    for (port, bindings) in host_config["PortBindings"].as_object().into_iter().flatten() {
+        for binding in bindings.as_array().into_iter().flatten() {
+            let host = binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0);
+            wanted.push((port.clone(), host));
+        }
+    }
+    if host_config["PublishAllPorts"].as_bool() == Some(true) {
+        for port in exposed_ports(body, image_config) {
+            if !wanted.iter().any(|(named, _)| *named == port) {
+                wanted.push((port, None));
+            }
+        }
+    }
+    match wanted.iter().find(|(port, _)| !matches!(port.split_once('/'), None | Some((_, "tcp" | "udp")))) {
+        Some((port, _)) => Err(format!("cannot publish {port}: Portal publishes TCP and UDP ports")),
+        None => Ok(wanted),
+    }
+}
+
+/// Where on the Mac a container's published port is, as a forward names it.
+fn published_at(port: &str, host: u16) -> String {
+    let kind = if port.ends_with("/udp") { "udp" } else { "tcp" };
+    format!("{kind}:127.0.0.1:{host}")
+}
+
 fn port_map(c: &Container) -> Value {
     let mut ports = serde_json::Map::new();
-    for key in c.image_config["ExposedPorts"].as_object().into_iter().flatten().map(|(k, _)| k) {
-        ports.insert(key.clone(), Value::Null);
+    for key in exposed_ports(&c.body, &c.image_config) {
+        ports.insert(key, Value::Null);
     }
     for (port, host) in &c.ports {
         ports.insert(port.clone(), json!([{ "HostIp": "127.0.0.1", "HostPort": host.to_string() }]));
@@ -1504,18 +1549,32 @@ fn state_name(c: &Container) -> &'static str {
     }
 }
 
+/// The entrypoint and command to run, from those asked for and the image's,
+/// by Docker's rules: an entrypoint replaces both of the image's; without one,
+/// an empty command (`[]`) counts as none given, so the image's is used.
+fn command_of(asked: [&Value; 2], image: [&Value; 2]) -> (Vec<String>, Vec<String>) {
+    let list = |v: &Value| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()
+    };
+    let (entrypoint, cmd) = (list(asked[0]), list(asked[1]));
+    // `--entrypoint ""` takes the image's entrypoint away.
+    if entrypoint == [""] {
+        return (Vec::new(), cmd);
+    }
+    if !entrypoint.is_empty() {
+        return (entrypoint, cmd);
+    }
+    let entrypoint = if asked[0].is_array() { Vec::new() } else { list(image[0]) };
+    (entrypoint, if cmd.is_empty() { list(image[1]) } else { cmd })
+}
+
 /// Entrypoint + command and environment, image defaults overridden by the request.
 fn process_of(c: &Container) -> (Vec<String>, Vec<(String, String)>, String) {
     let list = |v: &Value| -> Option<Vec<String>> {
         v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
     };
-    let (entrypoint, cmd) = match list(&c.body["Entrypoint"]) {
-        Some(entrypoint) => (entrypoint, list(&c.body["Cmd"]).unwrap_or_default()),
-        None => (
-            list(&c.image_config["Entrypoint"]).unwrap_or_default(),
-            list(&c.body["Cmd"]).or(list(&c.image_config["Cmd"])).unwrap_or_default(),
-        ),
-    };
+    let (entrypoint, cmd) =
+        command_of([&c.body["Entrypoint"], &c.body["Cmd"]], [&c.image_config["Entrypoint"], &c.image_config["Cmd"]]);
     let mut env: Vec<(String, String)> = vec![
         ("PATH".into(), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
         ("HOSTNAME".into(), hostname_of(c)),
@@ -1803,7 +1862,8 @@ fn inspect(c: &Container) -> Value {
         "Driver": "portal-vm",
         "Platform": "linux",
         "MountLabel": "", "ProcessLabel": "", "AppArmorProfile": "", "ExecIDs": null,
-        "HostConfig": c.body["HostConfig"],
+        // Clients read fields of it without a look whether it is there.
+        "HostConfig": if c.body["HostConfig"].is_object() { c.body["HostConfig"].clone() } else { json!({}) },
         "Mounts": mount_list(&c.body),
         "Config": {
             "Hostname": hostname_of(c), "Domainname": "", "User": user_of(c).unwrap_or_default(),
@@ -1816,7 +1876,7 @@ fn inspect(c: &Container) -> Value {
             "Env": env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
             "Cmd": c.body["Cmd"], "Entrypoint": c.body["Entrypoint"], "Image": c.image,
             "WorkingDir": cwd, "Labels": labels(c),
-            "ExposedPorts": c.image_config["ExposedPorts"], "Volumes": null, "OnBuild": null,
+            "ExposedPorts": exposed_ports(&c.body, &c.image_config).into_iter().map(|port| (port, json!({}))).collect::<serde_json::Map<_, _>>(), "Volumes": null, "OnBuild": null,
         },
         "NetworkSettings": {
             "Bridge": "", "SandboxID": c.sandbox, "IPAddress": c.address_on(None), "IPPrefixLen": 24, "Gateway": "", "MacAddress": "",
@@ -1895,21 +1955,53 @@ fn summary(c: &Container) -> Value {
     })
 }
 
+/// The values given for one key of Docker's `filters`. Clients write them in
+/// two ways: `{"label": ["a=b"]}` (docker-py, older ones) and
+/// `{"label": {"a=b": true}}` (the docker command).
+fn filter_values(filters: &Value, key: &str) -> Vec<String> {
+    match &filters[key] {
+        Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        Value::Object(o) => o.keys().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuse filters other than the `known` ones. Ignoring one would show, or
+/// delete, things the caller meant to leave out.
+fn only_filters(filters: &Value, known: &[&str]) -> Result<(), Fail> {
+    match filters.as_object().into_iter().flatten().find(|(key, _)| !known.contains(&key.as_str())) {
+        Some((key, _)) => Err((400, format!("the filter '{key}' is not supported here (only {})", known.join(", ")))),
+        None => Ok(()),
+    }
+}
+
 /// Does a container (or other labelled object) pass Docker's `filters`?
 /// Each key lists accepted values; all keys must match. One of a key's
-/// values is enough, except for labels, where every one must match.
+/// values is enough, except for labels, where every one must match, and
+/// `label!`, where none may.
 fn passes(filters: &Value, check: impl Fn(&str, &str) -> bool) -> bool {
-    filters.as_object().into_iter().flatten().all(|(key, wanted)| {
-        let values: Vec<String> = match wanted {
-            Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-            Value::Object(o) => o.keys().cloned().collect(),
-            _ => Vec::new(),
-        };
+    filters.as_object().into_iter().flatten().all(|(key, _)| {
+        let values = filter_values(filters, key);
         match key.as_str() {
             "label" => values.iter().all(|v| check(key, v)),
+            "label!" => !values.iter().any(|v| check("label", v)),
             _ => values.is_empty() || values.iter().any(|v| check(key, v)),
         }
     })
+}
+
+/// A filter that is on or off, as in `dangling=true`.
+fn is_true(value: &str) -> bool {
+    matches!(value, "1" | "true" | "True" | "TRUE" | "t" | "T")
+}
+
+/// Is a port the one a `publish` or `expose` filter names: `80`, `80/udp`
+/// or `8000-8080/tcp`?
+fn port_matches(number: u16, kind: &str, wanted: &str) -> bool {
+    let (range, wanted_kind) = wanted.split_once('/').unwrap_or((wanted, "tcp"));
+    let (first, last) = range.split_once('-').unwrap_or((range, range));
+    kind == wanted_kind
+        && matches!((first.parse::<u16>(), last.parse::<u16>()), (Ok(first), Ok(last)) if (first..=last).contains(&number))
 }
 
 /// Docker's name filter: part of the name, or with ^ and $ its start, its
@@ -1941,6 +2033,7 @@ impl Api {
         capabilities(&body["HostConfig"]).map_err(|e| (400, e))?;
         let _creating = self.creating.read().unwrap();
         let (image_id, image_config, arch) = self.image(&image, query.get("platform").map(String::as_str))?;
+        wanted_ports(&body, &image_config).map_err(|e| (400, e))?;
         let mut inner = self.inner.lock().unwrap();
         let id = random_hex(32);
         let name = match query.get("name").filter(|n| !n.is_empty()) {
@@ -1984,6 +2077,7 @@ impl Api {
             failing: 0,
             restarts: 0,
             asked_to_stop: false,
+            restarting: false,
             paused: false,
             left_running: None,
             created_by: origin.clone(),
@@ -2165,7 +2259,7 @@ impl Api {
         if let Some(reply) = self.start_in_stack(key) {
             return reply;
         }
-        let (id, body, image_id, argv, env, cwd, hostname, user, arch, image) = {
+        let (id, body, image_id, image_config, argv, env, cwd, hostname, user, arch, image) = {
             let inner = self.inner.lock().unwrap();
             let id = inner.resolve(key).ok_or(not_found(key))?;
             let c = &inner.containers[&id];
@@ -2177,6 +2271,7 @@ impl Api {
                 id,
                 c.body.clone(),
                 c.image_id.clone(),
+                c.image_config.clone(),
                 argv,
                 env,
                 cwd,
@@ -2229,27 +2324,8 @@ impl Api {
 
         // Published ports appear on localhost.
         let mut ports = Vec::new();
-        for (port, bindings) in host_config["PortBindings"].as_object().into_iter().flatten() {
-            let (number, kind) = port.split_once('/').unwrap_or((port, "tcp"));
-            if kind != "tcp" {
-                continue;
-            }
-            for binding in bindings.as_array().into_iter().flatten() {
-                let host_port =
-                    match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
-                        Some(p) => p,
-                        None => std::net::TcpListener::bind("127.0.0.1:0")
-                            .and_then(|l| l.local_addr())
-                            .map(|a| a.port())
-                            .map_err(|e| abandon(e.to_string()))?,
-                    };
-                daemon::handle(
-                    &self.daemon,
-                    &json!({ "op": "forward", "id": sandbox, "host": format!("tcp:127.0.0.1:{host_port}"), "guest": format!("tcp:127.0.0.1:{number}") }),
-                )
-                .map_err(|e| abandon(format!("cannot publish port {host_port}: {e}")))?;
-                ports.push((port.clone(), host_port));
-            }
+        for (port, host) in wanted_ports(&body, &image_config).map_err(abandon)? {
+            self.publish(&sandbox, "", port, host, &mut ports).map_err(abandon)?;
         }
 
         self.refresh_hosts_with(Some((&id, &sandbox, &gateway)));
@@ -2661,12 +2737,13 @@ impl Api {
         body: &Value,
         ports: &mut Vec<(String, u16)>,
     ) -> Reply {
-        let (image_id, argv, env, cwd, hostname, user, caps, arch, image) = {
+        let (image_id, image_config, argv, env, cwd, hostname, user, caps, arch, image) = {
             let inner = self.inner.lock().unwrap();
             let c = inner.containers.get(id).ok_or(not_found(id))?;
             let (argv, env, cwd) = process_of(c);
             (
                 c.image_id.clone(),
+                c.image_config.clone(),
                 argv,
                 env,
                 cwd,
@@ -2848,27 +2925,8 @@ impl Api {
             .unwrap_or_default();
 
         // Published ports appear on localhost.
-        for (port, bindings) in host_config["PortBindings"].as_object().into_iter().flatten() {
-            let (number, kind) = port.split_once('/').unwrap_or((port, "tcp"));
-            if kind != "tcp" {
-                continue;
-            }
-            for binding in bindings.as_array().into_iter().flatten() {
-                let host_port =
-                    match binding["HostPort"].as_str().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0) {
-                        Some(p) => p,
-                        None => std::net::TcpListener::bind("127.0.0.1:0")
-                            .and_then(|l| l.local_addr())
-                            .map(|a| a.port())
-                            .map_err(|e| (500, e.to_string()))?,
-                    };
-                daemon::handle(
-                    &self.daemon,
-                    &json!({ "op": "forward", "id": vm, "host": format!("tcp:127.0.0.1:{host_port}"), "guest": format!("@{cell}/tcp:127.0.0.1:{number}") }),
-                )
-                .map_err(|e| (500, format!("cannot publish port {host_port}: {e}")))?;
-                ports.push((port.clone(), host_port));
-            }
+        for (port, host) in wanted_ports(body, &image_config).map_err(|e| (400, e))? {
+            self.publish(vm, &format!("@{cell}/"), port, host, ports).map_err(|e| (500, e))?;
         }
         self.refresh_hosts_with(Some((id, &target, &gateway)));
 
@@ -2921,6 +2979,37 @@ impl Api {
         Ok((204, Value::Null))
     }
 
+    /// Publish a container's port on localhost, on `host` or any free port,
+    /// and note it in `ports`. `inside` is the container's cell in a stack's
+    /// VM (`@<cell>/`), or empty.
+    fn publish(
+        &self,
+        vm: &str,
+        inside: &str,
+        port: String,
+        host: Option<u16>,
+        ports: &mut Vec<(String, u16)>,
+    ) -> Result<(), String> {
+        let (number, kind) = port.split_once('/').unwrap_or((&port, "tcp"));
+        let host = match host {
+            Some(host) => host,
+            None => match kind {
+                "udp" => std::net::UdpSocket::bind("127.0.0.1:0").and_then(|s| s.local_addr()),
+                _ => std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()),
+            }
+            .map_err(|e| e.to_string())?
+            .port(),
+        };
+        let guest = format!("{inside}{kind}:127.0.0.1:{number}");
+        daemon::handle(
+            &self.daemon,
+            &json!({ "op": "forward", "id": vm, "host": published_at(&port, host), "guest": guest }),
+        )
+        .map_err(|e| format!("cannot publish port {host}: {e}"))?;
+        ports.push((port, host));
+        Ok(())
+    }
+
     /// A container's cell is done with, or never got going: end what runs
     /// in it, give back its ports, addresses and volumes. The VM goes when
     /// nothing needs it any more.
@@ -2928,10 +3017,10 @@ impl Api {
         let Some((vm, cell)) = target.split_once('@') else { return };
         if !vm_gone {
             let _ = client::control(vm, &format!("cell-stop {cell}"));
-            for (_, port) in ports {
+            for (port, host) in ports {
                 let _ = daemon::handle(
                     &self.daemon,
-                    &json!({ "op": "unforward", "id": vm, "host": format!("tcp:127.0.0.1:{port}") }),
+                    &json!({ "op": "unforward", "id": vm, "host": published_at(port, *host) }),
                 );
             }
         }
@@ -3132,7 +3221,7 @@ impl Api {
         members.sort();
         std::thread::scope(|scope| {
             for (_, id) in &members {
-                scope.spawn(|| self.stop(id, &HashMap::new()));
+                scope.spawn(|| self.stop_to_restart(id, &HashMap::new()));
             }
         });
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -3470,7 +3559,8 @@ impl Api {
                     c.oom_killed = true;
                 }
             }
-            if keeps_data && !vm_gone {
+            let restarting = api.inner.lock().unwrap().containers.get(&id).is_some_and(|c| c.restarting);
+            if (keeps_data || restarting) && !vm_gone {
                 let _ = client::control(&sandbox, "freeze");
             }
             api.finished(&id, code, vm_gone);
@@ -3708,8 +3798,11 @@ impl Api {
                 let tries = if lasted >= Duration::from_secs(10) { 0 } else { c.restarts.min(7) };
                 again = Some(Duration::from_millis(100 << tries));
             }
-            let (mut sandbox, log, remove) =
-                (c.sandbox.take(), c.log.clone(), c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true));
+            let (mut sandbox, log, remove) = (
+                c.sandbox.take(),
+                c.log.clone(),
+                c.body["HostConfig"]["AutoRemove"].as_bool() == Some(true) && !c.restarting,
+            );
             if !remove {
                 c.save();
             }
@@ -4040,6 +4133,25 @@ impl Api {
         Ok((204, Value::Null))
     }
 
+    /// `docker restart`. One made with `--rm` is not removed by it.
+    fn restart(self: &Arc<Self>, key: &str, query: &HashMap<String, String>) -> Reply {
+        let id = self.inner.lock().unwrap().resolve(key).ok_or(not_found(key))?;
+        self.stop_to_restart(&id, query)?;
+        self.start(&id)
+    }
+
+    fn stop_to_restart(&self, id: &str, query: &HashMap<String, String>) -> Reply {
+        let restarting = |on: bool| {
+            if let Some(c) = self.inner.lock().unwrap().containers.get_mut(id) {
+                c.restarting = on;
+            }
+        };
+        restarting(true);
+        let stopped = self.stop(id, query);
+        restarting(false);
+        stopped
+    }
+
     fn remove(&self, key: &str, query: &HashMap<String, String>) -> Reply {
         let id = self.inner.lock().unwrap().resolve(key).ok_or(not_found(key))?;
         {
@@ -4103,9 +4215,24 @@ impl Api {
     }
 
     fn list(&self, query: &HashMap<String, String>) -> Reply {
-        let all = query.get("all").is_some_and(|a| a == "1" || a == "true");
         let filters: Value = query.get("filters").and_then(|f| serde_json::from_str(f).ok()).unwrap_or(json!({}));
+        only_filters(
+            &filters,
+            &[
+                "label", "label!", "name", "id", "status", "network", "ancestor", "exited", "health", "volume",
+                "publish", "expose", "before", "since",
+            ],
+        )?;
+        // The newest so many (`docker ps -n`, `-l`), whatever their state.
+        let limit = query.get("limit").and_then(|n| n.parse::<usize>().ok()).filter(|&n| n > 0);
+        let all = query.get("all").is_some_and(|a| a == "1" || a == "true") || limit.is_some();
         let inner = self.inner.lock().unwrap();
+        // `before` and `since` name a container to compare with.
+        let created = |key: &str| -> Result<Option<SystemTime>, Fail> {
+            let Some(other) = filter_values(&filters, key).into_iter().next() else { return Ok(None) };
+            Ok(Some(inner.containers[&inner.resolve(&other).ok_or(not_found(&other))?].created))
+        };
+        let (before, since) = (created("before")?, created("since")?);
         let mut rows: Vec<&Container> = inner
             .containers
             .values()
@@ -4118,11 +4245,26 @@ impl Api {
                     "status" => state_name(c) == value,
                     "network" => networks_of(c).contains_key(value),
                     "ancestor" => c.image == value || c.image_id.contains(value),
-                    _ => true,
+                    "exited" => c.status == Status::Exited && c.exit_code.to_string() == value,
+                    "health" => value == if c.health.is_empty() { "none" } else { &c.health },
+                    "volume" => mount_list(&c.body)
+                        .iter()
+                        .any(|m| [&m["Name"], &m["Source"], &m["Destination"]].contains(&&json!(value))),
+                    "publish" => c.ports.iter().any(|(port, host)| {
+                        port_matches(*host, port.split_once('/').map_or("tcp", |(_, kind)| kind), value)
+                    }),
+                    "expose" => port_map(c).as_object().into_iter().flatten().any(|(port, _)| {
+                        let (number, kind) = port.split_once('/').unwrap_or((port, "tcp"));
+                        number.parse().is_ok_and(|number| port_matches(number, kind, value))
+                    }),
+                    "before" => before.is_some_and(|at| c.created < at),
+                    "since" => since.is_some_and(|at| c.created > at),
+                    _ => false,
                 })
             })
             .collect();
         rows.sort_by_key(|c| std::cmp::Reverse(c.created));
+        rows.truncate(limit.unwrap_or(usize::MAX));
         Ok((200, Value::Array(rows.into_iter().map(|c| inner.with_network_ids(summary(c))).collect())))
     }
 }
@@ -4318,12 +4460,22 @@ impl Api {
         let inner = self.inner.lock().unwrap();
         let mut all: Vec<Value> = ["bridge", "host", "none"].iter().map(|n| builtin_network(n)).collect();
         all.extend(inner.networks.values().cloned());
+        let used: Vec<String> =
+            inner.containers.values().flat_map(|c| networks_of(c).into_iter().map(|(name, _)| name)).collect();
+        let builtin = |n: &Value| ["bridge", "host", "none"].iter().any(|name| n["Name"] == *name);
         all.retain(|n| {
             passes(filters, |key, value| match key {
                 "name" => n["Name"].as_str().is_some_and(|name| name.contains(value)),
                 "id" => n["Id"].as_str().is_some_and(|id| id.starts_with(value)),
                 "label" => label_matches(&n["Labels"], value),
-                _ => true,
+                "driver" => n["Driver"] == value,
+                "scope" => n["Scope"] == value,
+                "type" => value == if builtin(n) { "builtin" } else { "custom" },
+                "dangling" => {
+                    is_true(value)
+                        == (!builtin(n) && !used.iter().any(|u| n["Id"] == u.as_str() || n["Name"] == u.as_str()))
+                }
+                _ => false,
             })
         });
         all
@@ -5191,14 +5343,7 @@ impl Api {
 
             ("POST", ["containers", "create"]) => self.create(&req.query, body, req.origin()),
             ("GET", ["containers", "json"]) => self.list(&req.query),
-            // A filter this does not know is refused, never ignored: ignoring
-            // one would delete containers the caller meant to keep.
-            ("POST", ["containers", "prune"])
-                if filters().as_object().is_some_and(|f| f.keys().any(|key| key != "label")) =>
-            {
-                Err((400, "Portal prunes containers by label only; other filters are not supported".into()))
-            }
-            ("POST", ["containers", "prune"]) => {
+            ("POST", ["containers", "prune"]) => only_filters(&filters(), &["label", "label!"]).map(|()| {
                 let wanted = filters();
                 let stopped: Vec<String> = {
                     let inner = self.inner.lock().unwrap();
@@ -5214,8 +5359,8 @@ impl Api {
                 };
                 let deleted: Vec<&String> =
                     stopped.iter().filter(|id| self.remove(id, &HashMap::new()).is_ok()).collect();
-                Ok((200, json!({ "ContainersDeleted": deleted, "SpaceReclaimed": 0 })))
-            }
+                (200, json!({ "ContainersDeleted": deleted, "SpaceReclaimed": 0 }))
+            }),
             ("GET", ["containers", key, "json"]) => resolve(key).map(|id| {
                 let inner = self.inner.lock().unwrap();
                 (200, inner.with_network_ids(inspect(&inner.containers[&id])))
@@ -5225,7 +5370,7 @@ impl Api {
                 self.start(key)
             }
             ("POST", ["containers", key, "stop"]) => self.stop(key, &req.query),
-            ("POST", ["containers", key, "restart"]) => self.stop(key, &req.query).and_then(|_| self.start(key)),
+            ("POST", ["containers", key, "restart"]) => self.restart(key, &req.query),
             ("POST", ["containers", key, "rename"]) => resolve(key).and_then(|id| {
                 let name = req.query.get("name").map(|n| n.trim_start_matches('/').to_string()).unwrap_or_default();
                 if name.is_empty() || !paths::is_safe_name(&name) {
@@ -5349,7 +5494,10 @@ impl Api {
                 None => Err((404, format!("No such exec instance: {id}"))),
             },
 
-            ("GET", ["networks"]) => Ok((200, Value::Array(self.networks(&filters())))),
+            ("GET", ["networks"]) => {
+                only_filters(&filters(), &["name", "id", "label", "label!", "driver", "scope", "type", "dangling"])
+                    .map(|()| (200, Value::Array(self.networks(&filters()))))
+            }
             ("POST", ["networks", "create"]) => {
                 let name = body["Name"].as_str().unwrap_or("").to_string();
                 if self.network(&name).is_some() {
@@ -5382,13 +5530,15 @@ impl Api {
                 }
             }
             // Networks made by the user that no container is on.
-            ("POST", ["networks", "prune"]) => {
+            ("POST", ["networks", "prune"]) => only_filters(&filters(), &["label", "label!"]).map(|()| {
+                let wanted = filters();
                 let mut inner = self.inner.lock().unwrap();
                 let used: Vec<String> =
                     inner.containers.values().flat_map(|c| networks_of(c).into_iter().map(|(name, _)| name)).collect();
                 let idle: Vec<(String, String)> = inner
                     .networks
                     .iter()
+                    .filter(|(_, n)| passes(&wanted, |_, value| label_matches(&n["Labels"], value)))
                     .map(|(id, n)| (id.clone(), n["Name"].as_str().unwrap_or("").to_string()))
                     .filter(|(id, name)| !used.contains(id) && !used.contains(name))
                     .collect();
@@ -5396,8 +5546,8 @@ impl Api {
                     inner.networks.remove(id);
                 }
                 inner.save_networks();
-                Ok((200, json!({ "NetworksDeleted": idle.into_iter().map(|(_, name)| name).collect::<Vec<_>>() })))
-            }
+                (200, json!({ "NetworksDeleted": idle.into_iter().map(|(_, name)| name).collect::<Vec<_>>() }))
+            }),
             ("GET", ["networks", key]) => {
                 self.network(key).map(|n| (200, n)).ok_or((404, format!("network {key} not found")))
             }
@@ -5452,27 +5602,32 @@ impl Api {
             }
 
             ("GET", ["volumes"]) => {
-                let wanted = filters();
-                let used: Vec<String> = self.inner.lock().unwrap().containers.values().flat_map(volumes_of).collect();
-                let volumes: Vec<Value> = std::fs::read_dir(paths::home().join("volumes"))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|e| volume(&e.file_name().to_string_lossy()))
-                    .map(|mut v| {
-                        v["UsageData"]["RefCount"] =
-                            json!(used.iter().filter(|name| v["Name"] == name.as_str()).count());
-                        v
-                    })
-                    .filter(|v| {
-                        passes(&wanted, |key, value| match key {
-                            "name" => v["Name"].as_str().is_some_and(|n| n.contains(value)),
-                            "label" => label_matches(&v["Labels"], value),
-                            _ => true,
+                only_filters(&filters(), &["name", "label", "label!", "driver", "dangling"]).map(|()| {
+                    let wanted = filters();
+                    let used: Vec<String> =
+                        self.inner.lock().unwrap().containers.values().flat_map(volumes_of).collect();
+                    let volumes: Vec<Value> = std::fs::read_dir(paths::home().join("volumes"))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| volume(&e.file_name().to_string_lossy()))
+                        .map(|mut v| {
+                            v["UsageData"]["RefCount"] =
+                                json!(used.iter().filter(|name| v["Name"] == name.as_str()).count());
+                            v
                         })
-                    })
-                    .collect();
-                Ok((200, json!({ "Volumes": volumes, "Warnings": [] })))
+                        .filter(|v| {
+                            passes(&wanted, |key, value| match key {
+                                "name" => v["Name"].as_str().is_some_and(|n| n.contains(value)),
+                                "label" => label_matches(&v["Labels"], value),
+                                "driver" => v["Driver"] == value,
+                                "dangling" => is_true(value) == (v["UsageData"]["RefCount"] == 0),
+                                _ => false,
+                            })
+                        })
+                        .collect();
+                    (200, json!({ "Volumes": volumes, "Warnings": [] }))
+                })
             }
             ("POST", ["volumes", "create"]) => {
                 let name = body["Name"].as_str().filter(|n| !n.is_empty()).map_or(random_hex(32), String::from);
@@ -5499,15 +5654,19 @@ impl Api {
             }
             // Volumes no container mounts: those Docker named itself, or
             // with the filter all=true the named ones too.
-            ("POST", ["volumes", "prune"]) => {
-                let all =
-                    filters()["all"].as_array().is_some_and(|values| values.iter().any(|v| v == "true" || v == "1"));
+            ("POST", ["volumes", "prune"]) => only_filters(&filters(), &["all", "label", "label!"]).map(|()| {
+                let wanted = filters();
+                let all = filter_values(&wanted, "all").iter().any(|v| is_true(v));
                 let used: Vec<String> = self.inner.lock().unwrap().containers.values().flat_map(volumes_of).collect();
                 let (mut deleted, mut reclaimed) = (Vec::new(), 0);
                 for entry in std::fs::read_dir(paths::home().join("volumes")).into_iter().flatten().flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     let anonymous = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
-                    let Some(v) = volume(&name).filter(|_| (all || anonymous) && !used.contains(&name)) else {
+                    let Some(v) = volume(&name).filter(|v| {
+                        (all || anonymous)
+                            && !used.contains(&name)
+                            && passes(&wanted, |key, value| key != "label" || label_matches(&v["Labels"], value))
+                    }) else {
                         continue;
                     };
                     if std::fs::remove_dir_all(volume_dir(&name)).is_ok() {
@@ -5515,8 +5674,8 @@ impl Api {
                         deleted.push(name);
                     }
                 }
-                Ok((200, json!({ "VolumesDeleted": deleted, "SpaceReclaimed": reclaimed })))
-            }
+                (200, json!({ "VolumesDeleted": deleted, "SpaceReclaimed": reclaimed }))
+            }),
             ("GET", ["volumes", name]) => {
                 volume(name).map(|v| (200, v)).ok_or((404, format!("get {name}: no such volume")))
             }
@@ -6041,6 +6200,60 @@ fn cleanup_log(n: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::arch_of;
+
+    #[test]
+    fn filters_in_either_form() {
+        use super::{filter_values, only_filters, passes};
+        use serde_json::json;
+        for filters in
+            [json!({"all": ["true"], "label": ["a=b"]}), json!({"all": {"true": true}, "label": {"a=b": true}})]
+        {
+            assert_eq!(filter_values(&filters, "all"), ["true"]);
+            assert!(passes(&filters, |key, value| key == "all" || value == "a=b"));
+            assert!(!passes(&filters, |key, _| key == "all"));
+        }
+        assert!(!passes(&json!({"label!": ["a=b"]}), |_, value| value == "a=b"));
+        assert!(passes(&json!({"label!": ["a=b"]}), |_, _| false));
+        assert!(only_filters(&json!({}), &["label"]).is_ok());
+        assert_eq!(only_filters(&json!({"until": ["24h"]}), &["label"]).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn an_empty_command_is_no_command() {
+        use super::command_of;
+        use serde_json::{Value::Null, json};
+        let (entry, cmd) = (json!(["/entry"]), json!(["serve"]));
+        let run = |asked_entry, asked_cmd| {
+            let (mut entrypoint, rest) = command_of([&asked_entry, &asked_cmd], [&entry, &cmd]);
+            entrypoint.extend(rest);
+            entrypoint.join(" ")
+        };
+        assert_eq!(run(Null, Null), "/entry serve");
+        assert_eq!(run(Null, json!([])), "/entry serve");
+        assert_eq!(run(Null, json!(["x"])), "/entry x");
+        assert_eq!(run(json!([]), Null), "serve");
+        assert_eq!(run(json!(["sh"]), Null), "sh");
+        assert_eq!(run(json!([""]), json!(["x"])), "x");
+    }
+
+    #[test]
+    fn ports_to_publish() {
+        use super::{port_matches, published_at, wanted_ports};
+        use serde_json::json;
+        let image = json!({"ExposedPorts": {"80/tcp": {}, "53/udp": {}}});
+        let named = json!({"HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}});
+        assert_eq!(wanted_ports(&named, &image).unwrap(), [("80/tcp".to_string(), Some(8080))]);
+        let mut all = named.clone();
+        all["HostConfig"]["PublishAllPorts"] = json!(true);
+        assert_eq!(
+            wanted_ports(&all, &image).unwrap(),
+            [("80/tcp".to_string(), Some(8080)), ("53/udp".to_string(), None)]
+        );
+        assert!(wanted_ports(&json!({"HostConfig": {"PortBindings": {"9/sctp": [{}]}}}), &image).is_err());
+        assert_eq!(published_at("53/udp", 5300), "udp:127.0.0.1:5300");
+        assert!(port_matches(80, "tcp", "80") && port_matches(85, "udp", "80-90/udp"));
+        assert!(!port_matches(80, "udp", "80") && !port_matches(80, "tcp", "x"));
+    }
 
     #[test]
     fn no_new_privileges_security_option() {
