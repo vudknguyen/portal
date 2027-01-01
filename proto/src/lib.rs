@@ -14,7 +14,8 @@
 //!
 //! Or with CONNECT, whose payload names a socket inside the guest
 //! (`unix:/path` or `tcp:host:port`). After the EXIT 0 reply the stream is a
-//! raw byte tunnel to that socket, with no further framing.
+//! raw byte tunnel to that socket, with no further framing. With
+//! `udp:host:port` every datagram, either way, is a frame (of any kind).
 //!
 //! Two more CONNECT targets pass a volume from the VM that holds its disk
 //! to another: `volume:/path` makes the stream a 9P2000.L connection to a

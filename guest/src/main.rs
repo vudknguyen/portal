@@ -812,6 +812,9 @@ fn copy(mut from: impl Read, mut to: impl Write) {
 
 /// CONNECT: join the session to a socket inside the guest as a raw tunnel.
 fn tunnel(conn: File, target: &str) -> Result<(), String> {
+    if let Some(addr) = target.strip_prefix("udp:") {
+        return tunnel_udp(conn, addr).map_err(|e| format!("{target}: {e}"));
+    }
     let far_w: File = if let Some(path) = target.strip_prefix("unix:") {
         let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| format!("{target}: {e}"))?;
         File::from(std::os::fd::OwnedFd::from(s))
@@ -830,6 +833,41 @@ fn tunnel(conn: File, target: &str) -> Result<(), String> {
     });
     copy(&far_r, &near_w);
     unsafe { libc::shutdown(near_w.as_raw_fd(), libc::SHUT_RDWR) };
+    let _ = up.join();
+    Ok(())
+}
+
+/// The same for a UDP port: one client's datagrams, a frame each.
+fn tunnel_udp(mut conn: File, addr: &str) -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let far = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    far.connect(addr)?;
+    let mut near = conn.try_clone()?;
+    proto::write_frame(&mut near, proto::EXIT, &0i32.to_le_bytes())?;
+    let (out, done) = (far.try_clone()?, std::sync::Arc::new(AtomicBool::new(false)));
+    let ended = done.clone();
+    let up = std::thread::spawn(move || {
+        let mut datagram = Vec::new();
+        while proto::read_frame(&mut conn, &mut datagram).is_ok() {
+            // Nobody listening (yet) is no reason to end: it is UDP.
+            let _ = out.send(&datagram);
+        }
+        ended.store(true, Ordering::SeqCst);
+        unsafe { libc::shutdown(out.as_raw_fd(), libc::SHUT_RDWR) };
+    });
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let got = far.recv(&mut buf);
+        if done.load(Ordering::SeqCst) {
+            break;
+        }
+        // An error here is an earlier datagram's: refused, for one.
+        let Ok(n) = got else { continue };
+        if proto::write_frame(&mut near, proto::STDOUT, &buf[..n]).is_err() {
+            break;
+        }
+    }
+    unsafe { libc::shutdown(near.as_raw_fd(), libc::SHUT_RDWR) };
     let _ = up.join();
     Ok(())
 }

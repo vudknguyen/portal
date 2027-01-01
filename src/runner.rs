@@ -31,14 +31,14 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -270,9 +270,156 @@ impl HostListener {
     }
 }
 
-/// Listen on a host address (Unix socket path, or tcp:127.0.0.1:PORT);
+/// Counts a forwarded connection for as long as it lasts: a VM with one
+/// open is not put to sleep.
+struct Open;
+
+impl Open {
+    fn new() -> Self {
+        OPEN.fetch_add(1, Ordering::SeqCst);
+        TRAFFIC.store(unix_now(), Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+        TRAFFIC.store(unix_now(), Ordering::SeqCst);
+    }
+}
+
+/// A tunnel to `target` in the guest.
+fn dial(socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>, target: &str) -> Option<File> {
+    let mut guest = unsafe { File::from_raw_fd(connect_guest(socket).ok()?) };
+    let mut reply = Vec::new();
+    let opened = portal_proto::write_frame(&mut guest, portal_proto::CONNECT, target.as_bytes())
+        .and_then(|()| portal_proto::read_frame(&mut guest, &mut reply));
+    if matches!(opened, Ok(portal_proto::EXIT)) {
+        return Some(guest);
+    }
+    eprintln!("[runner] forward to {target}: {}", String::from_utf8_lossy(&reply));
+    None
+}
+
+/// What UDP clients sent and is on its way to the guest, by client.
+type Flows = Arc<Mutex<HashMap<SocketAddr, SyncSender<Vec<u8>>>>>;
+/// A UDP client not heard from, nor sent anything, for this long is gone.
+const UDP_IDLE: u64 = 60;
+/// Clients of one UDP port at a time; datagrams of more are dropped.
+const UDP_CLIENTS: usize = 512;
+
+/// Forward a UDP port. Each client gets a tunnel of its own, so the guest
+/// sees them apart and answers find their way back.
+fn forward_udp(
+    socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>,
+    host: &str,
+    addr: &str,
+    target: &str,
+) -> Result<(), String> {
+    // The same port may have been given up only just now (see `unforward`).
+    let mut bound = UdpSocket::bind(addr);
+    for _ in 0..50 {
+        if !bound.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        bound = UdpSocket::bind(addr);
+    }
+    let listener = Arc::new(bound.map_err(|e| format!("{host}: {e}"))?);
+    // macOS sends datagrams of up to 9 KB unless asked for more.
+    let size: libc::c_int = 1 << 18;
+    unsafe {
+        let (size, len) = ((&raw const size).cast(), size_of::<libc::c_int>() as libc::socklen_t);
+        libc::setsockopt(listener.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, size, len);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    FORWARDS.lock().unwrap().get_or_insert_default().insert(host.to_string(), stop.clone());
+    let (socket, target) = (socket.clone(), target.to_string());
+    std::thread::spawn(move || {
+        let flows = Flows::default();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let got = listener.recv_from(&mut buf);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok((n, client)) = got else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let mut open = flows.lock().unwrap();
+            let datagram = match open.get(&client).map(|flow| flow.try_send(buf[..n].to_vec())) {
+                // More than the guest takes: dropped, as on any network.
+                Some(Ok(()) | Err(TrySendError::Full(_))) => continue,
+                Some(Err(TrySendError::Disconnected(datagram))) => datagram,
+                None if open.len() >= UDP_CLIENTS => continue,
+                None => buf[..n].to_vec(),
+            };
+            let (tx, rx) = sync_channel(256);
+            let _ = tx.try_send(datagram);
+            open.insert(client, tx);
+            let (socket, target, listener, flows) = (socket.clone(), target.clone(), listener.clone(), flows.clone());
+            std::thread::spawn(move || {
+                udp_flow(&socket, &target, &listener, client, &rx);
+                // Still this flow's entry: another takes its place only once
+                // `rx` is gone.
+                flows.lock().unwrap().remove(&client);
+                drop(rx);
+            });
+        }
+        // Ends the flows, and with them the last use of the port.
+        flows.lock().unwrap().clear();
+    });
+    Ok(())
+}
+
+/// Carry one UDP client's datagrams to the guest, and the answers back.
+fn udp_flow(
+    socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>,
+    target: &str,
+    listener: &Arc<UdpSocket>,
+    client: SocketAddr,
+    datagrams: &Receiver<Vec<u8>>,
+) {
+    if let Err(e) = wake() {
+        eprintln!("[runner] wake: {e}");
+    }
+    let _open = Open::new();
+    let Some(mut guest) = dial(socket, target) else { return };
+    let Ok(mut answers) = guest.try_clone() else { return };
+    let used = Arc::new(AtomicU64::new(unix_now()));
+    let (listener, answered) = (listener.clone(), used.clone());
+    let down = std::thread::spawn(move || {
+        let mut datagram = Vec::new();
+        while portal_proto::read_frame(&mut answers, &mut datagram).is_ok() {
+            answered.store(unix_now(), Ordering::SeqCst);
+            let _ = listener.send_to(&datagram, client);
+        }
+    });
+    loop {
+        match datagrams.recv_timeout(Duration::from_secs(10)) {
+            Ok(datagram) => {
+                used.store(unix_now(), Ordering::SeqCst);
+                if portal_proto::write_frame(&mut guest, portal_proto::STDIN, &datagram).is_err() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if unix_now().saturating_sub(used.load(Ordering::SeqCst)) < UDP_IDLE => {}
+            Err(_) => break,
+        }
+    }
+    unsafe { libc::shutdown(guest.as_raw_fd(), libc::SHUT_RDWR) };
+    let _ = down.join();
+}
+
+/// Listen on a host address (Unix socket path, tcp:127.0.0.1:PORT or
+/// udp:127.0.0.1:PORT);
 /// tunnel each connection to `target` in the guest.
 fn forward(socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>, host: &str, target: &str) -> Result<(), String> {
+    if let Some(addr) = host.strip_prefix("udp:") {
+        return forward_udp(socket, host, addr, target);
+    }
     let listener = match host.strip_prefix("tcp:") {
         Some(addr) => HostListener::Tcp(TcpListener::bind(addr).map_err(|e| format!("{host}: {e}"))?),
         None => {
@@ -293,24 +440,9 @@ fn forward(socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>, host: &str, t
                 if let Err(e) = wake() {
                     eprintln!("[runner] wake: {e}");
                 }
-                OPEN.fetch_add(1, Ordering::SeqCst);
-                TRAFFIC.store(unix_now(), Ordering::SeqCst);
-                struct Closed;
-                impl Drop for Closed {
-                    fn drop(&mut self) {
-                        OPEN.fetch_sub(1, Ordering::SeqCst);
-                        TRAFFIC.store(unix_now(), Ordering::SeqCst);
-                    }
-                }
-                let _closed = Closed;
-                let Ok(fd) = connect_guest(&socket) else { return };
-                let mut guest = unsafe { File::from_raw_fd(fd) };
-                let mut reply = Vec::new();
-                let opened = portal_proto::write_frame(&mut guest, portal_proto::CONNECT, target.as_bytes())
-                    .and_then(|()| portal_proto::read_frame(&mut guest, &mut reply));
-                match opened {
-                    Ok(portal_proto::EXIT) => pipe(client, guest),
-                    _ => eprintln!("[runner] forward to {target}: {}", String::from_utf8_lossy(&reply)),
+                let _open = Open::new();
+                if let Some(guest) = dial(&socket, &target) {
+                    pipe(client, guest);
                 }
             });
         }
@@ -325,9 +457,10 @@ fn forward(socket: &Arc<MainOnly<Retained<VZVirtioSocketDevice>>>, host: &str, t
 fn unforward(host: &str) -> Result<(), String> {
     let stop = FORWARDS.lock().unwrap().get_or_insert_default().remove(host).ok_or("no such forward")?;
     stop.store(true, Ordering::SeqCst);
-    match host.strip_prefix("tcp:") {
-        Some(addr) => drop(TcpStream::connect(addr)),
-        None => drop(UnixStream::connect(host)),
+    match host.split_once(':') {
+        Some(("tcp", addr)) => drop(TcpStream::connect(addr)),
+        Some(("udp", addr)) => drop(UdpSocket::bind("127.0.0.1:0").and_then(|s| s.send_to(&[], addr))),
+        _ => drop(UnixStream::connect(host)),
     }
     Ok(())
 }

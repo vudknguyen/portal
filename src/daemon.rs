@@ -869,16 +869,23 @@ fn snapshot(state: &Shared, req: &Value) -> Result<Value, String> {
 }
 
 fn check_forward(host: &str, guest: &str) -> Result<(), String> {
-    let loopback_tcp = host.strip_prefix("tcp:127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok());
-    if !(loopback_tcp || host.starts_with('/')) || host.contains(char::is_whitespace) {
-        return Err("host address must be an absolute socket path or tcp:127.0.0.1:PORT, without spaces".into());
+    let port = |kind: &str| host.strip_prefix(kind).is_some_and(|p| p.parse::<u16>().is_ok());
+    let udp = port("udp:127.0.0.1:");
+    if !(udp || port("tcp:127.0.0.1:") || host.starts_with('/')) || host.contains(char::is_whitespace) {
+        return Err(
+            "host address must be an absolute socket path, tcp:127.0.0.1:PORT or udp:127.0.0.1:PORT, without spaces"
+                .into(),
+        );
     }
     // `@<cell>/` first: a container that shares the VM (see `client::connect`).
     let guest = match guest.strip_prefix('@').and_then(|rest| rest.split_once('/')) {
         Some((cell, rest)) if cell.bytes().all(|b| b.is_ascii_alphanumeric()) => rest,
         _ => guest,
     };
-    if !(guest.starts_with("unix:/") || guest.starts_with("tcp:")) || guest.contains(char::is_whitespace) {
+    if udp != guest.starts_with("udp:") {
+        return Err("a UDP port can only be joined to a UDP port".into());
+    }
+    if !(udp || guest.starts_with("unix:/") || guest.starts_with("tcp:")) || guest.contains(char::is_whitespace) {
         return Err("guest address must be unix:/path or tcp:host:port, without spaces".into());
     }
     Ok(())
