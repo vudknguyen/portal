@@ -304,7 +304,10 @@ def one_pass(build, into):
     timed("daemon start", lambda: subprocess.run([portal, "docker", "up"], env=env, capture_output=True, check=True))
     try:
         timed("engine VM boot, first image list", lambda: api("GET", "/images/json"))
-        api("POST", "/images/create?fromImage=" + IMAGE.replace(":", "&tag="))
+        try:
+            api("GET", f"/images/{IMAGE}/json")
+        except RuntimeError:  # not here yet
+            api("POST", "/images/create?fromImage=" + IMAGE.replace(":", "&tag="))
         cleanup()
         warm = create(["true"])  # makes the image's root disk, once
         start(warm)
